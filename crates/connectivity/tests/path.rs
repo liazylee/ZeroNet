@@ -2,12 +2,14 @@
 //! clock. Loss, delay and outages are exact, and minutes pass in milliseconds.
 
 use std::{
+    collections::HashSet,
     net::SocketAddr,
     time::{Duration, Instant},
 };
 
 use meshnet_connectivity::{
     PathConfig, PeerId, ProbeKey, Reason, Route,
+    addresses::{AddressList, looks_like_address_list},
     path::PathMachine,
     probe::{Kind, Probe, Rejected},
 };
@@ -39,7 +41,13 @@ struct Network {
     machines: [PathMachine; 2],
     /// (arrival, receiver, route as the receiver sees it, packet)
     in_transit: Vec<(Instant, usize, Route, Vec<u8>)>,
+    /// Where each side can really be reached.
+    addresses: [SocketAddr; 2],
+    /// Behind routers: a side only hears from addresses it has sent to.
+    behind_routers: bool,
+    sent_to: HashSet<(usize, SocketAddr)>,
     direct_works: Box<dyn Fn(Duration) -> bool>,
+    relay_works: Box<dyn Fn(Duration) -> bool>,
     loss_percent: u64,
     random: u64,
     /// (time, new route) on Alice's side.
@@ -47,21 +55,45 @@ struct Network {
 }
 
 impl Network {
+    /// Both sides know each other's address from the start.
     fn new(direct_works: impl Fn(Duration) -> bool + 'static) -> Self {
+        let mut network = Self::strangers();
+        network.direct_works = Box::new(direct_works);
+        for (side, machine) in network.machines.iter_mut().enumerate() {
+            machine.add_candidate(address(1 - side), network.start);
+        }
+        network
+    }
+
+    /// Both sides know only their own address, and are behind a router.
+    fn introduced_by_relay(relay_works: impl Fn(Duration) -> bool + 'static) -> Self {
+        let mut network = Self::strangers();
+        network.relay_works = Box::new(relay_works);
+        network.behind_routers = true;
+        for (side, machine) in network.machines.iter_mut().enumerate() {
+            machine.set_own_addresses(&[address(side)], network.start);
+        }
+        network
+    }
+
+    fn strangers() -> Self {
         let start = Instant::now();
         let machine =
             |local, peer| PathMachine::new(PathConfig::default(), local, peer, key(), 1, start);
         let mut machines = [machine(ALICE, BOB), machine(BOB, ALICE)];
-        for (side, machine) in machines.iter_mut().enumerate() {
+        for machine in &mut machines {
             machine.set_relay_connected(true, start);
-            machine.add_candidate(address(1 - side), start);
         }
         Self {
             start,
             now: start,
             machines,
             in_transit: Vec::new(),
-            direct_works: Box::new(direct_works),
+            addresses: [address(0), address(1)],
+            behind_routers: false,
+            sent_to: HashSet::new(),
+            direct_works: Box::new(|_| true),
+            relay_works: Box::new(|_| true),
             loss_percent: 0,
             random: 0x9e37_79b9_7f4a_7c15,
             switches: Vec::new(),
@@ -80,14 +112,19 @@ impl Network {
         loop {
             for side in 0..2 {
                 while let Some((route, packet)) = self.machines[side].poll_transmit() {
-                    let up = (self.direct_works)(self.now - self.start);
+                    let time = self.now - self.start;
+                    if let Route::Direct(to) = route {
+                        self.sent_to.insert((side, to));
+                    }
+                    let invited = !self.behind_routers
+                        || self.sent_to.contains(&(1 - side, self.addresses[side]));
+                    let up = (self.direct_works)(time);
                     let (delay, seen_as) = match route {
+                        Route::Relay if !(self.relay_works)(time) => continue,
                         Route::Relay => (RELAY_DELAY, Route::Relay),
-                        Route::Direct(_) if !up || self.lost() => continue,
-                        Route::Direct(to) => {
-                            assert_eq!(to, address(1 - side));
-                            (DIRECT_DELAY, Route::Direct(address(side)))
-                        }
+                        Route::Direct(_) if !up || !invited || self.lost() => continue,
+                        Route::Direct(to) if to != self.addresses[1 - side] => continue,
+                        Route::Direct(_) => (DIRECT_DELAY, Route::Direct(self.addresses[side])),
                     };
                     self.in_transit
                         .push((self.now + delay, 1 - side, seen_as, packet));
@@ -107,7 +144,13 @@ impl Network {
             self.in_transit = later;
             let due: Vec<_> = due;
             for (_, side, route, packet) in due {
-                let _ = self.machines[side].handle_probe(route, &packet, self.now);
+                let machine = &mut self.machines[side];
+                if looks_like_address_list(&packet) {
+                    let result = machine.handle_addresses(route, &packet, |_| true, self.now);
+                    assert_eq!(result, Ok(()));
+                } else {
+                    let _ = machine.handle_probe(route, &packet, self.now);
+                }
             }
             for machine in &mut self.machines {
                 machine.handle_timeout(self.now);
@@ -204,6 +247,43 @@ fn ordinary_packet_loss_does_not_cause_flapping() {
     assert_eq!(network.alice(), Route::Direct(address(1)));
 }
 
+#[test]
+fn addresses_learned_over_the_relay_lead_to_a_direct_path() {
+    let mut network = Network::introduced_by_relay(|_| true);
+    network.run_until(ms(3500));
+    assert_eq!(network.alice(), Route::Direct(address(1)));
+}
+
+#[test]
+fn a_lost_address_list_is_made_good_by_the_next_one() {
+    let mut network = Network::introduced_by_relay(|t| t > ms(5_000));
+    network.run_until(ms(10_000));
+    assert_eq!(network.switches, [], "nobody knows where to aim yet");
+    network.run_until(ms(13_500));
+    assert_eq!(network.alice(), Route::Direct(address(1)));
+}
+
+#[test]
+fn a_changed_address_is_passed_on_and_replaces_the_old_one() {
+    let mut network = Network::introduced_by_relay(|_| true);
+    network.run_until(ms(10_000));
+    assert_eq!(network.alice(), Route::Direct(address(1)));
+
+    // Bob moves to another network. Alice's router lets nobody in uninvited,
+    // so she must learn the new address over the relay.
+    let moved = SocketAddr::from(([192, 0, 2, 7], 3000));
+    network.addresses[1] = moved;
+    network.machines[1].set_own_addresses(&[moved], network.now);
+    network.run_until(ms(18_000));
+    assert_eq!(
+        network.switches[1..]
+            .iter()
+            .map(|s| s.1)
+            .collect::<Vec<_>>(),
+        [Route::Relay, Route::Direct(moved)]
+    );
+}
+
 /// Alice alone, with the test playing Bob and the attacker.
 struct Bench {
     now: Instant,
@@ -230,6 +310,27 @@ impl Bench {
             self.now = self.now.max(self.alice.poll_timeout());
             self.alice.handle_timeout(self.now);
         }
+    }
+
+    fn receive_list(&mut self, packet: &[u8]) -> Result<(), Rejected> {
+        let usable = |address: SocketAddr| address.port() != 0;
+        self.alice
+            .handle_addresses(Route::Relay, packet, usable, self.now)
+    }
+
+    /// Where Alice sends pings when every candidate is due.
+    fn pinged(&mut self) -> Vec<SocketAddr> {
+        while self.alice.poll_transmit().is_some() {}
+        self.now += PathConfig::default().slow_interval;
+        self.alice.handle_timeout(self.now);
+        let mut pinged: Vec<_> = std::iter::from_fn(|| self.alice.poll_transmit())
+            .filter_map(|(route, _)| match route {
+                Route::Direct(address) => Some(address),
+                Route::Relay => None,
+            })
+            .collect();
+        pinged.sort();
+        pinged
     }
 
     fn receive(&mut self, from: SocketAddr, packet: &[u8]) -> Result<Kind, Rejected> {
@@ -338,4 +439,149 @@ fn learned_addresses_are_bounded() {
     bench.alice.handle_timeout(bench.now);
     let pings = std::iter::from_fn(|| bench.alice.poll_transmit()).count();
     assert_eq!(pings, 17, "sixteen addresses and the relay");
+}
+
+fn list(sequence: u64, addresses: &[SocketAddr]) -> AddressList {
+    AddressList {
+        sender: BOB,
+        sequence,
+        addresses: addresses.to_vec(),
+    }
+}
+
+/// `count` different addresses belonging to other people.
+fn third_parties(start: u16, count: u16) -> Vec<SocketAddr> {
+    (start..start + count)
+        .map(|port| ([192, 0, 2, 1], port).into())
+        .collect()
+}
+
+#[test]
+fn rejected_address_lists_change_nothing() {
+    let mut bench = Bench::new();
+    let [good, bad] = [address(0), ([192, 0, 2, 66], 666).into()];
+    let first = list(10, &[good]).seal(&key(), &ALICE);
+    assert_eq!(bench.receive_list(&first), Ok(()));
+    let mut expected = vec![good, address(1)];
+    expected.sort();
+
+    let newer = list(11, &[bad]);
+    let sealed = newer.seal(&key(), &ALICE);
+    let from_alice = AddressList {
+        sender: ALICE,
+        ..newer.clone()
+    };
+    for (packet, reason) in [
+        (first, Rejected::Replayed),
+        (list(9, &[bad]).seal(&key(), &ALICE), Rejected::Replayed),
+        (
+            newer.seal(&ProbeKey::from_bytes([0; 32]), &ALICE),
+            Rejected::BadTag,
+        ),
+        (newer.seal(&key(), &PeerId([5; 32])), Rejected::BadTag),
+        (from_alice.seal(&key(), &BOB), Rejected::WrongPeer),
+        ([&sealed[..], &[0; 1400]].concat(), Rejected::BadTag),
+        (sealed[..60].to_vec(), Rejected::Malformed),
+    ] {
+        assert_eq!(bench.receive_list(&packet), Err(reason));
+    }
+    // Genuine, but it did not come over the relay.
+    let direct = Route::Direct(address(1));
+    assert_eq!(
+        bench
+            .alice
+            .handle_addresses(direct, &sealed, |_| true, bench.now),
+        Err(Rejected::WrongRoute)
+    );
+    assert_eq!(bench.pinged(), expected);
+
+    // None of that used up number 11 either.
+    assert_eq!(bench.receive_list(&sealed), Ok(()));
+    assert_eq!(bench.pinged(), [bad, address(1)], "good is off the list");
+}
+
+#[test]
+fn an_address_list_alone_never_moves_the_path() {
+    let mut bench = Bench::new();
+    let claimed = address(0);
+    for sequence in 1..=50 {
+        let packet = list(sequence, &[claimed]).seal(&key(), &ALICE);
+        assert_eq!(bench.receive_list(&packet), Ok(()));
+        bench.pinged();
+        assert_eq!(bench.alice.route(), Route::Relay);
+        assert!(!bench.alice.has_proven(claimed));
+    }
+}
+
+#[test]
+fn unusable_listed_addresses_are_skipped_without_losing_the_others() {
+    let mut bench = Bench::new();
+    let no_port = SocketAddr::from(([192, 0, 2, 1], 0));
+    let packet = list(1, &[no_port, address(0)]).seal(&key(), &ALICE);
+    assert_eq!(bench.receive_list(&packet), Ok(()));
+    let mut expected = vec![address(0), address(1)];
+    expected.sort();
+    assert_eq!(bench.pinged(), expected);
+}
+
+#[test]
+fn a_peer_cannot_make_us_probe_many_third_parties() {
+    let mut bench = Bench::new();
+    let end = bench.now + Duration::from_secs(600);
+    let mut seen = HashSet::new();
+    let mut pings = 0;
+    // Eight new addresses every five seconds, for ten minutes.
+    for round in 0.. {
+        if bench.now >= end {
+            break;
+        }
+        let packet = list(round + 1, &third_parties(1000 + round as u16 * 8, 8));
+        let result = bench.receive_list(&packet.seal(&key(), &ALICE));
+        assert_eq!(result, Ok(()));
+        let next = bench.now + Duration::from_secs(5);
+        while bench.alice.poll_timeout() < next {
+            bench.now = bench.now.max(bench.alice.poll_timeout());
+            bench.alice.handle_timeout(bench.now);
+            while let Some((route, _)) = bench.alice.poll_transmit() {
+                if let Route::Direct(to) = route
+                    && to != address(1)
+                {
+                    seen.insert(to);
+                    pings += 1;
+                }
+            }
+        }
+        bench.now = next;
+    }
+    println!("{} of 960 addresses probed, {pings} pings", seen.len());
+    assert!(seen.len() <= 16 + 120, "{}", seen.len());
+
+    // A static address survives all of that, and so does the newest list's room.
+    assert!(bench.pinged().contains(&address(1)));
+}
+
+#[test]
+fn a_changed_list_is_answered_with_our_own_but_not_too_often() {
+    let mut bench = Bench::new();
+    bench.alice.set_relay_connected(true, bench.now);
+    bench.alice.set_own_addresses(&[address(0)], bench.now);
+    let start = bench.now;
+    let mut sent = Vec::new();
+    // Bob's list changes every 100 ms for three seconds, then stays the same.
+    for step in 0..100u64 {
+        bench.now = start + ms(step * 100);
+        bench.alice.handle_timeout(bench.now);
+        while let Some((route, packet)) = bench.alice.poll_transmit() {
+            if looks_like_address_list(&packet) {
+                assert_eq!(route, Route::Relay);
+                let list = AddressList::open(&packet, &key(), &BOB, &ALICE).unwrap();
+                assert_eq!(list.addresses, [address(0)]);
+                sent.push(step * 100);
+            }
+        }
+        let port = 1 + step.min(30) as u16;
+        let packet = list(step + 1, &third_parties(port, 1)).seal(&key(), &ALICE);
+        assert_eq!(bench.receive_list(&packet), Ok(()));
+    }
+    assert_eq!(sent, [0, 1000, 2000, 3000, 4000]);
 }

@@ -35,10 +35,32 @@ A walk through one real run, situation (a) in the demo below:
 
 1. **0.14 s.** Device a asks the STUN server "what address do you see?" The answer is `203.0.113.2:4000`: the router's address, not a's own. Now a knows where the outside world can aim. Device b does the same.
 2. **0.16 s.** Both are logged in to the relay. Data flows at once, so nobody waits for hole punching.
-3. They swap addresses. In the demo this goes through a shared folder, **a stand-in for our future control server**.
+3. Each tells the other, through the relay, where it can be reached: "try `203.0.113.2:4000`, or `10.1.0.2:4000`". The next section explains this.
 4. Every half second each sends a small **probe** (a ping) to the other's public address, and answers the pings it gets.
-5. **2.35 s.** Device b has had five answers in a row. It moves its data to the direct path. Device a follows at 3.35 s. Each side decides for itself, and both accept packets from either path meanwhile, so nothing is lost.
+5. **2.16 s.** Device b has had five answers in a row. It moves its data to the direct path. Device a follows at 3.16 s. Each side decides for itself, and both accept packets from either path meanwhile, so nothing is lost.
 6. The probes continue. They measure the round trip, prove the path is alive, and stop the routers from discarding their notes, which they often do after about 30 silent seconds.
+
+### How do they learn each other's address?
+
+You cannot aim at an address you do not know, and a device behind a router does not even know its own public one. So each device collects its addresses and sends the list to its peers over the relay, which already works.
+
+| Address on the list | Found by | Useful when |
+|---|---|---|
+| Public, `203.0.113.2:4000` | asking the STUN server | the devices are in different places |
+| Local, `10.1.0.2:4000` | asking the operating system which network card leads to the STUN server or relay | both are on the same home or office network |
+
+The local one matters because many routers refuse to send a packet out and straight back in. Two devices in one house could then never meet at their public address.
+
+**When is it sent?** As soon as the list is known or changes, whenever the relay connects, and every 10 seconds in case one got lost. If the peer's list changes, we also repeat ours, because it may have just started and missed it.
+
+**Why is a list safe to accept?** It has the same kind of tag as a probe, so only the peer can make it, and only for us. It has a growing number, so an old list is refused. But even a genuine list is only a *suggestion*. We ping the addresses, and the path moves only if one answers. A lie on the list costs a few pings, never your traffic.
+
+A bad peer could still list other people's addresses, to make *us* bother them. Therefore:
+
+- A list holds at most 8 addresses, and only counts if it came over the relay.
+- A peer may bring up 16 new addresses at once, and after that one every 5 seconds. The rest wait for a later repetition.
+- Addresses that cannot be one device on a network are skipped: port 0, `0.x.x.x`, multicast and broadcast (one packet to many devices), and link-local (`169.254.x.x`, only valid on one cable). So is loopback (`127.x.x.x`, "this same computer"), or a peer could aim us at our own programs. The same rules apply to what we send.
+- The program can **exclude** address ranges. It must exclude the VPN's own: if a device tried to reach its peer at a VPN address, the tunnel would run inside itself.
 
 ### When does it change its mind?
 
@@ -65,6 +87,10 @@ Anyone can send a UDP packet and lie about where it came from. So a probe only c
 
 And a ping alone never moves the path; only answers to our own pings do. This cannot stop someone who controls a router *between* the devices: they can always drop packets, or pass probes and drop data. They still cannot read the data, which is the [tunnel's](01-encrypted-tunnel.md) job.
 
+### Removing a peer
+
+`remove_peer` stops the probes and forgets which addresses belonged to that peer. Once it returns, nothing from the peer reaches the program, **not even packets that had arrived and were waiting to be read**. Packets we had already handed over for sending may still leave.
+
 ### Three kinds of packet, one socket
 
 The router's note belongs to one port. If STUN used a different port from the data, it would describe the wrong note. So STUN, probes and data share a single socket and must be told apart on arrival. The first byte does not help: a STUN answer and a WireGuard handshake both start with `01`. We look at bytes 4 to 7 for STUN's fixed marker (and check that it came from our STUN server); our probes start with `MNP1`.
@@ -79,6 +105,8 @@ Our own small STUN client, path logic and relay, instead of a complete ICE libra
 
 - **HMAC for probes, not encryption.** Simple, with no "never reuse this number" rule to get wrong. The price: someone watching the wire can read the device ids in probes.
 - **Path logic without network or clock.** It is given packets and the time, and returns packets to send. Ten minutes of bad network is tested in milliseconds.
+- **Addresses go over the relay, not through a server that stores them.** The relay is there anyway, and it cannot change a list without breaking the tag.
+- **Finding local addresses by asking for the way to one server.** It needs no extra library. The price: only the network card used for the internet is found.
 - **2 seconds before falling back.** Shorter recovers faster but mistakes brief loss for a dead path. We have not measured the alternatives.
 
 ## Try it yourself
@@ -89,55 +117,84 @@ From PowerShell, in the repository folder. The first build takes longer; after t
 wsl -d MeshNetLab -u root -- bash crates/connectivity/lab/demo.sh
 ```
 
-It builds three separate little internets and removes them afterwards. Output from a real run; ids, times and ports will differ a little:
+It builds four separate little internets and removes them afterwards. Output from a real run; ids, times and ports will differ a little:
 
 ```text
 building...
-running three situations at once, about 30 seconds...
+running four situations at once, about 30 seconds...
 
 === (a) two friendly routers
-[  0.14s] b: STUN says my address 10.2.0.2:4000 looks like 198.51.100.2:4000
-[  0.14s] a: STUN says my address 10.1.0.2:4000 looks like 203.0.113.2:4000
-[  0.16s] b: path is relay (starting point), round trip 5.4 ms
-[  0.16s] a: path is relay (starting point), round trip 0.6 ms
-[  2.35s] b: path is direct 203.0.113.2:4000 (5 direct probes in a row answered), round trip 0.9 ms
-[  3.35s] a: path is direct 198.51.100.2:4000 (5 direct probes in a row answered), round trip 1.1 ms
-[  8.14s] a: finished on direct 198.51.100.2:4000. received 110 by relay + 289 direct, 0 lost, longest gap 23 ms
-[  8.14s] b: finished on direct 203.0.113.2:4000. received 160 by relay + 239 direct, 0 lost, longest gap 24 ms
-relay carried:  a5ab881e -> 4d7a154d: 166 frames, 1814 bytes, 0 dropped
-relay carried:  4d7a154d -> a5ab881e: 116 frames, 1414 bytes, 0 dropped
+[  0.13s] a: telling my peer to try 10.1.0.2:4000
+[  0.13s] b: telling my peer to try 10.2.0.2:4000
+[  0.14s] b: telling my peer to try 198.51.100.2:4000 or 10.2.0.2:4000
+[  0.14s] b: STUN says I look like 198.51.100.2:4000
+[  0.14s] a: STUN says I look like 203.0.113.2:4000
+[  0.14s] a: telling my peer to try 203.0.113.2:4000 or 10.1.0.2:4000
+[  0.16s] b: path is relay (starting point), round trip 6.3 ms
+[  0.16s] a: path is relay (starting point), round trip 1.0 ms
+[  2.16s] b: path is direct 203.0.113.2:4000 (5 direct probes in a row answered), round trip 0.4 ms
+[  3.16s] a: path is direct 198.51.100.2:4000 (5 direct probes in a row answered), round trip 1.3 ms
+[  8.13s] a: finished on direct 198.51.100.2:4000. received 101 by relay + 298 direct, 0 lost, longest gap 22 ms
+[  8.13s] b: finished on direct 203.0.113.2:4000. received 150 by relay + 248 direct, 0 lost, longest gap 22 ms
+relay carried:  7b7932b8 -> 55afa5bb: 158 frames, 1918 bytes, 0 dropped
+relay carried:  55afa5bb -> 7b7932b8: 109 frames, 1526 bytes, 0 dropped
 RESULT: both devices finished on direct, as expected
 
 === (b) router a is symmetric
-[  0.14s] a: STUN says my address 10.1.0.2:4000 looks like 203.0.113.2:10204
-[  0.14s] b: STUN says my address 10.2.0.2:4000 looks like 198.51.100.2:4000
-[  0.16s] a: path is relay (starting point), round trip 5.5 ms
-[  0.16s] b: path is relay (starting point), round trip 0.6 ms
-[ 12.14s] a: finished on relay. received 599 by relay + 0 direct, 0 lost, longest gap 23 ms
-[ 12.14s] b: finished on relay. received 599 by relay + 0 direct, 0 lost, longest gap 23 ms
-relay carried:  432ad71e -> dda8723f: 607 frames, 5504 bytes, 0 dropped
-relay carried:  dda8723f -> 432ad71e: 607 frames, 5504 bytes, 0 dropped
+[  0.13s] a: telling my peer to try 10.1.0.2:4000
+[  0.13s] a: STUN says I look like 203.0.113.2:1282
+[  0.13s] a: telling my peer to try 203.0.113.2:1282 or 10.1.0.2:4000
+[  0.13s] b: telling my peer to try 10.2.0.2:4000
+[  0.14s] b: telling my peer to try 198.51.100.2:4000 or 10.2.0.2:4000
+[  0.14s] b: STUN says I look like 198.51.100.2:4000
+[  0.16s] a: path is relay (starting point), round trip 0.7 ms
+[  0.16s] b: path is relay (starting point), round trip 6.3 ms
+[ 12.13s] a: finished on relay. received 599 by relay + 0 direct, 0 lost, longest gap 23 ms
+[ 12.13s] b: finished on relay. received 598 by relay + 0 direct, 0 lost, longest gap 24 ms
+relay carried:  a448159f -> 99684730: 609 frames, 5772 bytes, 0 dropped
+relay carried:  99684730 -> a448159f: 610 frames, 5780 bytes, 0 dropped
 RESULT: both devices finished on relay, as expected
 
 === (c) friendly routers, direct path cut for 8 s
-[  0.15s] a: STUN says my address 10.1.0.2:4000 looks like 203.0.113.2:4000
-[  0.15s] b: STUN says my address 10.2.0.2:4000 looks like 198.51.100.2:4000
-[  0.16s] a: path is relay (starting point), round trip 5.5 ms
-[  0.16s] b: path is relay (starting point), round trip 0.7 ms
-[  2.35s] a: path is direct 198.51.100.2:4000 (5 direct probes in a row answered), round trip 0.6 ms
-[  3.35s] b: path is direct 203.0.113.2:4000 (5 direct probes in a row answered), round trip 0.8 ms
+[  0.13s] a: telling my peer to try 10.1.0.2:4000
+[  0.14s] a: STUN says I look like 203.0.113.2:4000
+[  0.14s] a: telling my peer to try 203.0.113.2:4000 or 10.1.0.2:4000
+[  0.14s] b: telling my peer to try 10.2.0.2:4000
+[  0.14s] b: STUN says I look like 198.51.100.2:4000
+[  0.14s] b: telling my peer to try 198.51.100.2:4000 or 10.2.0.2:4000
+[  0.16s] a: path is relay (starting point), round trip 6.2 ms
+[  0.16s] b: path is relay (starting point), round trip 0.6 ms
+[  2.16s] a: path is direct 198.51.100.2:4000 (5 direct probes in a row answered), round trip 0.6 ms
+[  3.17s] b: path is direct 203.0.113.2:4000 (5 direct probes in a row answered), round trip 1.7 ms
 [  7.12s] --- the internet starts dropping direct UDP between the routers
-[  8.86s] b: path is relay (direct path silent for 2001 ms), round trip 0.9 ms
-[  8.86s] a: received nothing for 1741 ms
-[  8.87s] a: path is relay (direct path silent for 2001 ms), round trip 4.6 ms
-[  8.87s] b: received nothing for 1760 ms
-[ 15.13s] --- direct UDP works again
-[ 20.38s] b: path is direct 203.0.113.2:4000 (10 direct probes in a row answered), round trip 0.8 ms
-[ 20.39s] a: path is direct 198.51.100.2:4000 (10 direct probes in a row answered), round trip 0.8 ms
-[ 26.15s] b: finished on direct 203.0.113.2:4000. received 687 by relay + 525 direct, 87 lost, longest gap 1760 ms
-[ 26.15s] a: finished on direct 198.51.100.2:4000. received 737 by relay + 476 direct, 86 lost, longest gap 1741 ms
-relay carried:  ecebfa93 -> d0459193: 701 frames, 6742 bytes, 0 dropped
-relay carried:  d0459193 -> ecebfa93: 751 frames, 7142 bytes, 0 dropped
+[  8.67s] a: path is relay (direct path silent for 2001 ms), round trip 5.2 ms
+[  8.68s] b: path is relay (direct path silent for 2001 ms), round trip 1.1 ms
+[  8.68s] b: received nothing for 1560 ms
+[  8.68s] a: received nothing for 1562 ms
+[ 15.14s] --- direct UDP works again
+[ 20.19s] a: path is direct 198.51.100.2:4000 (10 direct probes in a row answered), round trip 0.7 ms
+[ 20.19s] b: path is direct 203.0.113.2:4000 (10 direct probes in a row answered), round trip 0.9 ms
+[ 26.14s] a: finished on direct 198.51.100.2:4000. received 727 by relay + 495 direct, 77 lost, longest gap 1562 ms
+[ 26.15s] b: finished on direct 203.0.113.2:4000. received 677 by relay + 545 direct, 77 lost, longest gap 1560 ms
+relay carried:  3021b38d -> c10cd417: 695 frames, 7030 bytes, 0 dropped
+relay carried:  c10cd417 -> 3021b38d: 745 frames, 7430 bytes, 0 dropped
+RESULT: both devices finished on direct, as expected
+
+=== (d) both devices behind the same router
+[  0.13s] b: telling my peer to try 10.1.0.3:4000
+[  0.14s] b: STUN says I look like 203.0.113.2:4000
+[  0.14s] b: telling my peer to try 203.0.113.2:4000 or 10.1.0.3:4000
+[  0.14s] a: telling my peer to try 10.1.0.2:4000
+[  0.14s] a: STUN says I look like 203.0.113.2:63099
+[  0.14s] a: telling my peer to try 203.0.113.2:63099 or 10.1.0.2:4000
+[  0.15s] a: path is relay (starting point), round trip 0.8 ms
+[  0.66s] b: path is relay (starting point), round trip 3.6 ms
+[  2.16s] a: path is direct 10.1.0.3:4000 (5 direct probes in a row answered), round trip 0.4 ms
+[  2.16s] b: path is direct 10.1.0.2:4000 (5 direct probes in a row answered), round trip 0.4 ms
+[  8.13s] b: finished on direct 10.1.0.2:4000. received 100 by relay + 299 direct, 0 lost, longest gap 23 ms
+[  8.14s] a: finished on direct 10.1.0.3:4000. received 101 by relay + 298 direct, 0 lost, longest gap 23 ms
+relay carried:  41211bb4 -> 6f984a35: 108 frames, 1518 bytes, 0 dropped
+relay carried:  6f984a35 -> 41211bb4: 108 frames, 1434 bytes, 2 dropped
 RESULT: both devices finished on direct, as expected
 ```
 
@@ -145,7 +202,9 @@ What to look for:
 
 - **(a)** The "longest gap" is about 20 ms, the normal spacing of the test packets. Moving from relay to direct lost nothing.
 - **(b)** Router a now picks a new random outside port for *every destination* (a **symmetric** NAT). The port STUN reported is only valid for talking to the STUN server, so b aims at the wrong port, and router b does not recognise the port that a's probes really come from. No hole, so they stay on the relay.
-- **(c)** After the cut, data stops for about 1.8 seconds. That is the 2-second limit, minus the time since the last good probe. Coming back takes about 5 seconds, for the 10 good probes, and loses nothing.
+- **(c)** After the cut, data stops for about 1.5 seconds. That is the 2-second limit, minus the time since the last good probe. Coming back takes about 5 seconds, for the 10 good probes, and loses nothing.
+- **(d)** Both devices share one public address, and this router does not send packets back in. They meet at the local addresses `10.1.0.2` and `10.1.0.3`. Here the programs were told to listen on "any address" (`0.0.0.0`) and found their local one themselves.
+- **"dropped" by the relay** is normal in the first moments: one device was logged in slightly before the other, so its first messages had nobody to go to.
 
 The tests, on Windows and then in the lab:
 
@@ -154,19 +213,25 @@ cargo test -p meshnet-connectivity -p meshnet-relay
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-connectivity /root/.cargo/bin/cargo test -p meshnet-connectivity -p meshnet-relay
 ```
 
-Expect 30 passes on each: 10 for formats and signatures, 11 for path logic, 9 for the relay and the whole thing together.
+Expect 44 passes on each: 15 for formats and signatures, 19 for path logic, 10 for the relay and the whole thing together.
 
-### A trap we fell into
+### Two traps we fell into
 
-At first device b never got a STUN answer, though the relay worked. The server has two network cards. Listening on "any address", it received b's question on one address and answered from the *other*. Router b saw a packet from a stranger and dropped it. TCP, which the relay uses, always answers from the right address; UDP does not. The STUN server must listen on one specific address.
+**A server with two network cards.** At first device b never got a STUN answer, though the relay worked. The server has two network cards. Listening on "any address", it received b's question on one address and answered from the *other*. Router b saw a packet from a stranger and dropped it. TCP, which the relay uses, always answers from the right address; UDP does not. The STUN server must listen on one specific address.
+
+**A switch that asks the firewall.** In (d), nothing got through between two devices on the *same* network. Linux can be set to pass even switched traffic through its router firewall, and in our lab it was, so our simulated router blocked its own neighbours. The demo turns that off for its simulated router.
 
 ## What works, what doesn't, what is unproven
 
 | Claim | How we know |
 |---|---|
-| Direct path between two port-preserving NATs; relay with one symmetric NAT | Linux lab, simulated routers |
-| Falls back when direct dies: 1.5 to 1.8 s of silence, 76 to 87 of the 50-per-second packets lost | Linux lab, three complete runs |
+| Direct path between two port-preserving NATs; relay with one symmetric NAT; direct between two devices on one local network | Linux lab, simulated routers |
+| Falls back when direct dies: 1.5 to 1.8 s of silence, 75 to 87 of the 50-per-second packets lost | Linux lab, six complete runs |
 | Forged, altered, replayed, late and misdirected probes never move the path | Tests, Windows and Linux |
+| Forged, replayed, oversized, malformed and misdirected address lists change nothing; a genuine list alone never moves the path | Tests, Windows and Linux |
+| A lost list is made good by the next one; a changed address reaches the peer and the path follows | Simulated network and clock, Windows and Linux |
+| A peer listing 960 different addresses in 10 minutes made us probe 135 of them, 1,350 small packets in all | Same |
+| A removed peer is neither heard nor probed, including packets already waiting | Test over local connections, Windows and Linux |
 | No flapping: a path going 4 s up, 4 s down for 10 minutes caused 2 switches; 5% random loss for 10 minutes caused none after the first | Simulated network and clock, Windows and Linux |
 | STUN reads the official samples (RFC 5769) and survives damaged input | Tests, Windows and Linux |
 | Relay refuses unknown devices, false identities, forbidden pairs and oversized frames; a stalled device does not delay others | Tests over local connections, Windows and Linux |
@@ -176,17 +241,24 @@ At first device b never got a STUN answer, though the relay worked. The server h
 
 - **Real routers and the real internet.** Real NATs vary more than our two simulated kinds. We cannot say how often direct will work.
 - **Windows Firewall.** Never tested between two PCs.
+- **Finding the local address on Windows.** The code is the same, but only the Linux lab has used it between two devices.
 - **Many devices, heavy traffic, long runs.** Never measured. The longest real run was 26 seconds, so keeping a router's note alive past its 30-second limit is designed for but not demonstrated.
 
 **Known limits:**
 
 - **The relay has no TLS.** Data is protected by the tunnel, but an observer sees which devices talk, and someone in the middle could take over a connection after login. Do not put it on the internet like this.
-- **Where does the probe key come from?** Still open. The caller must supply one secret per pair. Likely answers: derive it from both devices' tunnel keys, or have the control server hand it out (which would then know it).
+- **The probe key must be supplied by the caller**, one secret per pair. [Decision 0004](../../records/decisions/0004-device-identity.md) says how: derive it from both devices' tunnel keys.
+- **The relay can read address lists**, though not change them. Whoever runs it learns your local addresses as well as your public one.
+- **Only one local address is found**, that of the network card leading to the STUN server or relay. A second card, or a card used only for the local network, is missed. With another VPN active, the answer may be that VPN's address.
+- **A local address may belong to someone else.** `192.168.1.5` in your peer's home may be a printer in yours. It gets a few pings it does not understand.
+- **The first address to prove itself wins.** If both the public and the local one work, we do not prefer the shorter way.
+- **The limit on new addresses covers lists, not pings.** A bad peer that can fake its sending address can still make us ping and answer that address, though it must send a packet for each.
+- After a device restarts, someone in the middle can replay an old genuine list to it, until the next real one arrives. That costs a few pings.
 - Strangers can use up the relay's 1,024 connection slots for up to 5 seconds at a time, because a slot is taken before login. A public relay also needs a limit per address.
 - The relay limits connections and frame size, but not bandwidth. Its list of pairs is fixed at start.
 - If the relay connection dies silently, we may need up to 30 seconds to notice.
 - Probing costs each side roughly 470 bytes per second per direct peer, about 40 MB a day. Too much for phones or large networks.
-- Only the address you bind to and the STUN address are found. Other network cards are not searched, a peer cannot be removed yet, and IPv6 paths are untested.
+- IPv6 paths are untested.
 - If a device restarts with its clock set back, peers ignore its pings as "recorded" until the clock catches up. It then stays on the relay.
 
 ## Where is the code?
@@ -195,10 +267,11 @@ In reading order:
 
 1. `crates/connectivity/src/stun.rs`: "what is my public address?"
 2. `crates/connectivity/src/probe.rs`: is it really my peer answering?
-3. `crates/connectivity/src/path.rs`: which way should packets go? **The heart of it.** Then `tests/path.rs`, which plays out the bad cases.
-4. `crates/connectivity/src/endpoint.rs`: the real socket, tying it together.
-5. `crates/connectivity/src/relay_protocol.rs` and `apps/relay/src/lib.rs`: the two halves of the relay.
-6. `crates/connectivity/lab/demo.sh`: how to fake an internet.
+3. `crates/connectivity/src/addresses.rs`: where can my peer try me, and which addresses do we refuse?
+4. `crates/connectivity/src/path.rs`: which way should packets go? **The heart of it.** Then `tests/path.rs`, which plays out the bad cases.
+5. `crates/connectivity/src/endpoint.rs`: the real socket, tying it together.
+6. `crates/connectivity/src/relay_protocol.rs` and `apps/relay/src/lib.rs`: the two halves of the relay.
+7. `crates/connectivity/lab/demo.sh`: how to fake an internet.
 
 ## Words to know
 
@@ -207,6 +280,10 @@ In reading order:
 - **STUN**: a small protocol for asking "what address do you see me as?"
 - **Hole punching**: both sides send first, so both routers expect the other.
 - **Candidate**: an address that might work and is worth probing.
+- **Local (private) address**: one that only means something inside one home or office network.
+- **Address list**: the message in which a device tells its peer where to try it.
+- **Loopback**: `127.0.0.1`, an address by which a computer talks to itself.
+- **Multicast / broadcast**: one packet meant for a group of devices, or for all of them.
 - **Relay**: a public server that passes packets along.
 - **UDP / TCP**: UDP sends single packets with no promises; TCP is a reliable, ordered stream.
 - **HMAC**: a short tag that only someone with the shared key can make or check.

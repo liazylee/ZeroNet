@@ -18,10 +18,11 @@ use crate::identity::{InvalidHex, PeerId, parse_hex};
 
 pub const MAGIC: [u8; 4] = *b"MNP1";
 pub const LEN: usize = 89;
-const SIGNED_LEN: usize = LEN - 32;
+pub(crate) const TAG_LEN: usize = 32;
+const SIGNED_LEN: usize = LEN - TAG_LEN;
 
 /// Secret shared by exactly two peers. Where it comes from is the caller's
-/// business; see "open points" in the feature page.
+/// business; see decision 0004.
 #[derive(Clone)]
 pub struct ProbeKey([u8; 32]);
 
@@ -35,6 +36,21 @@ impl ProbeKey {
         mac.update(signed);
         mac.update(&receiver.0);
         mac
+    }
+
+    pub(crate) fn tag(&self, signed: &[u8], receiver: &PeerId) -> [u8; TAG_LEN] {
+        self.mac(signed, receiver).finalize().into_bytes().into()
+    }
+
+    pub(crate) fn check(
+        &self,
+        signed: &[u8],
+        receiver: &PeerId,
+        tag: &[u8],
+    ) -> Result<(), Rejected> {
+        self.mac(signed, receiver)
+            .verify_slice(tag)
+            .map_err(|_| Rejected::BadTag)
     }
 }
 
@@ -79,11 +95,14 @@ pub enum Rejected {
     WrongPeer,
     /// Forged or altered.
     BadTag,
-    /// A ping we have already seen, or one too old to tell.
+    /// A ping we have already seen, or one too old to tell; or an address list
+    /// no newer than the last one.
     Replayed,
     /// A pong for a ping we did not send on this route, that was already
     /// answered, or that we stopped waiting for.
     UnknownTransaction,
+    /// An address list that did not come over the relay.
+    WrongRoute,
 }
 
 pub fn looks_like_probe(packet: &[u8]) -> bool {
@@ -106,8 +125,7 @@ impl Probe {
         packet.extend(self.sender.0);
         packet.extend(self.transaction);
         packet.extend(self.sequence.to_be_bytes());
-        let tag = key.mac(&packet, receiver).finalize().into_bytes();
-        packet.extend(tag);
+        packet.extend(key.tag(&packet, receiver));
         packet
     }
 
@@ -125,9 +143,7 @@ impl Probe {
             return Err(Rejected::WrongPeer);
         }
         let (signed, tag) = packet.split_at(SIGNED_LEN);
-        key.mac(signed, local)
-            .verify_slice(tag)
-            .map_err(|_| Rejected::BadTag)?;
+        key.check(signed, local, tag)?;
         Ok(Self {
             kind: match signed[4] {
                 1 => Kind::Ping,
