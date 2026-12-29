@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Two simulated computers talk through the tunnel while tcpdump listens in two places:
 # on the wire between them, and on the virtual card inside the tunnel.
+# With the argument `kernel`, computer B runs the WireGuard built into Linux instead of ours.
 # Run as root in MeshNetLab. Everything created is named tun1* and removed on exit.
 set -euo pipefail
 
 export PATH="/root/.cargo/bin:$PATH"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/target-tunnel}"
 crate="$(cd "$(dirname "$0")/.." && pwd)"
+b_runs="${1:-ours}"
 marker='MESHNET-SECRET!!'
 
 cargo build --quiet --manifest-path "$crate/Cargo.toml" --example tunnel_demo
@@ -56,7 +58,16 @@ key_b="$("$demo" genkey "$work/b.key")"
 echo "A is $key_a"
 echo "B is $key_b"
 in_a "$demo" run tun1-tun 10.77.0.1 "$work/a.key" 192.0.2.1:51820 "$key_b" 10.77.0.2 192.0.2.2:51820 >"$work/a.log" 2>&1 &
-in_b "$demo" run tun1-tun 10.77.0.2 "$work/b.key" 192.0.2.2:51820 "$key_a" 10.77.0.1 192.0.2.1:51820 >"$work/b.log" 2>&1 &
+if [ "$b_runs" = kernel ]; then
+    echo "B uses the WireGuard in Linux $(uname -r)"
+    ip -n tun1-b link add tun1-tun type wireguard
+    in_b python3 "$crate/lab/kernel_wireguard.py" tun1-tun "$work/b.key" 51820 "$key_a" 10.77.0.1
+    ip -n tun1-b addr add 10.77.0.2/24 dev tun1-tun
+    ip -n tun1-b link set tun1-tun mtu 1280 up
+    echo ready >"$work/b.log"
+else
+    in_b "$demo" run tun1-tun 10.77.0.2 "$work/b.key" 192.0.2.2:51820 "$key_a" 10.77.0.1 192.0.2.1:51820 >"$work/b.log" 2>&1 &
+fi
 wait_for ready "$work/a.log"
 wait_for ready "$work/b.log"
 
@@ -68,11 +79,19 @@ wait_for 'listening on' "$work/inside.log"
 in_a ping -c 3 -i 0.3 -W 2 -p "$(printf %s "$marker" | od -An -tx1 | tr -d ' \n')" 10.77.0.2
 echo '-- the largest packet the tunnel card accepts (1280 bytes), fragmentation forbidden'
 in_a ping -c 1 -W 2 -M do -s 1252 10.77.0.2 | grep 'bytes from'
+if [ "$b_runs" = kernel ]; then
+    echo '-- 5 MB over TCP, from the kernel side to ours'
+    head -c 5000000 /dev/urandom >"$work/file"
+    in_b python3 -u -m http.server --directory "$work" --bind 10.77.0.2 8000 >"$work/http.log" 2>&1 &
+    wait_for Serving "$work/http.log"
+    in_a python3 -c 'import sys, urllib.request as u; sys.stdout.buffer.write(u.urlopen("http://10.77.0.2:8000/file", timeout=20).read())' >"$work/copy"
+    cmp "$work/file" "$work/copy" && echo 'arrived intact'
+fi
 sleep 0.5
 
 echo '== 4. What each listener saw'
-echo '-- on the wire:'
-tcpdump -n -r "$work/outside.pcap" 2>/dev/null
+echo "-- on the wire (the first 12 messages):"
+tcpdump -n -c 12 -r "$work/outside.pcap" 2>/dev/null
 echo '-- inside the tunnel:'
 tcpdump -n -r "$work/inside.pcap" 2>/dev/null
 outside="$(grep -aoF "$marker" "$work/outside.pcap" | wc -l || true)"

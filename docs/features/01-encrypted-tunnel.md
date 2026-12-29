@@ -104,7 +104,7 @@ PING 10.77.0.2 (10.77.0.2) 56(84) bytes of data.
 -- the largest packet the tunnel card accepts (1280 bytes), fragmentation forbidden
 1260 bytes from 10.77.0.2: icmp_seq=1 ttl=64 time=0.429 ms
 == 4. What each listener saw
--- on the wire:
+-- on the wire (the first 12 messages):
 23:11:14.212469 IP 192.0.2.1.51820 > 192.0.2.2.51820: UDP, length 148
 23:11:14.214892 IP 192.0.2.2.51820 > 192.0.2.1.51820: UDP, length 92
 23:11:14.216202 IP 192.0.2.1.51820 > 192.0.2.2.51820: UDP, length 32
@@ -122,6 +122,23 @@ PASS
 
 Notice what the wire still reveals: which two addresses are talking, when, and how much. A tunnel hides contents, not the fact that you are communicating.
 
+**The same demo against someone else's WireGuard.** Linux has its own WireGuard built in, written by other people. With `kernel`, computer B uses that instead of our code. It also copies a 5 MB file over TCP:
+
+```powershell
+wsl -d MeshNetLab -u root -- bash crates/tunnel/lab/demo.sh kernel
+```
+
+The part that differs, from a real run:
+
+```text
+B uses the WireGuard in Linux 5.15.167.4-microsoft-standard-WSL2
+...
+-- 5 MB over TCP, from the kernel side to ours
+arrived intact
+...
+PASS
+```
+
 **The tests.** On Windows, then on Linux. Each run takes about 6 seconds once compiled, because one test waits for a real 5-second retry:
 
 ```powershell
@@ -130,7 +147,7 @@ cargo test -p meshnet-tunnel
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-tunnel /root/.cargo/bin/cargo test -p meshnet-tunnel
 ```
 
-Both should end with `test result: ok. 14 passed; 0 failed` (followed by an empty documentation test section).
+Both should end with `test result: ok. 16 passed; 0 failed; 1 ignored` (followed by an empty documentation test section). The ignored test waits 95 real seconds for the tunnel to give up; add `-- --ignored` to run it.
 
 ## What works, what doesn't, what is unproven
 
@@ -148,12 +165,14 @@ Both should end with `test result: ok. 14 passed; 0 failed` (followed by an empt
 | 20% loss and scrambled order do no harm to the rest | tests |
 | 20,000 random or damaged inputs cause no crash | tests |
 | A lost handshake is retried, even while a flood of fake ones arrives | tests |
+| `Tunnel::connect` reaches a peer that was given up on | the slow test |
+| Works with the WireGuard built into Linux: we start, then ping and TCP | demo with `kernel` |
 | Private keys do not show up in debug output or parse errors | tests |
 
-**Doesn't work yet.** The last three come from reading boringtun's source, not from a test.
+**Doesn't work yet.** The last two come from reading boringtun's source, not from a test.
 
 - There is no usable VPN program. The demo handles one peer at a fixed address, and its key file is protected only by the script's settings.
-- After 90 seconds without an answer, boringtun gives up on a peer (`PeerStats::gave_up`). It tries again only when there is a packet to send, even if a keepalive is configured.
+- After 90 seconds without an answer, boringtun gives up on a peer (`PeerStats::gave_up`), and a keepalive does not wake it. It tries again only when there is a packet to send or the program calls `Tunnel::connect`, which the [engine](04-engine.md) does regularly.
 - While waiting for a handshake, at most 256 packets per peer are kept. Beyond that boringtun drops them silently, so our counters miss them.
 - If a computer restarts with its clock set back, peers that remember it reject its handshakes as repeats until the clock catches up.
 
@@ -163,7 +182,7 @@ Both should end with `test result: ok. 14 passed; 0 failed` (followed by an empt
 - **Key rotation.** WireGuard replaces session keys about every 2 minutes. boringtun does this, but none of our runs lasted long enough to see it.
 - **Speed.** Not measured. Each packet is copied into new memory, and one lock covers the whole tunnel in the demo.
 - **Real networks.** The demo's cable is virtual and perfect.
-- **Working with the official WireGuard programs.** Expected, since the protocol and key format are the same, but not tried.
+- **Working with other WireGuard programs.** Only the one in Linux was tried, only with us starting the connection. The official apps for Windows, macOS and phones were not.
 
 ## Where is the code?
 
@@ -173,7 +192,7 @@ In reading order:
 2. [`crates/tunnel/src/tunnel.rs`](../../crates/tunnel/src/tunnel.rs): the heart. Read `encrypt`, then `decrypt`, whose four steps are numbered.
 3. [`crates/tunnel/examples/tunnel_demo.rs`](../../crates/tunnel/examples/tunnel_demo.rs): what a program must do around the library, in three loops.
 4. [`crates/tunnel/tests/tunnel.rs`](../../crates/tunnel/tests/tunnel.rs): every attack in the first table, tried.
-5. [`crates/tunnel/lab/demo.sh`](../../crates/tunnel/lab/demo.sh): how to build two computers and a cable from nothing.
+5. [`crates/tunnel/lab/demo.sh`](../../crates/tunnel/lab/demo.sh): how to build two computers and a cable from nothing. [`kernel_wireguard.py`](../../crates/tunnel/lab/kernel_wireguard.py) sets up the WireGuard inside Linux.
 
 ## Words to know
 

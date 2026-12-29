@@ -10,6 +10,6 @@ mod packet;
 mod rule;
 
 pub use firewall::{Decision, DenyReason, Firewall, MemberError, Peers, RuleRejected};
-pub use meshnet_ipam::{DeviceId, NetworkId, Prefix};
+pub use meshnet_ipam::{DeviceId, NetworkId, Prefix, PrefixError};
 pub use packet::{Packet, ParseError, Transport};
 pub use rule::{Destination, PortRange, Ports, Rule, RuleError, RuleId, Service, ServiceError};
