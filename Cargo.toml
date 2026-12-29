@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = ["crates/tunnel", "crates/connectivity", "crates/ipam", "crates/policy", "apps/relay"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
