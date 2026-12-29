@@ -498,10 +498,17 @@ version = "0.1.0"
 [[package]]
 name = "meshnet-ipam"
 version = "0.1.0"
+dependencies = [
+ "ipnet",
+]
 
 [[package]]
 name = "meshnet-policy"
 version = "0.1.0"
+dependencies = [
+ "ipnet",
+ "meshnet-ipam",
+]
 
 [[package]]
 name = "meshnet-relay"

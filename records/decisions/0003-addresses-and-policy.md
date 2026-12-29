@@ -17,4 +17,4 @@ How do devices get unique virtual IPs, how do we notice clashing networks, and h
 **ipnet plus standard collections.** Rules are allow-only, grouped by network and source device, and scanned; no match means deny. Allow-only makes order irrelevant. Rules name devices, not IPs, so a reused address cannot inherit access. Released addresses are quarantined.
 
 ## Revisit if
-Profiling shows a problem, or we reach tens of thousands of prefixes. "Fast enough" is reasoned, not measured, until a benchmark exists.
+Profiling shows a problem, or we reach tens of thousands of prefixes. Measured 2026-12-29 with 300 peers and 299 rules per source: the slowest kind of decision took 0.2 to 1.1 µs (median). See [the feature page](../../docs/features/03-addresses-and-access.md).
