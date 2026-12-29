@@ -110,7 +110,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("   {story}");
         report(&claim, &in_use);
     }
-    for refused in ["0.0.0.0/0", "192.168.10.7/24"] {
+    for refused in ["0.0.0.0/0", "0.0.0.0/1", "192.168.10.7/24"] {
         if let Err(error) = refused.parse::<Prefix>() {
             println!("   Publishing {refused}\n   REFUSED  {error}");
         }

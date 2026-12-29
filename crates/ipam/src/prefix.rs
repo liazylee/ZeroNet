@@ -1,8 +1,8 @@
 use ipnet::Ipv4Net;
 use std::{fmt, net::Ipv4Addr, str::FromStr};
 
-/// An IPv4 block that is safe to use as a pool or a route: it is not the
-/// default route, and it is written with its first address.
+/// An IPv4 block that is safe to use as a pool or a route: it is not
+/// broader than /8, and it is written with its first address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Prefix(Ipv4Net);
 
@@ -10,8 +10,9 @@ pub struct Prefix(Ipv4Net);
 pub enum PrefixError {
     /// Not of the form `a.b.c.d/n`.
     Malformed(String),
-    /// `/0` means "the whole Internet". MeshNet never takes that over.
-    DefaultRoute,
+    /// Broader than any private network. `/0` is the whole Internet, and so are
+    /// two `/1` halves together. MeshNet never takes that over.
+    TooBroad(Ipv4Net),
     /// `192.168.10.7/24`: one machine, or its whole block? We don't guess.
     HostBitsSet {
         given: Ipv4Net,
@@ -19,10 +20,13 @@ pub enum PrefixError {
     },
 }
 
+/// `10.0.0.0/8` is the largest private block (RFC 1918).
+const BROADEST: u8 = 8;
+
 impl Prefix {
     pub fn new(net: Ipv4Net) -> Result<Self, PrefixError> {
-        if net.prefix_len() == 0 {
-            Err(PrefixError::DefaultRoute)
+        if net.prefix_len() < BROADEST {
+            Err(PrefixError::TooBroad(net))
         } else if net.addr() != net.network() {
             Err(PrefixError::HostBitsSet {
                 given: net,
@@ -63,7 +67,10 @@ impl fmt::Display for PrefixError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Malformed(text) => write!(f, "{text:?} is not an IPv4 block like 10.0.0.0/24"),
-            Self::DefaultRoute => write!(f, "/0 is the default route and cannot be claimed"),
+            Self::TooBroad(net) => write!(
+                f,
+                "{net} is broader than /{BROADEST}, the largest private network"
+            ),
             Self::HostBitsSet {
                 given,
                 did_you_mean,

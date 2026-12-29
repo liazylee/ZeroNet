@@ -73,6 +73,7 @@ Choices made while building:
 - **Rules name devices, not addresses.** If B leaves and a new device gets `10.10.0.3`, B's access does not come along.
 - **Released addresses rest.** Other machines may still believe `10.10.0.3` is B. The caller says until when. Never-used addresses are handed out first.
 - **Impossible rules cannot be written.** Ping has no ports, so the type for ping has nowhere to put one. `ping/443` fails when it is read, not when it is used.
+- **No route broader than `/8`.** Refusing only `0.0.0.0/0` is not enough: publishing `0.0.0.0/1` and `128.0.0.0/1` captures the whole internet too.
 - **When unsure, deny.** A large packet can be split into fragments, and only the first carries the ports. A rule about port 443 cannot judge the others, so they are refused.
 
 ## 4. Try it yourself
@@ -122,7 +123,9 @@ cargo run -q -p meshnet-policy --example site_access
    B joins a cafe Wi-Fi
    CONFLICT  192.168.10.0/24 same block as 192.168.10.0/24 (published by device 1 in network 1): the device could not tell the remote LAN from its own
    Publishing 0.0.0.0/0
-   REFUSED  /0 is the default route and cannot be claimed
+   REFUSED  0.0.0.0/0 is broader than /8, the largest private network
+   Publishing 0.0.0.0/1
+   REFUSED  0.0.0.0/1 is broader than /8, the largest private network
    Publishing 192.168.10.7/24
    REFUSED  192.168.10.7/24 is an address inside a block, did you mean 192.168.10.0/24?
 ```
@@ -181,7 +184,8 @@ What it means: a full 1 Gbit/s connection carries about 89,000 large packets per
 - **E cannot start a conversation with B.** It has no identity of its own to put in a rule.
 - **Closed TCP connections are not noticed.** Their flow stays until it times out.
 - **No limit per device.** One permitted device could fill the flow table and block new flows for everyone.
-- **`0.0.0.0/1` is accepted.** We refuse the default route, but not the known trick of publishing it as two halves.
+- **An approved route is not checked here.** A rule can name any block behind a gateway. The control server must make sure that block was published and approved.
+- **Rules have no end date.** They last until revoked.
 
 **Unproven:** behaviour under real traffic or many threads, and speed beyond 300 peers. A conflict is only found if we are told about the network: nothing reads a computer's real Wi-Fi address yet.
 

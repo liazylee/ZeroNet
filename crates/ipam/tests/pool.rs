@@ -30,14 +30,20 @@ fn drain(pool: &mut Pool) -> (Vec<Ipv4Addr>, Exhausted) {
 
 #[test]
 fn prefixes_are_validated() {
-    assert_eq!(
-        "0.0.0.0/0".parse::<Prefix>(),
-        Err(PrefixError::DefaultRoute)
-    );
-    assert_eq!(
-        "10.0.0.1/0".parse::<Prefix>(),
-        Err(PrefixError::DefaultRoute)
-    );
+    // The default route, also when disguised as two halves.
+    for broad in [
+        "0.0.0.0/0",
+        "10.0.0.1/0",
+        "0.0.0.0/1",
+        "128.0.0.0/1",
+        "10.0.0.0/7",
+    ] {
+        assert_eq!(
+            broad.parse::<Prefix>(),
+            Err(PrefixError::TooBroad(broad.parse().unwrap()))
+        );
+    }
+    assert!("10.0.0.0/8".parse::<Prefix>().is_ok());
     assert_eq!(
         "192.168.10.7/24".parse::<Prefix>(),
         Err(PrefixError::HostBitsSet {
