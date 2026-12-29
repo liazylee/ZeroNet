@@ -1,0 +1,3126 @@
+<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>MeshNet 项目规划与技术调研</title><style>
+*{box-sizing:border-box}html{scroll-padding-top:18px}body{margin:0;color:#1b3341;background:#eff3f5;font:15px/1.82 "Microsoft YaHei","PingFang SC",sans-serif}a{color:#036c73;text-decoration:none}a:hover{text-decoration:underline}nav{background:#102d3e;color:#b5cbc9;position:fixed;inset:0 auto 0 0;width:255px;overflow:auto;padding:21px 16px 40px}nav a{display:block;color:#e0eaef;font-size:14px;padding:4px 10px;border-radius:4px}nav a:hover{background:#225069;text-decoration:none}nav em{color:#6ed4c1;font:13px Consolas,monospace;margin-right:10px}nav label{display:block;font-size:11px;letter-spacing:2px;color:#99b7c8;margin:18px 10px 6px}.brand{font:bold 24px/1.8 Arial;margin-bottom:12px}.brand i{font:13px Consolas;color:#75d8c5}main{margin-left:255px;padding:24px clamp(14px,3vw,54px) 68px}article{max-width:1160px;margin:0 auto 26px;background:white;border:1px solid #dfe7ea;border-radius:12px;padding:clamp(22px,3.8vw,60px);overflow-wrap:anywhere}h1,h2,h3{line-height:1.45;color:#102d3e}h1{font-size:30px;margin:0 0 26px}h2{font-size:21px;border-left:4px solid #199887;padding-left:13px;margin:34px 0 16px}h3{font-size:17px}li{margin:7px 0}ol,ul{padding-left:1.6em}strong{color:#0e4050}header{background:#113849;color:white;padding:clamp(22px,4vw,55px);border-radius:8px;margin-bottom:30px}header h1{color:white;font-size:clamp(28px,3.2vw,46px);margin:18px 0 32px;line-height:1.35}.tag{color:#82e3d3;font-size:13px;letter-spacing:1px}.stats{display:flex;gap:15px;flex-wrap:wrap;border-top:1px solid #48707a;padding-top:20px}.stats span{flex:1;min-width:76px;font-size:13px;color:#c7e8e4}.stats b{font:600 29px Arial;display:block;color:white}.scroll,pre{overflow:auto}table{border-collapse:collapse;font-size:14px;line-height:1.65;width:100%;min-width:580px}th,td{border:1px solid #dce5e8;padding:10px 12px;text-align:left;vertical-align:top;min-width:72px}th{background:#e2f1ef;color:#13595a}tr:nth-child(even){background:#f6f9fa}#d13 table{min-width:760px}#d13 td:last-child{min-width:105px}code{font:14px/1.7 Consolas,"Microsoft YaHei",monospace;background:#edf3f4;padding:2px 4px}pre{background:#f3f7f8;padding:20px}pre code{padding:0;background:transparent}hr{border:none;border-top:1px solid #d5e0e5;margin:36px 0 15px}hr+p{font-size:13px}.topo{border:1px solid #c0ddd8;padding:18px;text-align:center;border-radius:8px;background:#f3f9f8}.cloud,.chain b{background:#17495c;color:white;border-radius:6px;padding:12px}.cloud{margin-top:8px}.chain{display:flex;align-items:center;justify-content:space-between;font-size:14px;gap:8px;flex-wrap:wrap;margin-bottom:15px}.chain b,.chain div{flex:auto}.chain hr{margin:6px 0}.dotted{padding:13px 0;border-bottom:1px dashed #90b4b2;margin-bottom:18px;font-size:13px}.topo small{color:#07675f;letter-spacing:1px}
+@media(max-width:850px){nav{position:static;width:auto;max-height:245px}nav a:not(.brand){display:inline-block}nav label{margin:10px}main{margin:0;padding:12px}article{padding:18px}h1{font-size:24px}.chain{flex-direction:column}.chain b{width:100%}}
+@media print{body{background:white;font-size:10pt}nav{display:none}main,article{margin:0;padding:0;border:0}article{break-before:page}#home{break-before:auto}header{background:white;padding:0}header *,.stats span,.stats b{color:#123!important}h2,h3{break-after:avoid}.scroll,pre{overflow:visible}pre{white-space:pre-wrap}table,#d13 table:first-child{min-width:0;font-size:8.5pt}th,td,#d13 td:last-child{min-width:0;padding:4px}tr{break-inside:avoid}}
+</style></head><body><nav><a href="#home" class="brand">MeshNet <i> / MVP</i></a><a href="#home">项目总览</a><label>需求与研究</label><a href="#d00"><em>00</em>需求基线与范围</a><a href="#d01"><em>01</em>技术调研与选型</a><a href="#d02"><em>02</em>系统架构与模块边界</a><label>模块方案</label><a href="#d03"><em>03</em>身份授权与安全</a><a href="#d04"><em>04</em>虚拟网卡与隧道引擎</a><a href="#d05"><em>05</em>节点发现与中继</a><a href="#d06"><em>06</em>子网网关与路由冲突</a><a href="#d07"><em>07</em>控制服务与数据模型</a><a href="#d08"><em>08</em>接口与同步协议</a><a href="#d09"><em>09</em>后台服务与管理入口</a><a href="#d10"><em>10</em>安装部署与运维</a><label>流程与交付</label><a href="#d11"><em>11</em>端到端业务流程</a><a href="#d12"><em>12</em>开发顺序与验证计划</a><a href="#d13"><em>13</em>验收矩阵与交付清单</a><a href="#d14"><em>14</em>决策风险与变更记录</a><a href="#d15"><em>15</em>完整项目目录</a><label>归档</label><a href="#source">原始 PRD　V1.0</a></nav><main><article id="home"><header><div class="tag">MESHNET　 /　研究与规划　　V 0.1</div><h1>虚拟组网与边缘设备<br>远程接入平台</h1><div class="stats"><span><b>14</b>逻辑部件</span><span><b>25</b>必做需求</span><span><b>23</b>验收标准</span><span><b>16</b>规划文档</span></div></header>
+<p><strong>私有化虚拟组网与边缘设备远程接入</strong>　|　PRD V1.0　|　方案 0.1　|　M0 待评审</p>
+<p>目标是让远程设备安全访问另一台计算机，或经现场网关访问未安装客户端的 IP 设备。常态优先直连，无法直连时走自建中继。管理员可审批、限权、撤销并查看实际生效结果。</p>
+<p><strong>当前交付</strong>　原始需求、16 份方案与管理文档、未来工程目录。预留工程目录仅含 Git 占位文件，尚未编写产品代码、初始化构建工程或执行网络实验。技术候选与时限建议均待评审。</p>
+<h2>从这里开始</h2>
+<ul>
+<li>想先看项目布局，读 <a href="#d15">15 完整项目目录</a> 和 <a href="#d02">02 系统架构与模块边界</a>。</li>
+<li>想走一遍用户操作，读 <a href="#d11">11 端到端业务流程</a> 和 <a href="#d06">06 子网网关与路由冲突</a>。</li>
+<li>想决定先做什么，读 <a href="#d01">01 技术调研与选型</a>、<a href="#d14">14 决策风险与变更记录</a> 和 <a href="#d12">12 开发顺序与验证计划</a>。</li>
+</ul>
+<h2>评审重点</h2>
+<ol>
+<li>三端都必须支持网关与后台自启。第一轮重点验证 macOS 系统扩展和 Windows 现有 NAT 共存，Linux 用作对照。</li>
+<li>管理员批准子网发布后，只有获得访问规则且本地无冲突的设备才能使用。验收同时核对网关是否真正拒绝未授权流量。</li>
+<li>控制端断线时，离线使用上限决定撤销最坏延迟。A16 的具体时间和容量指标尚未确定。A21 已明确要求连续运行至少 72 小时。</li>
+</ol>
+<h2>文档索引</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>分组</th>
+<th>文档</th>
+<th>评审问题</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>基线与架构</td>
+<td><a href="#d00">00 需求基线与范围</a></td>
+<td>哪些是 P0，哪些后置或排除</td>
+</tr>
+<tr>
+<td>基线与架构</td>
+<td><a href="#d01">01 技术调研与选型</a></td>
+<td>有哪些一手依据，候选方案如何比较</td>
+</tr>
+<tr>
+<td>基线与架构</td>
+<td><a href="#d02">02 系统架构与模块边界</a></td>
+<td>14 个部件落到哪个程序和共享库</td>
+</tr>
+<tr>
+<td>模块方案</td>
+<td><a href="#d03">03 身份授权与安全</a></td>
+<td>谁有权限，断控、过期和撤销怎么处理</td>
+</tr>
+<tr>
+<td>模块方案</td>
+<td><a href="#d04">04 虚拟网卡与隧道引擎</a></td>
+<td>三端如何接收和送出 IP 包</td>
+</tr>
+<tr>
+<td>模块方案</td>
+<td><a href="#d05">05 节点发现与中继</a></td>
+<td>发现、直连、回退和回切怎样配合</td>
+</tr>
+<tr>
+<td>模块方案</td>
+<td><a href="#d06">06 子网网关与路由冲突</a></td>
+<td>免改现场的回程如何工作，冲突何时阻断</td>
+</tr>
+<tr>
+<td>模块方案</td>
+<td><a href="#d07">07 控制服务与数据模型</a></td>
+<td>状态存在哪里，如何避免重号和审批冲突</td>
+</tr>
+<tr>
+<td>模块方案</td>
+<td><a href="#d08">08 接口与同步协议</a></td>
+<td>管理、设备、本地与中继如何交互</td>
+</tr>
+<tr>
+<td>模块方案</td>
+<td><a href="#d09">09 后台服务与管理入口</a></td>
+<td>后台状态、CLI 和六个管理页面如何对应</td>
+</tr>
+<tr>
+<td>模块方案</td>
+<td><a href="#d10">10 安装部署与运维</a></td>
+<td>如何安装、备份、升级、恢复和清理</td>
+</tr>
+<tr>
+<td>流程与管理</td>
+<td><a href="#d11">11 端到端业务流程</a></td>
+<td>入网、网关、恢复、撤权和退出如何走通</td>
+</tr>
+<tr>
+<td>流程与管理</td>
+<td><a href="#d12">12 开发顺序与验证计划</a></td>
+<td>各阶段的先后顺序及交付证据是什么</td>
+</tr>
+<tr>
+<td>流程与管理</td>
+<td><a href="#d13">13 验收矩阵与交付清单</a></td>
+<td>如何核验 A01 至 A23 和 18 项未来交付物</td>
+</tr>
+<tr>
+<td>流程与管理</td>
+<td><a href="#d14">14 决策风险与变更记录</a></td>
+<td>哪些事项有明确依据，哪些还要确认</td>
+</tr>
+<tr>
+<td>流程与管理</td>
+<td><a href="#d15">15 完整项目目录</a></td>
+<td>实际目录在哪里，各目录未来放什么</td>
+</tr>
+</tbody>
+</table></div>
+<h2>版本追踪</h2><p>项目采用本地 Git 仓库，主分支为 main。标签 planning-v0.1 标记首版规划，后续按需求或决策分次提交。Markdown 为维护原件，HTML 为该版阅读快照。</p><h2>基线与维护</h2>
+<p><a href="#source">原始 PRD V1.0</a> 与收到的附件逐字节一致。后续修改保留原件，先更新决策和需求追踪，再同步模块方案与验收矩阵。</p>
+<p>原件 SHA-256　<code>c6a40b3e860bf60d995cf39e92b6bda4e7890eb46353fbd71226008d66ece774</code></p></article><article id="d00"><h1>00 需求基线与范围</h1>
+<p><strong>基线</strong>　<a href="#source">用户原始 PRD V1.0</a> · 私有化 MVP · 暂用代号 MeshNet。原件逐字节归档，以下编号 P0-01 至 P0-25 仅供追踪。</p>
+<h2>产品要解决什么</h2>
+<p>现场 A 装一个客户端，远端 B 获得授权后，可按 IP 访问现场未安装客户端的设备 E。两端都没有公网 IP 时也要可用。管理员能回答谁可以访问什么、经哪条路、何时会失去权限。另一条主线是两台安装客户端的机器直接互访。</p>
+<p><strong>边界</strong>　按 PRD 第 17、19 节，MVP 采用三层 IP 网络。使用广播搜设备的工具可能找不到目标，验收应直接输入目标 IP。Linux、Windows、macOS 都要能作为普通节点与网关，三端都要后台自启。图形客户端可后置，Web 后台与 CLI 必交。</p>
+<h2>逐条追踪</h2>
+<p>“主文档”给出责任边界。A 为原验收号，V 为补充测试，见 <a href="#d13">13 验收矩阵与交付清单</a>。没有单列验收号的需求仍需验证。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>编号</th>
+<th>原始需求</th>
+<th>主文档</th>
+<th>验证</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>P0-01</td>
+<td>Rust 核心网络引擎。</td>
+<td><a href="#d04">04 虚拟网卡与隧道引擎</a></td>
+<td>V01</td>
+</tr>
+<tr>
+<td>P0-02</td>
+<td>Linux、Windows、macOS 客户端。</td>
+<td><a href="#d09">09 后台服务与管理入口</a></td>
+<td>A02 A03</td>
+</tr>
+<tr>
+<td>P0-03</td>
+<td>虚拟网络接口。</td>
+<td><a href="#d04">04 虚拟网卡与隧道引擎</a></td>
+<td>A07 A23</td>
+</tr>
+<tr>
+<td>P0-04</td>
+<td>设备身份及认证。</td>
+<td><a href="#d03">03 身份授权与安全</a></td>
+<td>A04 A05</td>
+</tr>
+<tr>
+<td>P0-05</td>
+<td>虚拟 IP 分配。</td>
+<td><a href="#d07">07 控制服务与数据模型</a></td>
+<td>A06</td>
+</tr>
+<tr>
+<td>P0-06</td>
+<td>多节点虚拟组网。</td>
+<td><a href="#d04">04 虚拟网卡与隧道引擎</a></td>
+<td>A07 A15</td>
+</tr>
+<tr>
+<td>P0-07</td>
+<td>加密通信。</td>
+<td><a href="#d04">04 虚拟网卡与隧道引擎</a></td>
+<td>A11</td>
+</tr>
+<tr>
+<td>P0-08</td>
+<td>P2P 连接及 NAT 穿透。</td>
+<td><a href="#d05">05 节点发现与中继</a></td>
+<td>A08</td>
+</tr>
+<tr>
+<td>P0-09</td>
+<td>VPS 中继服务。</td>
+<td><a href="#d05">05 节点发现与中继</a></td>
+<td>A09</td>
+</tr>
+<tr>
+<td>P0-10</td>
+<td>直接连接与中继自动切换。</td>
+<td><a href="#d05">05 节点发现与中继</a></td>
+<td>A10</td>
+</tr>
+<tr>
+<td>P0-11</td>
+<td>系统后台服务。</td>
+<td><a href="#d09">09 后台服务与管理入口</a></td>
+<td>A20</td>
+</tr>
+<tr>
+<td>P0-12</td>
+<td>开机自动启动。</td>
+<td><a href="#d09">09 后台服务与管理入口</a></td>
+<td>A03</td>
+</tr>
+<tr>
+<td>P0-13</td>
+<td>自动重新连接。</td>
+<td><a href="#d05">05 节点发现与中继</a></td>
+<td>A19</td>
+</tr>
+<tr>
+<td>P0-14</td>
+<td>子网网关及局域网访问。</td>
+<td><a href="#d06">06 子网网关与路由冲突</a></td>
+<td>A12 A13</td>
+</tr>
+<tr>
+<td>P0-15</td>
+<td>子网路由审批。</td>
+<td><a href="#d06">06 子网网关与路由冲突</a></td>
+<td>A14 V02</td>
+</tr>
+<tr>
+<td>P0-16</td>
+<td>源地址转换。</td>
+<td><a href="#d06">06 子网网关与路由冲突</a></td>
+<td>A13 V02</td>
+</tr>
+<tr>
+<td>P0-17</td>
+<td>网络地址冲突检测。</td>
+<td><a href="#d06">06 子网网关与路由冲突</a></td>
+<td>A17</td>
+</tr>
+<tr>
+<td>P0-18</td>
+<td>基础访问权限控制。</td>
+<td><a href="#d03">03 身份授权与安全</a></td>
+<td>A14 A15 A16</td>
+</tr>
+<tr>
+<td>P0-19</td>
+<td>中央控制服务器。</td>
+<td><a href="#d07">07 控制服务与数据模型</a></td>
+<td>A04 A22</td>
+</tr>
+<tr>
+<td>P0-20</td>
+<td>数据持久化。</td>
+<td><a href="#d07">07 控制服务与数据模型</a></td>
+<td>A18</td>
+</tr>
+<tr>
+<td>P0-21</td>
+<td>管理 API。</td>
+<td><a href="#d08">08 接口与同步协议</a></td>
+<td>V03</td>
+</tr>
+<tr>
+<td>P0-22</td>
+<td>命令行工具。</td>
+<td><a href="#d09">09 后台服务与管理入口</a></td>
+<td>A20 V04</td>
+</tr>
+<tr>
+<td>P0-23</td>
+<td>基础 Web 管理后台。</td>
+<td><a href="#d09">09 后台服务与管理入口</a></td>
+<td>A22</td>
+</tr>
+<tr>
+<td>P0-24</td>
+<td>客户端安装及卸载。</td>
+<td><a href="#d10">10 安装部署与运维</a></td>
+<td>A02 A23</td>
+</tr>
+<tr>
+<td>P0-25</td>
+<td>服务端统一部署。</td>
+<td><a href="#d10">10 安装部署与运维</a></td>
+<td>A01</td>
+</tr>
+</tbody>
+</table></div>
+<h2>P1 增强项</h2>
+<ul>
+<li>桌面图形客户端。</li>
+<li>系统托盘管理。</li>
+<li>虚拟子网地址映射。</li>
+<li>多中继服务器。</li>
+<li>中继服务器自动选择。</li>
+<li>子网网关故障切换。</li>
+<li>多站点局域网互联。</li>
+<li>客户端自动更新。</li>
+<li>详细网络诊断。</li>
+<li>高级访问控制。</li>
+<li>自定义 DNS。</li>
+<li>数据备份自动化。</li>
+</ul>
+<h2>P2 扩展项</h2>
+<ul>
+<li>Android 客户端。</li>
+<li>iOS 客户端。</li>
+<li>OpenWrt 专用客户端。</li>
+<li>边缘设备自动发现。</li>
+<li>边缘设备资产管理。</li>
+<li>边缘设备在线监控。</li>
+<li>网络拓扑可视化。</li>
+<li>企业单点登录。</li>
+<li>多租户管理。</li>
+<li>高可用控制服务器。</li>
+<li>互联网出口节点。</li>
+<li>二层虚拟网络支持。</li>
+</ul>
+<h2>MVP 明确排除</h2>
+<ul>
+<li>与 ZeroTier 原生协议兼容。</li>
+<li>与其他虚拟组网产品协议兼容。</li>
+<li>完整二层虚拟以太网。</li>
+<li>跨网络广播及组播发现。</li>
+<li>非 IP 网络协议转发。</li>
+<li>实时工业控制及确定性网络保证。</li>
+<li>大规模商业计费系统。</li>
+<li>公有云 SaaS 运营平台。</li>
+<li>强制依赖图形客户端。</li>
+<li>强制依赖第三方公共控制或中继服务。</li>
+</ul>
+<h2>容易误读的边界</h2>
+<ul>
+<li>P0 支持多个相互隔离的网络、一个网关发布多条路由、多个客户端并发。多站点双向互联和自动故障切换留到 P1。</li>
+<li>P0 要有手动升级、备份恢复和基本诊断。自动更新、自动备份与详细诊断归 P1。</li>
+<li>第 16 节的 7×24 是运行目标。A21 的 72 小时是验收下限，不能代替长期运维指标。</li>
+<li>第 20 节列出未来交付责任，本次交付是调研和规划。IP 版本、支持系统版本及容量目标仍需决策。</li>
+</ul>
+<hr />
+<p><a href="#home">项目首页</a> · <a href="#d01">01 技术调研与选型</a></p></article><article id="d01"><h1>01 技术调研与选型</h1>
+<p><strong>研究方式</strong>　按 PRD 场景对照标准、上游项目和操作系统文档。资料核对日期为 2026-12-29（工作区日期）。下表区分已知能力、方案建议和仍需实验的判断。未编译依赖、未搭建网络或开展实机测试。</p>
+<h2>先看产品差异</h2>
+<p><a href="https://docs.zerotier.com/protocol/">ZeroTier 协议说明</a> 描述以太网交换与二层桥接。这里仅借鉴入网体验。PRD 明确把二层放到 P2，所以核心接口处理 IP 包即可。<a href="https://tailscale.com/docs/reference/connection-types">Tailscale 的连接示例</a> 展示了先经中继再转直连的过程，<a href="https://tailscale.com/docs/features/subnet-routers">子网路由说明</a> 说明默认 SNAT 会改变源地址。两点分别用于设计快速可用路径和免改现场回程。所有必需服务均须能在私有环境自建。</p>
+<h2>技术决策表</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>议题</th>
+<th>推荐先验证</th>
+<th>其他路线与取舍</th>
+<th>定案前必须证明</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>三层数据面</td>
+<td>Rust 共享引擎加平台虚拟接口</td>
+<td>二层 TAP 额外处理以太帧和广播，超出 MVP</td>
+<td>真实平台可读写、可销毁、多网络不串流</td>
+</tr>
+<tr>
+<td>加密隧道</td>
+<td>优先评估 BoringTun 库，复用 WireGuard 协议</td>
+<td>各系统原生实现需要分别适配授权与中继路径，作为备选</td>
+<td>跨架构构建、许可证、安全维护、密钥轮换、吞吐与路径切换</td>
+</tr>
+<tr>
+<td>直连</td>
+<td>私有 STUN 收集映射，按 ICE 思路检查候选对</td>
+<td>完整 ICE 可复用标准状态机，需要确认 Rust 库集成及对同一 UDP 端口的控制</td>
+<td>同 LAN、跨 NAT、换网、受限 UDP 四类环境可解释</td>
+</tr>
+<tr>
+<td>中继</td>
+<td>先评估通过 WSS 传输加密数据报，按设备对授权</td>
+<td>TURN 有标准分配与权限机制，需补充设备身份绑定和配额。WSS 有队头阻塞与代理超时风险</td>
+<td>禁外发 UDP 后能用，慢连接不拖垮其他节点，业务数据对中继保密</td>
+</tr>
+<tr>
+<td>网关</td>
+<td>Linux 先做系统转发基准，另两端并行验证系统能力与用户态 NAT</td>
+<td>静态回程路由需改现场基础设施，不能作为默认前提。仅端口代理无法代表三层网关</td>
+<td>授权 TCP、UDP 和必要控制报文能回程，多客户端状态隔离、撤销、卸载</td>
+</tr>
+<tr>
+<td>数据库</td>
+<td>PostgreSQL 单实例</td>
+<td>SQLite 可减少部署组件，需要另行验证并发审批和网段判断</td>
+<td>并发分配不重号、并发审批不漏冲突、恢复后权限一致</td>
+</tr>
+<tr>
+<td>控制同步</td>
+<td>HTTPS 管理，设备长连接通知后按版本拉取快照</td>
+<td>定时轮询易部署但限制在线撤销速度。保留断线补拉</td>
+<td>乱序、漏通知与重启不恢复已撤销权限</td>
+</tr>
+<tr>
+<td>打包</td>
+<td>单 VPS 评估 Compose，控制和中继可分开运行</td>
+<td>原生服务适合无容器环境，升级和备份编排工作增加</td>
+<td>空机部署、改域名端口、独立中继、升级回滚和灾备演练</td>
+</tr>
+</tbody>
+</table></div>
+<h2>一手资料与适用范围</h2>
+<ol>
+<li><a href="https://docs.kernel.org/networking/tuntap.html">Linux TUN/TAP</a> 区分 IP 包和以太帧。<a href="https://www.netfilter.org/projects/nftables/manpage.html">nftables 手册</a> 给出 SNAT 和 masquerade 的处理位置。须另测规则与宿主防火墙共存。</li>
+<li><a href="https://www.wireguard.com/">WireGuard 的密钥路由</a> 说明对端公钥与地址的关联。<a href="https://github.com/cloudflare/boringtun">BoringTun 上游</a> 区分协议库和网络栈。库的支持表不能证明 Windows ARM64、macOS ARM64 及网关能力均可用。冻结依赖时需记录版本、维护状态和再分发条款。</li>
+<li><a href="https://www.rfc-editor.org/rfc/rfc8489.html">RFC 8489</a> 说明 STUN 的映射发现能力。<a href="https://www.rfc-editor.org/rfc/rfc8445.html">RFC 8445</a> 说明 ICE 连通性检查。<a href="https://www.rfc-editor.org/rfc/rfc8656.html">RFC 8656</a> 说明 TURN 分配与按 IP 授权的局限。获取映射地址不能保证打洞成功。</li>
+<li><a href="https://www.rfc-editor.org/rfc/rfc6455.html">RFC 6455</a> 定义 WebSocket 二进制消息，<a href="https://www.rfc-editor.org/rfc/rfc8446.html">RFC 8446</a> 定义 TLS 1.3 与证书验证。外层连接终止于中继，内层隧道必须一直加密到对端。</li>
+<li><a href="https://www.wintun.net/">Wintun</a> 提供 Windows 三层接口。<a href="https://learn.microsoft.com/en-us/windows-server/virtualization/hyper-v/setup-nat-network">微软 WinNAT 部署说明</a> 指出单主机内部 NAT 前缀限制。该文针对 Hyper-V 环境，不能据此推断任意虚拟接口都能直接使用 WinNAT。</li>
+<li><a href="https://developer.apple.com/documentation/technotes/tn3120-expected-use-cases-for-network-extension-packet-tunnel-providers">Apple TN3120</a> 限定包隧道用途，<a href="https://developer.apple.com/documentation/technotes/tn3134-network-extension-provider-deployment">TN3134</a> 区分用户和系统上下文。<a href="https://developer.apple.com/videos/play/wwdc2025/234/">Apple 平台说明</a> 建议 VPN 使用 Network Extension。需单独验证无人登录、转发及签名分发，不默认依赖直接修改系统路由或 PF。</li>
+<li><a href="https://www.postgresql.org/docs/current/datatype-net-types.html">PostgreSQL 地址类型</a> 区分主机地址与规范前缀，<a href="https://www.postgresql.org/docs/current/functions-net.html">网络运算符</a> 可用于包含关系判断。数据库检查无法获知客户端当前物理路由，仍需本机复核。</li>
+</ol>
+<h2>选型结论</h2>
+<p>推荐先验证三端网关及权限回收，再冻结隧道和中继接口。任何候选失败都要保留失败环境与证据。可替换实现，不能直接把对应 P0 验收项删掉。实验安排见 <a href="#d12">12 开发顺序与验证计划</a>。</p>
+<hr />
+<p><a href="#d00">00 需求基线与范围</a> · <a href="#home">项目首页</a> · <a href="#d02">02 系统架构与模块边界</a></p></article><article id="d02"><h1>02 系统架构与模块边界</h1>
+<p><strong>对应 PRD 第 2、3、6 至 10、16 节。</strong> 建议单仓管理，共享 Rust 库，控制端合并部署，中继保留独立运行能力。以下为设计草案。</p>
+<h2>部署关系</h2>
+<div class="topo"><small>控制面　·　私有 VPS</small><div class="cloud">Web 管理　↔　控制服务 / 发现 / API　↔　数据库</div><div class="dotted">两端分别向控制服务认证并同步配置</div><div class="chain"><b>远端 B<br>后台服务</b><div>←　加密直连　→<hr>←　中继转发密文　→</div><b>现场 A<br>网关服务</b><strong>授权<br>SNAT →</strong><b>设备 E<br>免装客户端</b></div><small>数据面　·　远端到现场</small></div>
+<p>两条数据路径择一使用。控制端负责告诉 B 可以联系谁，B 与 A 负责校验每个流是否允许。中继只收发密文及必要寻址信息。控制和中继可以同机，控制进程不参与业务包转发。</p>
+<h2>逐部件归属</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>编号</th>
+<th>部件</th>
+<th>必要性</th>
+<th>计划落点</th>
+<th>设计</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>C01</td>
+<td>核心网络引擎</td>
+<td>是</td>
+<td>crates/engine、tunnel、connectivity</td>
+<td><a href="#d04">04 虚拟网卡与隧道引擎</a></td>
+</tr>
+<tr>
+<td>C02</td>
+<td>客户端后台服务</td>
+<td>是</td>
+<td>apps/agent</td>
+<td><a href="#d09">09 后台服务与管理入口</a></td>
+</tr>
+<tr>
+<td>C03</td>
+<td>虚拟网络接口</td>
+<td>是</td>
+<td>platform 下的三个适配层</td>
+<td><a href="#d04">04 虚拟网卡与隧道引擎</a></td>
+</tr>
+<tr>
+<td>C04</td>
+<td>命令行管理工具</td>
+<td>是</td>
+<td>apps/cli</td>
+<td><a href="#d09">09 后台服务与管理入口</a></td>
+</tr>
+<tr>
+<td>C05</td>
+<td>子网网关模块</td>
+<td>是</td>
+<td>crates/gateway + platform</td>
+<td><a href="#d06">06 子网网关与路由冲突</a></td>
+</tr>
+<tr>
+<td>S01</td>
+<td>中央控制服务器</td>
+<td>是</td>
+<td>apps/control + crates/control-domain</td>
+<td><a href="#d07">07 控制服务与数据模型</a></td>
+</tr>
+<tr>
+<td>S02</td>
+<td>节点发现服务</td>
+<td>是</td>
+<td>apps/control 发现模块</td>
+<td><a href="#d05">05 节点发现与中继</a></td>
+</tr>
+<tr>
+<td>S03</td>
+<td>流量中继服务</td>
+<td>是</td>
+<td>apps/relay</td>
+<td><a href="#d05">05 节点发现与中继</a></td>
+</tr>
+<tr>
+<td>S04</td>
+<td>数据持久化模块</td>
+<td>是</td>
+<td>crates/storage + db</td>
+<td><a href="#d07">07 控制服务与数据模型</a></td>
+</tr>
+<tr>
+<td>S05</td>
+<td>管理 API</td>
+<td>是</td>
+<td>apps/control + contracts/admin-api</td>
+<td><a href="#d08">08 接口与同步协议</a></td>
+</tr>
+<tr>
+<td>U01</td>
+<td>Web 管理后台</td>
+<td>是</td>
+<td>apps/web-admin</td>
+<td><a href="#d09">09 后台服务与管理入口</a></td>
+</tr>
+<tr>
+<td>U02</td>
+<td>桌面图形客户端</td>
+<td>可选</td>
+<td>P1 复用 local-ipc，暂不建目录</td>
+<td><a href="#d09">09 后台服务与管理入口</a></td>
+</tr>
+<tr>
+<td>D01</td>
+<td>客户端安装与卸载程序</td>
+<td>是</td>
+<td>packaging</td>
+<td><a href="#d10">10 安装部署与运维</a></td>
+</tr>
+<tr>
+<td>D02</td>
+<td>服务端部署程序</td>
+<td>是</td>
+<td>deploy</td>
+<td><a href="#d10">10 安装部署与运维</a></td>
+</tr>
+</tbody>
+</table></div>
+<h2>模块间约定</h2>
+<ul>
+<li>控制面持有网络、成员、地址、路由、规则和配置版本的权威记录。发现模块只为有互通需求的设备对发布短期候选地址。注册表不给数据面直接读写。</li>
+<li>本地服务负责托管身份、同步配置、驱动引擎。共享引擎只依赖抽象接口，平台层提供收发包、路由差异、密钥存储和服务生命周期。macOS 若须由系统扩展持有接口，引擎可由扩展承载，本地服务负责协调。</li>
+<li>从本机到网络的顺序为查目的网络 → 对端及路由选择 → 访问控制 → 加密 → 选路。从网络到本机的顺序为认证解密 → 核验来源和授权 → 本地交付或网关转发。管理页面和 CLI 无权直接注入业务流量。</li>
+<li>服务端和客户端共享策略语义及测试样例。服务端计算最少可见对象，接收节点和网关必须独立执行授权。发送端过滤只用于提前拒绝。</li>
+<li>设备可入多个网络。每个网络独立管理对端、路由、密钥上下文和版本。系统路由无法消除歧义时阻止冲突项，保留其余可用网络。</li>
+</ul>
+<h2>故障边界</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>故障</th>
+<th>仍可使用</th>
+<th>必须暂停或收回</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Web 或 CLI 关闭</td>
+<td>后台服务和已授权连接</td>
+<td>当前管理会话</td>
+</tr>
+<tr>
+<td>控制服务或数据库不可用</td>
+<td>有效租约内的既有直连，票据仍有效的既有中继</td>
+<td>新增权限、入网、续租，过期后停止相应转发</td>
+</tr>
+<tr>
+<td>中继不可用</td>
+<td>已建立直连及可建立的新直连</td>
+<td>无直连的会话显示失败，带退避重试</td>
+</tr>
+<tr>
+<td>网关失联</td>
+<td>普通节点互通、其他网关</td>
+<td>停用相关路由并阻止流量误入其他出口</td>
+</tr>
+<tr>
+<td>单个接口异常</td>
+<td>其他网络尽量保持</td>
+<td>受影响网络先拒绝流量，再重建和对账</td>
+</tr>
+</tbody>
+</table></div>
+<hr />
+<p><a href="#d01">01 技术调研与选型</a> · <a href="#home">项目首页</a> · <a href="#d03">03 身份授权与安全</a></p></article><article id="d03"><h1>03 身份授权与安全</h1>
+<p><strong>对应 C01、C02、S01、S03、S05，PRD 第 3.2、6、10.2、16 节。</strong> 安全边界以已认证设备、有效网络成员资格和明确的访问许可为准。</p>
+<h2>身份与信任关系</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>对象</th>
+<th>建议证明方式</th>
+<th>生命周期</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>管理员、普通用户</td>
+<td>HTTPS 登录，成熟密码哈希库，服务端会话与角色检查</td>
+<td>首次设置管理员，禁止通用默认口令。禁用后终止会话</td>
+</tr>
+<tr>
+<td>设备</td>
+<td>本机生成设备身份，首次通过受信 TLS 和一次性登记凭据提交公钥，后续评估双向 TLS</td>
+<td>登记只建立设备记录，按网络独立审批。重装丢失身份须重新登记</td>
+</tr>
+<tr>
+<td>隧道对端</td>
+<td>每网络独立隧道密钥，由已认证通道绑定到成员、公钥和虚拟地址</td>
+<td>私钥只在本机，换钥验证新绑定并撤旧。禁止复用登录凭据</td>
+</tr>
+<tr>
+<td>中继会话</td>
+<td>短期凭据绑定网络、发送方、接收方、用途和截止时间</td>
+<td>每次建立时核验，在线接收撤销，到期关闭。不可据此获取业务明文</td>
+</tr>
+</tbody>
+</table></div>
+<p>首次信任须校验服务器名称和证书链，私有 CA 由安装流程显式导入。管理服务是授权与公钥绑定的信任根，失陷可能导致错误绑定。上线前应限制管理域访问、保护签发材料并演练替换。中继与外部网络均不被信任读取业务。</p>
+<h2>规则模型</h2>
+<ul>
+<li>管理角色与数据访问分开。管理员只在所属管理范围变更配置，普通用户默认只能查看本人获授资源或提交申请。管理角色本身不给设备访问权。</li>
+<li>P0 建议只支持显式允许，未命中即拒绝。匹配项为网络、源设备、目标设备或子网内 IP、协议和适用端口。目标设备身份须解析到当前成员，不能沿用回收前的 IP 授权。</li>
+<li>转发前检查成员有效、来源绑定、目标路由已批且启用、网关在线、规则匹配。禁止用客户端自报身份替代已认证对端。未明确允许的跨网流量拒绝。</li>
+<li>仅对已允许流放行对应返回流量，限定方向和超时。ICMP 采用显式类型范围。对无法确定端口的分片需安全重组或拒绝，不能按任意端口放行。策略撤销同步删除关联连接状态。</li>
+</ul>
+<h2>吊销与控制端失联</h2>
+<ol>
+<li>管理员提交禁用设备、移除成员或撤销规则。服务端在同一事务写入变更、审计和新版本，停止签发相关租约与中继票据。</li>
+<li>向受影响的来源、接收方、网关和中继发送失效事件。执行端先收紧策略并终止对应流，再清理路由、对端或映射，最后回执。单条规则撤销不得影响仍获准的其他流。</li>
+<li>离线端仅在最后一次可信授权的原有效期内使用已有配置。心跳、重启、本地改时和反复读取缓存均不能延长租约。运行时使用单调计时上界，重启后时间不可信则等待在线确认。</li>
+<li>恢复连接先核对版本。遇到断档拉取全量，缓存不得覆盖更新的吊销记录。身份认证失败与临时断网要分开显示。</li>
+</ol>
+<p><strong>A16 待定口径</strong>　建议实验起点为在线撤销 30 秒内、离线租约上限 5 分钟，每 60 秒尝试续租。均为讨论值，PRD 未给数字。离线最长可用时间直接决定最坏撤销窗口，不能同时承诺长时离线和即时吊销。各层有效期取最早截止，计入时钟误差和执行延迟。控制端宕机期间无法受理新的管理变更，单测既有租约到期。</p>
+<h2>安全验收证据</h2>
+<p>只使用隔离测试数据。对比链路和中继终止外层 TLS 后所见内容，核查内层仅密文、中继无隧道私钥，结合依赖审查与双端验证。日志只留请求号、主体标识、动作、资源、结果、版本、时间及必要原因。禁止私钥、口令、票据和业务明文。边缘设备与网关之间另按现场协议保护。</p>
+<hr />
+<p><a href="#d02">02 系统架构与模块边界</a> · <a href="#home">项目首页</a> · <a href="#d04">04 虚拟网卡与隧道引擎</a></p></article><article id="d04"><h1>04 虚拟网卡与隧道引擎</h1>
+<p><strong>对应 C01、C03，PRD 第 3、4、16 节。</strong> 目标是让普通应用通过操作系统 IP 路由访问授权目标。三端共享引擎，各自负责系统操作。</p>
+<h2>接口契约</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>输入</th>
+<th>引擎负责</th>
+<th>输出或失败处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>已验证网络快照</td>
+<td>核对网络、版本、地址、租约和冲突</td>
+<td>分网络应用结果，拒绝旧版本</td>
+</tr>
+<tr>
+<td>本地 IP 包</td>
+<td>根据所属网络和目标，查对端或网关，再执行策略</td>
+<td>交给对应对端会话加密，无匹配时丢弃并分类计数</td>
+</tr>
+<tr>
+<td>直连或中继密文</td>
+<td>交成熟协议库认证解密，核对网络、源地址与对端</td>
+<td>写入本地接口，或提交已授权网关。无效包不注入</td>
+</tr>
+<tr>
+<td>接口、地址或默认出口变化</td>
+<td>重查物理路由和候选地址，失效旧路径</td>
+<td>重建受影响接口，避免控制与中继连接递归走入隧道</td>
+</tr>
+<tr>
+<td>离网、吊销或卸载</td>
+<td>禁止新流，关闭会话，按归属释放资源</td>
+<td>输出清理清单和未完成项，重试不误删其他服务配置</td>
+</tr>
+</tbody>
+</table></div>
+<h2>三端验证范围</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>平台</th>
+<th>接口候选</th>
+<th>首轮实测重点</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Linux</td>
+<td>TUN、系统路由管理接口</td>
+<td>最小网络权限、多接口并发、进程异常后路由回收</td>
+</tr>
+<tr>
+<td>Windows</td>
+<td>Wintun 与受支持的系统 IP 接口</td>
+<td>驱动分发、服务账号、路由优先级、多网卡、驱动共享及卸载</td>
+</tr>
+<tr>
+<td>macOS</td>
+<td>Network Extension 包隧道和系统扩展</td>
+<td>权限声明、授权安装、系统启动、单隧道承载多逻辑网络的可行性</td>
+</tr>
+</tbody>
+</table></div>
+<p>逻辑网络和物理接口分开建模。若平台只允许一个活跃包隧道，须证明能按无歧义前缀划分网络，并在解密后保留来源归属。重复地址不得凭接口顺序猜测，无法安全区分时反馈冲突。平台依据见 <a href="#d01">01 技术调研与选型</a>。</p>
+<h2>生命周期与性能</h2>
+<ol>
+<li>应用快照前读取本机地址和路由，生成变更清单，标识本项目管理的接口、路由及规则。先建立拒绝保护，再准备接口、地址、对端、策略，最后启用目标路由。</li>
+<li>若中途失败，撤回本次新增状态。旧配置仅在仍获授权时保留。收紧权限后即使删路由失败也维持阻断。启动时以期望状态和实际状态重新对账。</li>
+<li>对端收发使用有界队列和独立超时。观察队列占用、丢包、每核 CPU、常驻内存及吞吐。超载先限制异常对端，不让一个慢端阻塞整网。</li>
+<li>依据物理路径、封装及中继开销选取有效 MTU。实测小包、接近上限、超大包、加密后外层受限及路径切换。记录分片、超时、必要的包过大反馈与恢复时间。</li>
+<li>对地址改变、休眠唤醒和虚拟接口意外消失做重复恢复。退出一个网络后其他网络流量连续，完整卸载无本项目生效路由。</li>
+</ol>
+<p><strong>依赖与验证</strong>　依赖身份授权、路径管理及平台适配。A06、A07、A11、A15、A19、A23 结合 V01、V06、V08 验证。</p>
+<hr />
+<p><a href="#d03">03 身份授权与安全</a> · <a href="#home">项目首页</a> · <a href="#d05">05 节点发现与中继</a></p></article><article id="d05"><h1>05 节点发现与中继</h1>
+<p><strong>对应 S02、S03、C01，PRD 第 3.3 至 3.5、7、8 节。</strong> 控制端协助发现，客户端决定路径，中继只向获授权的对端递交加密数据报。</p>
+<h2>发现到连接</h2>
+<ol>
+<li>设备在可信通道中上报本机候选及私有 STUN 观察到的映射，携带网络、接口代次和到期时间。STUN 观测只代表地址映射，不能证明设备身份。</li>
+<li>发现服务依成员关系和规则生成必要的对端集合，只交换必要候选、隧道公钥和可达前缀。无授权、过期和不同网络请求不得获取候选。</li>
+<li>优先检查局域网和公网候选对，校验双向可达与对端身份。可同时预备中继。只有通过隧道认证的往返才算可用，不能把收到任意 UDP 包当成成功。</li>
+<li>更换物理网络后更新候选代次，废弃旧地址并重新检查。候选过期后停止分发，已建连接仍需受授权有效期约束。</li>
+</ol>
+<h2>每一对节点独立选择路径</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>当前状态</th>
+<th>触发条件</th>
+<th>下一步</th>
+<th>对外显示</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>探测中</td>
+<td>直连验证成功</td>
+<td>选低成本可用直连</td>
+<td>直连、往返时延</td>
+</tr>
+<tr>
+<td>探测中</td>
+<td>直连超时、中继已就绪</td>
+<td>切到授权中继，后台继续探测</td>
+<td>中继、回退原因</td>
+</tr>
+<tr>
+<td>直连</td>
+<td>连续探测失败或出口变更</td>
+<td>重试直连并准备中继，优先使用可用路径</td>
+<td>正在重连或中继</td>
+</tr>
+<tr>
+<td>中继</td>
+<td>多次直连成功并满足稳定窗口</td>
+<td>切回直连，确认后释放冗余路径</td>
+<td>直连、切换时刻</td>
+</tr>
+<tr>
+<td>中继</td>
+<td>中继失联</td>
+<td>退避加随机抖动重连，并重新检查直连</td>
+<td>重连中、最近错误</td>
+</tr>
+<tr>
+<td>任意状态</td>
+<td>租约到期或收到撤销</td>
+<td>停止对应会话及候选交换</td>
+<td>授权失效</td>
+</tr>
+</tbody>
+</table></div>
+<p>建议在实验中比较 1、3、5 秒的回退等待与不同回切稳定窗口，记录首包时间、最长中断、重复包、乱序和每小时切换次数。保持虚拟 IP 与对端身份不变，不能承诺已有业务连接一定无损。</p>
+<h2>中继边界与运营</h2>
+<ul>
+<li>允许同机或独立部署。配置记录使用中继 ID、地址、协议及健康状态。客户端可指定已受信的中继地址，P0 只要求单中继运行。自动选点留到 P1。</li>
+<li>初选 WSS 二进制通道，与直连共用内层隧道。会话固定设备及允许的目标集合，禁止任意主机转发。限制单帧大小、连接数、每用户及总带宽、空闲时长和待发队列。中继不得持有对端私钥。</li>
+<li>记录按网络归属的入站、出站字节、活跃设备对、拒绝及断开原因。按方向统计，业务量只累计一次转发；VPS 容量需同时看入站和出站。健康检查分为进程存活、可受理连接、实际转发探测。</li>
+<li>控制端不可达时已有中继会话不超过票据有效期。客户端同时失去中继和直连时显示明确失败，禁止退化为明文。</li>
+</ul>
+<p><strong>验证</strong>　A08 至 A11、A19 和 V05。固定一组测试负载，在 LAN、不同 NAT、禁止 UDP、Wi-Fi 切换和中继重启下逐次比对两端状态与服务端计数。</p>
+<hr />
+<p><a href="#d04">04 虚拟网卡与隧道引擎</a> · <a href="#home">项目首页</a> · <a href="#d06">06 子网网关与路由冲突</a></p></article><article id="d06"><h1>06 子网网关与路由冲突</h1>
+<p><strong>对应 C05、S01，PRD 第 5、6.4、6.5、15.2 节。</strong> 验收对象是一台未安装客户端、无需改默认网关的 IP 设备。管理员必须能分别判断“允许发布”“允许访问”和“路由已生效”。</p>
+<h2>用 PRD 地址走一遍</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>角色</th>
+<th>示例地址</th>
+<th>用途</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>现场网关 A</td>
+<td>虚拟 10.10.0.2，现场 192.168.10.10</td>
+<td>发布 192.168.10.0/24</td>
+</tr>
+<tr>
+<td>远程 B</td>
+<td>虚拟 10.10.0.3</td>
+<td>获准访问 E 的 TCP 443</td>
+</tr>
+<tr>
+<td>边缘设备 E</td>
+<td>192.168.10.50</td>
+<td>以模拟 HTTPS 服务代替真实生产设备</td>
+</tr>
+<tr>
+<td>另一成员 C</td>
+<td>虚拟 10.10.0.4</td>
+<td>无子网访问授权，用作反例</td>
+</tr>
+</tbody>
+</table></div>
+<ol>
+<li>A 确认现场接口可达目标前缀，申请发布。控制端检验网段与冲突，管理员批准并启用。此时 B、C 仍无访问权。</li>
+<li>管理员允许 B 访问 E 的 TCP 443。控制端向 A 下发对应策略，A 确认转发准备就绪，再向 B 分发最小可达前缀。只允许 E 时优先下发 /32，绝不因路由存在就放行整个网段。</li>
+<li>B 做本机冲突检查，通过后将目标包放入到 A 的加密隧道。A 认证 B，校验虚拟源地址、目标 IP、协议、端口、方向和租约。</li>
+<li>A 在现场出口执行 SNAT，将源地址变为 192.168.10.10。E 正常回给 A，A 按连接记录反向转换，把响应加密送回 B。现场设备只看到 A，需由网关保留最少必要的关联标识用于审计。</li>
+<li>B 改访问未授权端口或 C 尝试访问 E 时，A 必须拒绝，即使访问方自行添加路由。撤权后应清理相关转发状态，长连接也要停止。</li>
+</ol>
+<h2>冲突判定与处置</h2>
+<p>标准化为网络前缀，在同一地址族内检查相等、包含及被包含。比较新增路由与同一有效路由空间中的前缀，包含同一台客户端加入的多个网络。不同隔离域之间不泄露他方网段。默认路由不作为所有子网的冲突依据，MVP 不允许主动发布默认出口。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>类型</th>
+<th>测试输入</th>
+<th>检查位置</th>
+<th>行为</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>两个现场同网段</td>
+<td>A、D 分别发布 192.168.10.0/24</td>
+<td>中央审批前及启用时</td>
+<td>拒绝自动生效，标记冲突来源，保留原有效路由</td>
+</tr>
+<tr>
+<td>远端与现场相同</td>
+<td>B 的 Wi-Fi 也是 192.168.10.0/24</td>
+<td>B 收到路由及换网时</td>
+<td>对原发布前缀和实际下发前缀均检查，阻止安装或撤下冲突项</td>
+</tr>
+<tr>
+<td>虚拟与物理重合</td>
+<td>网络池 10.10.0.0/24，本机接入 10.10.0.0/16</td>
+<td>建网校验已知范围，客户端入网复核</td>
+<td>暂停受影响的虚拟接口配置，要求改址</td>
+</tr>
+<tr>
+<td>多网关前缀包含</td>
+<td>A 发布 /24，D 发布同范围内的 /25</td>
+<td>服务端事务与客户端复核</td>
+<td>不按最长前缀自动抢占，隔离新申请</td>
+</tr>
+<tr>
+<td>正常对照</td>
+<td>A 的现场直连网段就是其申请发布的网段</td>
+<td>发布方依据角色判断</td>
+<td>该直连是出口依据，A 不接收自己发布的回指路由。其他冲突仍检查</td>
+</tr>
+</tbody>
+</table></div>
+<p>冲突不允许一键忽略。管理员可停用重复发布、改变前缀或调整本地网络，重新检查后才启用。客户端保留本机失败原因及版本并回报，不能把服务端“已批准”显示为全员生效。多现场地址映射留到 P1。</p>
+<h2>网关异常、恢复与卸载</h2>
+<ul>
+<li>网关心跳失效时标为离线，暂停分发并通知访问端阻断旧路径。控制不可用时依本地路径健康及租约收紧，避免旧流量转走默认出口。已存在同地址物理网时，禁止自动改写用户本地网络，明确提示该目标目前无法通过 MeshNet 访问。</li>
+<li>恢复时重新核验现场出口、授权和冲突，再激活路由。多网关自动切换留到 P1。关停顺序为停止接收新流、终止相关连接、撤销归属路由与 NAT 规则、回报结果。</li>
+<li>NAT 状态至少区分网络、来源成员、源和目标地址端口及协议。两台来源使用相同源端口并发访问同一目标时，应分别回到原连接。记录容量上限，连接耗尽时只拒绝超额新流。</li>
+</ul>
+<h2>平台验证顺序</h2>
+<p>Linux 用独立命名的转发与 SNAT 规则做对照。Windows 对比已有 NAT 和干净宿主，禁止清空宿主配置。macOS 先验证受支持的系统扩展部署与转发路径。若系统 NAT 不适配，评估成熟用户态三层转发和地址转换方案，验证协议覆盖、性能、分发许可及清理。只完成网页代理或单端口转发不能通过本项。详见 <a href="#d12">12 开发顺序与验证计划</a>。</p>
+<hr />
+<p><a href="#d05">05 节点发现与中继</a> · <a href="#home">项目首页</a> · <a href="#d07">07 控制服务与数据模型</a></p></article><article id="d07"><h1>07 控制服务与数据模型</h1>
+<p><strong>对应 S01、S04，PRD 第 6、9、16.5 节。</strong> 控制端维护期望配置，客户端报告实际生效状态。建议采用 PostgreSQL，以下为逻辑实体和一致性要求，暂不编写表结构。</p>
+<h2>持久化模型</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>PRD 数据</th>
+<th>实体及主要属性</th>
+<th>约束与恢复要求</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>用户</td>
+<td>用户、角色、作用域、禁用标志、密码摘要</td>
+<td>角色变更使旧权限失效，禁用后不能继续使用旧会话</td>
+</tr>
+<tr>
+<td>网络</td>
+<td>网络 ID、名称、地址池、版本、状态</td>
+<td>ID 稳定。修改地址池前检查现有成员和路由，删除前展示影响</td>
+</tr>
+<tr>
+<td>设备</td>
+<td>设备 ID、身份公钥、名称、系统、最后在线时间、状态</td>
+<td>身份绑定唯一，不保存客户端私钥。在线状态用新鲜心跳计算</td>
+</tr>
+<tr>
+<td>关系</td>
+<td>入网申请、成员、隧道公钥、虚拟 IP、租约截止</td>
+<td>网络与设备组合唯一，网络内有效 IP 唯一。移除成员不删除其他网络关系</td>
+</tr>
+<tr>
+<td>路由</td>
+<td>网络、网关成员、前缀、审批、启用、冲突原因、应用回执</td>
+<td>审批与客户端实际生效分开记录。支持一网关多前缀</td>
+</tr>
+<tr>
+<td>策略</td>
+<td>网络、来源、目标、协议、端口、有效期、策略版本</td>
+<td>引用必须属于同网。未知条件拒绝，撤销留历史</td>
+</tr>
+<tr>
+<td>中继</td>
+<td>ID、地址、协议、配额、最后健康时间</td>
+<td>重启后重新确认健康状态，旧连接记录不能充当活跃会话</td>
+</tr>
+<tr>
+<td>审计</td>
+<td>操作人、请求号、对象、动作、结果、时间、变更摘要</td>
+<td>限权查询，防止普通管理员随意修改历史，保留周期待定</td>
+</tr>
+<tr>
+<td>系统配置</td>
+<td>配置版本、服务地址、超时参数、密钥引用</td>
+<td>备份配置和受保护的签发材料，密钥不写普通配置导出</td>
+</tr>
+</tbody>
+</table></div>
+<p>发现候选、连接计数和心跳有时效。重启后按过期策略重建。客户端另外保存服务器信任、设备身份、已加入网络和最后可信配置版本。离线缓存与业务授权有效期分开。</p>
+<h2>关键写入流程</h2>
+<ol>
+<li><strong>入网审批</strong>　登记后创建待审记录。批准时在一个事务内锁定申请与地址池，排除保留及占用地址，创建关系、分配 IP、递增版本、写审计与待通知事件。相同请求重试返回已有结果，拒绝或池耗尽不得部分生效。</li>
+<li><strong>地址回收</strong>　移除成员后先切断其权限。等旧租约及可接受的旧配置失效后才回收地址，重分配不继承旧规则。地址耗尽时向管理员报告实际可用量。</li>
+<li><strong>路由启用</strong>　按网络串行检查重叠和网关资格，与状态写入同一事务。对并发审批只允许无冲突集合提交。客户端物理冲突由应用回执补全。</li>
+<li><strong>撤销与删除</strong>　撤销先写失效版本和待通知事件，停发凭据。删除网络时批量关闭成员、路由和策略，保留审计与删除版本，客户端离线返回后清理已删除对象。</li>
+<li><strong>同步补偿</strong>　提交后异步投递事件，失败可重试。执行端按网络版本去重，版本断档重新获取完整快照。审计写失败时敏感操作不得报告成功。</li>
+</ol>
+<h2>灾备与验收</h2>
+<p>备份覆盖数据库、配置、证书与签发材料的独立安全备份。恢复到隔离环境，比较成员、地址、批准路由、权限及吊销清单，再切换控制实例。若备份早于某次撤销，先冻结发证与网络恢复，核对增量记录或重新授权，防止旧备份复活权限。用 A06、A18、V03、V07 验证。</p>
+<hr />
+<p><a href="#d06">06 子网网关与路由冲突</a> · <a href="#home">项目首页</a> · <a href="#d08">08 接口与同步协议</a></p></article><article id="d08"><h1>08 接口与同步协议</h1>
+<p><strong>对应 S05、S02、S03、C02、C04、U01，PRD 第 7、8、10、11 节。</strong> 以下给出接口责任、调用顺序与错误语义。路径为讨论稿，尚未生成 OpenAPI、协议代码或可调用接口。</p>
+<h2>四类契约</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>契约目录</th>
+<th>调用关系</th>
+<th>认证与范围</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>admin-api</td>
+<td>浏览器到管理服务</td>
+<td>HTTPS、用户会话、角色和网络范围，写操作校验请求来源</td>
+</tr>
+<tr>
+<td>device-sync</td>
+<td>后台服务到控制与发现服务</td>
+<td>首次登记凭据，之后使用设备身份，限定自身和所获授权的对端</td>
+</tr>
+<tr>
+<td>local-ipc</td>
+<td>CLI 或后续桌面端到后台服务</td>
+<td>本机套接字、命名管道或平台 IPC。检查调用进程身份和操作权限</td>
+</tr>
+<tr>
+<td>relay</td>
+<td>后台服务到中继</td>
+<td>受信 TLS 连接和短期会话许可，内层数据端到端加密</td>
+</tr>
+</tbody>
+</table></div>
+<h2>接口分组草案</h2>
+<p>统一版本前缀建议为 <code>/v1</code>。下列资源按调用者独立鉴权，即使共用域名也不能混用设备、用户或中继凭据。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>能力</th>
+<th>方法与资源示例</th>
+<th>请求关键项 → 响应或副作用</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>用户认证、用户与角色</td>
+<td>POST /sessions，GET、PATCH /users/{id}</td>
+<td>登录或授权变更 → 会话、可管理范围、审计记录</td>
+</tr>
+<tr>
+<td>网络管理</td>
+<td>POST、GET /networks，PATCH、DELETE /networks/{id}</td>
+<td>名称、地址池、预期版本 → 网络 ID、版本</td>
+</tr>
+<tr>
+<td>设备注册</td>
+<td>POST /registrations</td>
+<td>登记凭据、公钥、平台 → 设备 ID，仍无入网权限</td>
+</tr>
+<tr>
+<td>设备授权</td>
+<td>POST /join-requests，POST /join-requests/{id}/decision</td>
+<td>网络、申请、审核结果 → 成员状态或拒绝原因</td>
+</tr>
+<tr>
+<td>设备管理</td>
+<td>PATCH /devices/{id}，DELETE /networks/{id}/members/{member}</td>
+<td>改名、禁用或移除 → 版本与失效通知</td>
+</tr>
+<tr>
+<td>设备状态</td>
+<td>POST /device/status</td>
+<td>心跳、应用版本、异常摘要 → 服务时间、期望版本</td>
+</tr>
+<tr>
+<td>IP 分配</td>
+<td>GET /device/memberships</td>
+<td>审批事务负责分配 → 只读自身网络及虚拟 IP</td>
+</tr>
+<tr>
+<td>节点同步</td>
+<td>PUT /device/candidates，GET /device/snapshot</td>
+<td>地址代次、当前版本 → 可见节点、路由、规则、期限</td>
+</tr>
+<tr>
+<td>路由发布及审批</td>
+<td>POST /routes，POST /routes/{id}/decision，PATCH /routes/{id}</td>
+<td>网关、前缀、审批或开关 → 冲突与分发状态</td>
+</tr>
+<tr>
+<td>权限控制</td>
+<td>POST、GET /policies，DELETE /policies/{id}</td>
+<td>来源、目标、协议、端口 → 策略版本与撤销事件</td>
+</tr>
+<tr>
+<td>中继信息</td>
+<td>GET /device/relays，POST /device/relay-sessions</td>
+<td>目标成员 → 允许的地址、短期许可和期限</td>
+</tr>
+<tr>
+<td>系统状态</td>
+<td>GET /overview</td>
+<td>管理范围及时间窗 → 聚合指标和采样时间</td>
+</tr>
+<tr>
+<td>审计查询</td>
+<td>GET /audit-events</td>
+<td>时间、对象、动作、游标 → 脱敏事件和下页游标</td>
+</tr>
+</tbody>
+</table></div>
+<h2>同步协议</h2>
+<p>快照包含网络 ID、设备 ID、配置代次、版本、有效期、虚拟 IP、授权对端与密钥绑定、前缀、规则和中继配置。变化通知只携带必要标识及目标版本，设备主动拉取。紧急撤销可先按可信通知阻断，再核对完整快照。</p>
+<ul>
+<li>首次或断档拉全量。相同版本重复应用须无副作用。授权续期必须由可信控制端显式签发，不随重复快照自动展期。</li>
+<li>设备回报已接收版本、已生效版本、按资源的失败原因和当前时间。应用失败显示部分生效，不能以 HTTP 成功代替路由生效。</li>
+<li>备份恢复导致版本回退时禁止盲目接受。需完成恢复核验并受控更换配置代次。未知策略字段若会影响授权，应拒绝该配置并报告不兼容。</li>
+</ul>
+<h2>通用行为与评审用例</h2>
+<p>写操作带请求号、幂等键与预期版本。相同键和相同内容返回原结果，不同内容拒绝。列表分页并按授权过滤，禁止通过总数或错误内容泄露他网。限制认证、注册、候选更新和查询频率。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>响应</th>
+<th>使用条件</th>
+<th>客户端行为</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>401 / 403</td>
+<td>凭据无效或无权操作</td>
+<td>重新认证或显示拒绝，禁止无限重试</td>
+</tr>
+<tr>
+<td>404</td>
+<td>不存在或不应暴露的跨网对象</td>
+<td>统一提示不可见</td>
+</tr>
+<tr>
+<td>409</td>
+<td>版本过旧、地址耗尽或路由冲突</td>
+<td>明确业务原因，刷新状态再决定</td>
+</tr>
+<tr>
+<td>422 / 429</td>
+<td>输入无效或频率受限</td>
+<td>标记问题字段或遵守重试时间</td>
+</tr>
+<tr>
+<td>503</td>
+<td>依赖暂不可用</td>
+<td>退避重试，保持同一幂等键</td>
+</tr>
+</tbody>
+</table></div>
+<p>验收时用同一请求重复审批、两个管理员同时操作、普通用户跨网查询、客户端漏通知后重连四组场景核对数据、审计和最终回执。</p>
+<hr />
+<p><a href="#d07">07 控制服务与数据模型</a> · <a href="#home">项目首页</a> · <a href="#d09">09 后台服务与管理入口</a></p></article><article id="d09"><h1>09 后台服务与管理入口</h1>
+<p><strong>对应 C02、C04、U01、U02，PRD 第 3.5、4、11 至 13 节。</strong> 后台服务独立运行。CLI 和 Web 分别管理本机与全网，关闭任一管理入口不影响转发。</p>
+<h2>本地状态机</h2>
+<p>服务进程状态与每个网络的状态分开。一个网络等待审批时，另一个可以已连接。控制连接、数据路径、网关状态另列，避免把控制离线误报为业务已断。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>状态</th>
+<th>进入原因</th>
+<th>下一步</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>未初始化</td>
+<td>无本机配置</td>
+<td>配置服务器、校验信任并创建身份</td>
+</tr>
+<tr>
+<td>未注册</td>
+<td>本机身份存在，控制端未登记</td>
+<td>完成注册并申请网络</td>
+</tr>
+<tr>
+<td>等待授权</td>
+<td>申请已提交</td>
+<td>批准后拉取配置，拒绝后展示原因</td>
+</tr>
+<tr>
+<td>正在连接</td>
+<td>已获授权且配置有效</td>
+<td>检查冲突、创建接口并同步对端</td>
+</tr>
+<tr>
+<td>已连接</td>
+<td>接口就绪，网络有效</td>
+<td>分别报告每个对端直连、中继或不可达</td>
+</tr>
+<tr>
+<td>重新连接中</td>
+<td>换网、掉线、控制通道临时中断</td>
+<td>独立恢复受影响通道，检查期限</td>
+</tr>
+<tr>
+<td>已断开</td>
+<td>主动停止或离网</td>
+<td>区分保留成员与撤销成员，按用户意图重连</td>
+</tr>
+<tr>
+<td>授权失效</td>
+<td>已收到撤销或租约到期</td>
+<td>停转发并清理，等待有效新授权</td>
+</tr>
+<tr>
+<td>运行异常</td>
+<td>权限不足、驱动故障、配置损坏</td>
+<td>输出诊断标识，修复后重新对账</td>
+</tr>
+</tbody>
+</table></div>
+<p>服务启动时读取受保护身份和配置，检查系统残留，按有效授权重新加入。首次启动、已登记未入网、注册被拒和服务未运行提供不同指引。主动离网本地立即禁用，离线时保存待同步意图，重启不能自动重加。</p>
+<h2>CLI 能力草案</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>命令组（拟）</th>
+<th>目标能力</th>
+<th>权限和反馈</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>init、server、register</td>
+<td>初始化、设置控制端及受信中继、注册</td>
+<td>本机管理员确认信任变化，禁止命令参数携带长期私钥</td>
+</tr>
+<tr>
+<td>join、leave、networks</td>
+<td>申请、离开、列出网络</td>
+<td>返回申请号、成员状态、虚拟地址及待同步意图</td>
+</tr>
+<tr>
+<td>status、peers</td>
+<td>设备状态、IP、授权对端、当前模式</td>
+<td>显示控制连接、延迟、收发流量、最后成功时间</td>
+</tr>
+<tr>
+<td>routes publish、routes accept、routes list</td>
+<td>发布前缀、设置自动接收、检查生效与冲突</td>
+<td>须有相应本地权限，不能绕过中央审批</td>
+</tr>
+<tr>
+<td>service start、service stop</td>
+<td>启停后台</td>
+<td>通过系统服务管理器鉴权，服务未运行时也能启动</td>
+</tr>
+<tr>
+<td>logs、diagnose</td>
+<td>日志和基本诊断</td>
+<td>输出接口、控制可达性、授权、路由、路径及脱敏错误</td>
+</tr>
+</tbody>
+</table></div>
+<p>格式建议同时支持人读文本与结构化结果。区分成功、待审批、无权限、不可达及冲突。除服务引导外，状态与配置经本地 IPC，不把网络引擎加载到 CLI。</p>
+<h2>Web 六个页面</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>页面</th>
+<th>信息与操作</th>
+<th>容易遗漏的反馈</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>概览</td>
+<td>网络数、注册数、在线与离线数、网关数、已发布前缀数、直连占比、中继连接与流量、系统状态</td>
+<td>标注时间窗、失联及数据过期</td>
+</tr>
+<tr>
+<td>网络</td>
+<td>新增、改名、改地址池、成员及删除</td>
+<td>删除前预览成员、规则和路由影响</td>
+</tr>
+<tr>
+<td>设备</td>
+<td>名称、系统、最后在线、虚拟 IP、在线状态、审批及拒绝、禁用、移除</td>
+<td>区分单网移除与全局禁用</td>
+</tr>
+<tr>
+<td>子网</td>
+<td>网关、前缀、在线状态、审批、启停和冲突</td>
+<td>分列已批准、待下发、已生效、部分失败及失败端</td>
+</tr>
+<tr>
+<td>权限</td>
+<td>用户、角色、设备、子网、IP、协议与端口规则</td>
+<td>展示将放行的来源和目标，撤销后跟踪回执</td>
+</tr>
+<tr>
+<td>日志</td>
+<td>登录、注册、授权、网络、路由、权限变更及系统异常</td>
+<td>按请求号串联操作、下发与执行，按管理范围脱敏</td>
+</tr>
+</tbody>
+</table></div>
+<p>直连占比建议按选定时刻、每网络去重后的活跃无向设备对计算。直连对数除以直连与中继对数之和。无活跃连接显示暂无数据，双方上报不一致单列待确认。中继连接数须区分传输连接与设备对。</p>
+<p><strong>P1 桌面端</strong>　复用本地 IPC 展示设备、连接与流量，管理服务器地址、登记、入退网、网关、日志和服务。图形外壳退出不发停止指令。</p>
+<hr />
+<p><a href="#d08">08 接口与同步协议</a> · <a href="#home">项目首页</a> · <a href="#d10">10 安装部署与运维</a></p></article><article id="d10"><h1>10 安装部署与运维</h1>
+<p><strong>对应 D01、D02，PRD 第 14、16 节。</strong> 单台公网 VPS 是部署验收起点。此处定义未来安装程序应完成的工作，未运行任何安装、部署或系统网络配置。</p>
+<h2>服务端统一入口</h2>
+<ol>
+<li><strong>预检</strong>　核对域名解析、证书与信任链、可用端口、存储、备份目标、时间同步和现有服务。所有必要控制、中继和发现服务均可自建。</li>
+<li><strong>初始化</strong>　创建受限运行身份、独立数据目录、数据库与迁移记录。引导首次设置管理员和签发材料，配置文件只引用受保护秘密。</li>
+<li><strong>启动</strong>　数据库就绪后启动控制、发现、API 和 Web，再启动中继与健康检查。设置开机自启、异常重启和退避上限。</li>
+<li><strong>冒烟验证</strong>　在空白环境访问后台、建网、登记两端、验证直连及强制中继。重启 VPS 后核对持久配置与自动恢复。将中继移至单独主机复测地址变更。</li>
+<li><strong>更新</strong>　先备份并验证可读性，检查新旧协议兼容，演练迁移，更新服务并抽查审批和路由。失败时停止新写入，按兼容性回退程序或恢复匹配数据。恢复旧库先核对撤销历史。</li>
+</ol>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>服务面</th>
+<th>建议暴露范围</th>
+<th>主要风险</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>管理 Web 与 API</td>
+<td>HTTPS，管理来源尽量受限</td>
+<td>会话泄漏、权限错误</td>
+</tr>
+<tr>
+<td>设备同步</td>
+<td>HTTPS 或 WSS，能独立验证设备身份</td>
+<td>反向代理超时或丢失身份上下文</td>
+</tr>
+<tr>
+<td>映射发现</td>
+<td>自建 STUN 的可配置 UDP 入口</td>
+<td>误认为能确保直连，需限流</td>
+</tr>
+<tr>
+<td>中继</td>
+<td>可配置加密入口，独立地址或同机分流</td>
+<td>连接和带宽耗尽、空闲超时</td>
+</tr>
+<tr>
+<td>数据库、内部管理与监控</td>
+<td>回环或受控内部网络</td>
+<td>禁止作为公共服务默认开放</td>
+</tr>
+</tbody>
+</table></div>
+<h2>三端安装与卸载</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>系统</th>
+<th>候选交付</th>
+<th>启动与权限</th>
+<th>特有检查</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Linux</td>
+<td>先确定发行版再定 deb、rpm 等</td>
+<td>systemd 系统服务，最小网络能力和独立身份目录</td>
+<td>TUN 可用、已有防火墙不受影响</td>
+</tr>
+<tr>
+<td>Windows</td>
+<td>签名安装包与适配驱动</td>
+<td>Windows 服务、受限管道、服务身份可访问的密钥保护</td>
+<td>重启前后驱动、NAT 共存、共享驱动不误删</td>
+</tr>
+<tr>
+<td>macOS</td>
+<td>签名及公证的安装载体和所需系统扩展</td>
+<td>系统上下文与受保护凭据，明确首次授权步骤</td>
+<td>未登录恢复、系统扩展批准、受控卸载</td>
+</tr>
+</tbody>
+</table></div>
+<p>优先覆盖 x86_64 和 ARM64。每个系统与架构组合独立记录构建、安装、普通节点、网关、重启及卸载结果。需系统或用户批准的权限必须明示，不承诺静默绕过平台授权。安装时的系统载体与 P1 桌面管理产品分开评估。</p>
+<p><strong>升级与卸载</strong>　升级前记录接口、服务、规则、身份及版本，失败恢复上一个兼容包。完整卸载先阻断新流，再撤回项目路由、NAT、接口和服务，按本机安全流程清除凭据与项目数据。在线时同步注销，离线时提示管理员通过控制台吊销遗留身份。只清理项目创建的对象，系统共享组件及其他应用规则保留。卸载后重启再比对。</p>
+<h2>运行与灾备</h2>
+<ul>
+<li>监控控制端错误率、同步滞后、租约剩余时间、连接模式、切换频率、中继吞吐与饱和、网关离线、路由冲突、证书期限、磁盘和备份年龄。按故障域分别告警。</li>
+<li>P0 提供人工备份与恢复。使用受保护的独立备份位置，数据库、系统配置、证书与签发材料分别清点。隔离恢复后验证权限、路由、审计和新旧客户端互通，记录数据损失窗口与恢复耗时。</li>
+<li>故障排查顺序为身份与租约 → 控制同步版本 → 本地冲突 → 对端路径 → 网关策略与 SNAT → 现场设备服务。每步保留脱敏状态和事件号。</li>
+</ul>
+<hr />
+<p><a href="#d09">09 后台服务与管理入口</a> · <a href="#home">项目首页</a> · <a href="#d11">11 端到端业务流程</a></p></article><article id="d11"><h1>11 端到端业务流程</h1>
+<p><strong>对应 PRD 第 15 节及第 16.5 节。</strong> 用一套场景贯穿管理操作、服务行为、用户结果和失败处理。文档示例使用隔离测试网络。</p>
+<h2>F01 新设备入网</h2>
+<pre><code class="language-text">管理员建网 → 客户端安装并生成本地身份 → 注册 → 申请加入
+  ├─ 拒绝或待审 → 仅可查询申请进度，无对端、路由或业务权限
+  └─ 通过 → 分配唯一 IP → 拉取配置 → 本机冲突检查 → 创建接口
+                → 发现授权对端 → 验证直连或启用中继 → 回报连接状态
+</code></pre>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>需要看到的结果</th>
+<th>失败分支</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>建网与登记</td>
+<td>Web 显示网络 ID 和待审设备，CLI 显示申请号</td>
+<td>认证失败停止，重试不重复创建设备</td>
+</tr>
+<tr>
+<td>批准</td>
+<td>成员关系、唯一 IP、配置版本与审计一致</td>
+<td>地址池满则保留可重试状态，不留下半个成员</td>
+</tr>
+<tr>
+<td>接口与连接</td>
+<td>CLI 显示 IP、路径和对端，Web 显示生效回执</td>
+<td>已批准但本地冲突显示受阻。没有允许规则时只显示已入网</td>
+</tr>
+</tbody>
+</table></div>
+<p>验收关联 A04 至 A09、A15、A22。</p>
+<h2>F02 现场网关接入</h2>
+<pre><code class="language-text">A 入网 → 选择现场接口 → 申请发布 → 中央检查 → 管理员审批并启用
+  → 管理员允许 B 访问指定目标 → A 确认可转发 → B 校验并接收路由
+  → B 加密发送 → A 检查权限和 SNAT → E 响应 → A 反向转换 → B 收到
+</code></pre>
+<p>有冲突则阻止生效，缺权限则不分发可用路径，网关离线则标明暂停。管理员分别核对审批结果、A 转发就绪和 B 的安装结果。先验证授权端口，再用同设备的其他端口和未授权成员做反例。详见 <a href="#d06">06 子网网关与路由冲突</a>。验收关联 A12 至 A14、A17。</p>
+<h2>F03 网络异常恢复</h2>
+<pre><code class="language-text">直连失效 → 刷新候选并检查双向连通 → 有效直连恢复 ─────────┐
+                    └→ 不可用 → 授权中继 → 连续直连探测成功 ─┤
+                                                           ↓
+                                            恢复直连并记录切换
+</code></pre>
+<p>中继也不可用时进入退避重连。若控制端同时离线，已授权连接只在有效期内运行，到期阻断。控制端恢复先核验有效授权再恢复路径。全过程记录两端时间、原因、业务中断和路径变化。验收关联 A08 至 A11、A19。</p>
+<h2>F04 管理员撤销与离线设备</h2>
+<ul>
+<li><strong>在线</strong>　以控制端提交撤销的时刻为起点。接收端、网关、中继分别停止相关流，访问端撤路并回执。记录最后一个仍被允许的包和首次持续拒绝的时间。</li>
+<li><strong>离线</strong>　让部分执行端与控制端断开，保持数据路径，随后在可用控制端撤权。隔离端不能获得续期，到期阻断已有流和新流。重连后旧状态不得覆盖已撤销版本。</li>
+<li><strong>验收</strong>　不能仅凭后台显示“已禁用”判定 A16。要对实际直连、中继和网关访问采集证据，且其他合法会话仍可用。</li>
+</ul>
+<h2>F05 重启、升级与退出</h2>
+<p>服务异常退出 → 系统拉起 → 核对本机身份与残留 → 重新校验配置 → 恢复已授权网络。退出单个网络只清理该网络，升级保留身份，完整卸载清理本项目资源。以重启后再次检查作为结束条件。验收关联 A03、A18、A20、A21、A23。</p>
+<hr />
+<p><a href="#d10">10 安装部署与运维</a> · <a href="#home">项目首页</a> · <a href="#d12">12 开发顺序与验证计划</a></p></article><article id="d12"><h1>12 开发顺序与验证计划</h1>
+<p><strong>当前停在 M0 文档评审。</strong> 以下均为未来工作。阶段按可验收结果排序，暂不估算工期。开发授权、人员、系统版本和实验资源明确后再排日期。</p>
+<h2>先验证哪些问题</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>编号</th>
+<th>试验及责任角色</th>
+<th>对照和记录</th>
+<th>通过条件与未通过的处理</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>R01</td>
+<td>平台工程 · 三端无人值守</td>
+<td>各目标系统及架构，首次授权后冷启动、不登录、异常退出、升级及卸载</td>
+<td>服务能恢复，身份一致且无项目残留。失败时调整服务托管方案，记录平台限制</td>
+</tr>
+<tr>
+<td>R02</td>
+<td>网络与平台 · 现场网关</td>
+<td>三端轮换作 A，B 和 C 并发，E 使用无客户端的 IP 服务。Windows 加已有 NAT 组，Mac 验证分发环境</td>
+<td>允许流可回，拒绝流不达，撤销清状态且不破坏原有配置。系统方案失败再评估用户态三层 NAT</td>
+</tr>
+<tr>
+<td>R03</td>
+<td>网络与安全 · Rust 隧道</td>
+<td>比较候选库的目标构建、授权许可、对端校验、换钥、吞吐、CPU 与内存</td>
+<td>直连与中继共用加密边界且能维护。失败更换成熟实现，不自研密码算法</td>
+</tr>
+<tr>
+<td>R04</td>
+<td>网络工程 · 路径</td>
+<td>同 LAN、跨 NAT、受限 UDP、代理超时、链路抖动、中继退出恢复</td>
+<td>记录直连成功轮次、首次可用时间、切换中断和丢包。WSS 性能不足时以 TURN 作对照</td>
+</tr>
+<tr>
+<td>R05</td>
+<td>控制与安全 · 权限期限</td>
+<td>直连、中继、网关三类已有流，在线撤销、断控到期、时钟异常、重启和旧快照</td>
+<td>不出现越权复活，撤销时延满足已批准口径。失败先修授权模型</td>
+</tr>
+<tr>
+<td>R06</td>
+<td>控制与平台 · 路由与并发</td>
+<td>两管理员并发审批，两个网络同时加入，同网段、包含、换网、相邻无交集前缀</td>
+<td>无重号和错误路由，保留无关网络。失败复核事务与本地检查</td>
+</tr>
+<tr>
+<td>R07</td>
+<td>运维与测试 · 容量与恢复</td>
+<td>明确 VPS 规格、负载、网络条件、备份时间点和客户端版本</td>
+<td>整机恢复可复现，核对吊销记录，按实测确定容量与恢复目标</td>
+</tr>
+</tbody>
+</table></div>
+<p>每项实测应记录假设、候选版本、系统与架构、拓扑、执行人、时间、步骤、观察数据、失败复现、结论和证据路径。报告放入 <code>records/experiments/</code>。目前所有试验均未执行。</p>
+<h2>里程碑与依赖</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>阶段</th>
+<th>进入条件</th>
+<th>工作范围与负责人</th>
+<th>退出证据</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>M0 调研与评审</td>
+<td>PRD V1.0</td>
+<td>产品、架构、测试核对基线和待决项</td>
+<td>方案包、需求映射、决策清单，当前待评审</td>
+</tr>
+<tr>
+<td>M1 可行性验证</td>
+<td>后续获准开始验证，测试资源可用</td>
+<td>平台和网络先做 R01 至 R04，控制组推演 R05、R06</td>
+<td>三端网关及隧道结论，失败项有复核路线，关键技术选型留档</td>
+</tr>
+<tr>
+<td>M2 最小入网流程</td>
+<td>设备身份、接口与数据模型确认</td>
+<td>控制、客户端、Web 共同完成建网、注册、审批、分 IP、CLI 和受控直连</td>
+<td>两节点可通信，未批设备不可用，服务重启保留配置</td>
+</tr>
+<tr>
+<td>M3 异网通信</td>
+<td>M2 可复现，路径契约确认</td>
+<td>网络和运维接入私有发现、中继、回切、统计和限额</td>
+<td>A07 至 A11、A19 与 V05 的实测材料</td>
+</tr>
+<tr>
+<td>M4 边缘接入与撤权</td>
+<td>M2、M3 及三端网关验证完成</td>
+<td>网关、控制、安全、Web 联调发布、审批、ACL、SNAT、冲突及租约，完成 R05、R06</td>
+<td>三端分别做网关，A12 至 A17 通过，回执和审计可追溯</td>
+</tr>
+<tr>
+<td>M5 打包和运维</td>
+<td>端到端流程稳定</td>
+<td>完成三端安装升级卸载、管理六页面、单机与独立中继部署、R07</td>
+<td>空机部署和恢复演练，可交付候选包，使用与运维文档</td>
+</tr>
+<tr>
+<td>M6 发布验收</td>
+<td>支持矩阵、测试负载与时限已批准</td>
+<td>测试组织全量回归、故障注入和至少 72 小时连续运行</td>
+<td>A01 至 A23、补充测试、交付清单和遗留风险逐条签收</td>
+</tr>
+</tbody>
+</table></div>
+<p>Linux 可以作为最早的联调环境。Windows 和 macOS 的风险验证从 M1 开始，不推到最后补做。安装、监控、安全和自动测试在各阶段随能力同步积累。</p>
+<h2>单项需求如何进入开发</h2>
+<ol>
+<li>通过 P0 编号找到责任文档、涉及的组件、依赖和验收案例。未定项在决策表登记影响范围。</li>
+<li>确认输入输出、错误状态、权限范围、回滚方式和测试场景。涉及协议或持久化时先评审兼容性。</li>
+<li>后续实现时按模块执行单元测试、契约测试、集成及相关真机回归。变更需关联需求号、评审结论和证据。</li>
+<li>联调按 F01 至 F05 验证，失败项记录复现环境和修复版本，再复测。同一变更同时更新使用手册、配置说明及验收记录。</li>
+</ol>
+<hr />
+<p><a href="#d11">11 端到端业务流程</a> · <a href="#home">项目首页</a> · <a href="#d13">13 验收矩阵与交付清单</a></p></article><article id="d13"><h1>13 验收矩阵与交付清单</h1>
+<p><strong>状态统一为未执行。</strong> 原始通过标准逐项保留。下列验证方法为计划，不能作为已经通过的证明。A16 要先确定时限，A21 至少运行 72 小时。</p>
+<h2>测试拓扑</h2>
+<p>一台公网 VPS，A 为现场网关，B 为授权远端，C 为未授权成员，E 为无客户端测试服务，D 为第二网关。另建一个隔离网络用于跨网反例。轮换三端承担 A 和 B，分别记录 x86_64 与 ARM64 适用组合。使用可控隔离环境和合成流量。</p>
+<h2>PRD 验收矩阵</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>编号</th>
+<th>项目</th>
+<th>PRD通过标准</th>
+<th>计划操作</th>
+<th>预期证据</th>
+<th>方案</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A01</td>
+<td>服务端部署</td>
+<td>单台 VPS 可运行全部必要服务</td>
+<td>空白 VPS 改域名与端口部署，重启后做入网和中继冒烟</td>
+<td>部署记录、健康状态、连接结果</td>
+<td><a href="#d10">10 安装部署与运维</a></td>
+</tr>
+<tr>
+<td>A02</td>
+<td>客户端安装</td>
+<td>三种桌面操作系统均可安装运行</td>
+<td>各目标系统干净安装并检查接口、服务、CLI</td>
+<td>系统与架构、安装日志、服务状态</td>
+<td><a href="#d10">10 安装部署与运维</a></td>
+</tr>
+<tr>
+<td>A03</td>
+<td>开机自启</td>
+<td>系统重启后自动恢复网络服务</td>
+<td>授权后冷启动，保持无人登录，验证另一端可达</td>
+<td>系统启动时间线与远端结果</td>
+<td><a href="#d09">09 后台服务与管理入口</a></td>
+</tr>
+<tr>
+<td>A04</td>
+<td>设备注册</td>
+<td>新设备能够提交加入网络申请</td>
+<td>全新身份注册后提交入网申请，重复提交</td>
+<td>单一申请号、待审列表和审计</td>
+<td><a href="#d08">08 接口与同步协议</a></td>
+</tr>
+<tr>
+<td>A05</td>
+<td>设备审批</td>
+<td>未审批设备无法访问虚拟网络</td>
+<td>审批前、拒绝后、审批且获规则后分别尝试访问</td>
+<td>前两次拒绝，获授权后可达</td>
+<td><a href="#d03">03 身份授权与安全</a></td>
+</tr>
+<tr>
+<td>A06</td>
+<td>虚拟 IP</td>
+<td>已授权设备获得唯一虚拟 IP</td>
+<td>并发审批、重复审批、池耗尽和回收再分配</td>
+<td>同网唯一，失败不留半成品</td>
+<td><a href="#d07">07 控制服务与数据模型</a></td>
+</tr>
+<tr>
+<td>A07</td>
+<td>虚拟网络</td>
+<td>不同物理网络中的设备能够互通</td>
+<td>两台异网节点互访，增加第三节点并发传输</td>
+<td>双方统计、应用结果及网络拓扑</td>
+<td><a href="#d04">04 虚拟网卡与隧道引擎</a></td>
+</tr>
+<tr>
+<td>A08</td>
+<td>P2P 连接</td>
+<td>在允许直连的网络环境中建立直接连接</td>
+<td>在局域网和允许穿透的异网运行固定流量</td>
+<td>双端直连标识及中继业务字节对照</td>
+<td><a href="#d05">05 节点发现与中继</a></td>
+</tr>
+<tr>
+<td>A09</td>
+<td>中继连接</td>
+<td>无法直接连接时能够通过 VPS 通信</td>
+<td>测试环境禁止直连并保持 VPS 可达</td>
+<td>业务成功且中继计数增加</td>
+<td><a href="#d05">05 节点发现与中继</a></td>
+</tr>
+<tr>
+<td>A10</td>
+<td>自动切换</td>
+<td>直接连接及中继能够自动切换</td>
+<td>持续传输时限制直连，再恢复网络条件</td>
+<td>直连到中继再到直连的两端时间线及丢包</td>
+<td><a href="#d05">05 节点发现与中继</a></td>
+</tr>
+<tr>
+<td>A11</td>
+<td>加密通信</td>
+<td>隧道及中继流量不存在业务数据明文</td>
+<td>使用合成标识流量检查直连链路、中继内外层与密钥边界</td>
+<td>脱敏观察记录和协议审查，仅隧道端能读业务</td>
+<td><a href="#d03">03 身份授权与安全</a></td>
+</tr>
+<tr>
+<td>A12</td>
+<td>子网发布</td>
+<td>客户端能够发布其所在局域网</td>
+<td>每种系统作网关，发布两个正常前缀并停用其中一个</td>
+<td>申请、审批、回执状态及剩余路由</td>
+<td><a href="#d06">06 子网网关与路由冲突</a></td>
+</tr>
+<tr>
+<td>A13</td>
+<td>边缘访问</td>
+<td>远程客户端能够访问未安装客户端的授权边缘设备</td>
+<td>B 访问无客户端 E，确认 SNAT 回程，不改 E 配置</td>
+<td>E 所见来源、B 响应与 A 的映射统计</td>
+<td><a href="#d06">06 子网网关与路由冲突</a></td>
+</tr>
+<tr>
+<td>A14</td>
+<td>子网权限</td>
+<td>未授权客户端无法访问受保护子网</td>
+<td>C 无权访问，B 改端口，客户端有路由但无许可</td>
+<td>网关拒绝记录，目标未收到未授权流量</td>
+<td><a href="#d06">06 子网网关与路由冲突</a></td>
+</tr>
+<tr>
+<td>A15</td>
+<td>网络隔离</td>
+<td>不同虚拟网络默认相互隔离</td>
+<td>两个网络共用一台成员，验证不能跨网发现或转发</td>
+<td>可见集合、访问结果和跨网查询拒绝</td>
+<td><a href="#d03">03 身份授权与安全</a></td>
+</tr>
+<tr>
+<td>A16</td>
+<td>权限撤销</td>
+<td>吊销设备授权后，在规定时间内阻止其继续访问</td>
+<td>三种数据路径分别撤销在线和断控成员，复测长连接和新连接</td>
+<td>提交、最后放行、持续拒绝的时间及有效期，门槛待定</td>
+<td><a href="#d03">03 身份授权与安全</a></td>
+</tr>
+<tr>
+<td>A17</td>
+<td>冲突检测</td>
+<td>能够识别并阻止冲突路由自动生效</td>
+<td>复现四类重叠、运行中换网与相邻不重叠前缀</td>
+<td>冲突原因、前后路由表及正常对照</td>
+<td><a href="#d06">06 子网网关与路由冲突</a></td>
+</tr>
+<tr>
+<td>A18</td>
+<td>数据持久化</td>
+<td>服务重启后保留网络及设备配置</td>
+<td>重启控制、数据库和客户端，对比持久对象</td>
+<td>身份、网络、成员、策略、地址和路由一致</td>
+<td><a href="#d07">07 控制服务与数据模型</a></td>
+</tr>
+<tr>
+<td>A19</td>
+<td>异常恢复</td>
+<td>网络断开并恢复后能够自动重连</td>
+<td>断网、换网、休眠唤醒及中继重启</td>
+<td>重连事件、恢复用时与应用再次可达</td>
+<td><a href="#d05">05 节点发现与中继</a></td>
+</tr>
+<tr>
+<td>A20</td>
+<td>独立运行</td>
+<td>关闭管理界面不影响后台网络服务</td>
+<td>关闭 CLI、管理浏览器并注销桌面用户，持续传输</td>
+<td>后台进程状态与对端连续性记录</td>
+<td><a href="#d09">09 后台服务与管理入口</a></td>
+</tr>
+<tr>
+<td>A21</td>
+<td>持续运行</td>
+<td>连续运行至少 72 小时，无不可恢复异常</td>
+<td>连续至少 72 小时，混合直连、中继、网关、断网恢复和并发负载</td>
+<td>完整时间轴、资源曲线和事件，无不可恢复异常</td>
+<td><a href="#d10">10 安装部署与运维</a></td>
+</tr>
+<tr>
+<td>A22</td>
+<td>管理后台</td>
+<td>可完成网络、设备、路由及权限管理</td>
+<td>通过六个页面完成建网、审批、路由启停、权限变更和日志追踪</td>
+<td>操作、回执、审计对应，普通用户不可越权</td>
+<td><a href="#d09">09 后台服务与管理入口</a></td>
+</tr>
+<tr>
+<td>A23</td>
+<td>完整卸载</td>
+<td>卸载后不残留相关虚拟网卡和生效路由</td>
+<td>卸载后重启，对照安装前的接口、路由、规则及服务</td>
+<td>项目资源无残留，宿主既有资源未受影响</td>
+<td><a href="#d10">10 安装部署与运维</a></td>
+</tr>
+</tbody>
+</table></div>
+<h2>补充验证</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>编号</th>
+<th>覆盖缺口</th>
+<th>记录与判定</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>V01</td>
+<td>Rust 共用引擎、模块分离、自动化</td>
+<td>目标构建记录、依赖方向、独立模块测试，管理端退出不影响核心</td>
+</tr>
+<tr>
+<td>V02</td>
+<td>路由与 SNAT 并发</td>
+<td>两端同源端口、多前缀和停用单路由，不串流、不再转发已禁用目标</td>
+</tr>
+<tr>
+<td>V03</td>
+<td>API、数据一致性与审计</td>
+<td>越权、限流、幂等、并发审批、乱序通知，检查事务和敏感信息脱敏</td>
+</tr>
+<tr>
+<td>V04</td>
+<td>CLI 全功能与本地权限</td>
+<td>覆盖文档 09 全部命令组，低权限用户不能越权启停、改配置或读取秘密</td>
+</tr>
+<tr>
+<td>V05</td>
+<td>发现与中继</td>
+<td>过期候选不可见，目标绑定、配额、异常断连、独立部署和慢连接隔离均有效</td>
+</tr>
+<tr>
+<td>V06</td>
+<td>断控与授权</td>
+<td>不允许新设备加入，旧流到期截止，重启、改时和配置回退不能延权</td>
+</tr>
+<tr>
+<td>V07</td>
+<td>升级与灾备</td>
+<td>旧版本升级失败可恢复，备份还原后逐项检查吊销与有效授权</td>
+</tr>
+<tr>
+<td>V08</td>
+<td>性能与可维护性</td>
+<td>持续大流量、并发、丢包和 MTU 边界，记录吞吐、时延分位值、CPU、内存、队列及其他流影响</td>
+</tr>
+</tbody>
+</table></div>
+<p>性能基线要固定硬件、网络带宽、往返时延、负载时长和包长。分别比较原生网络、直连、中继和网关路径。容量与资源预算待实测后批准，不以主观流畅度代替。</p>
+<h2>PRD 第 20 节未来交付责任</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>编号</th>
+<th>原始交付项</th>
+<th>计划归属</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>L01</td>
+<td>Rust 核心网络引擎源代码。</td>
+<td>crates/engine、tunnel、connectivity</td>
+</tr>
+<tr>
+<td>L02</td>
+<td>客户端后台服务源代码。</td>
+<td>apps/agent</td>
+</tr>
+<tr>
+<td>L03</td>
+<td>客户端命令行工具。</td>
+<td>apps/cli</td>
+</tr>
+<tr>
+<td>L04</td>
+<td>Linux 客户端安装包。</td>
+<td>packaging/linux</td>
+</tr>
+<tr>
+<td>L05</td>
+<td>Windows 客户端安装包。</td>
+<td>packaging/windows</td>
+</tr>
+<tr>
+<td>L06</td>
+<td>macOS 客户端安装包。</td>
+<td>packaging/macos</td>
+</tr>
+<tr>
+<td>L07</td>
+<td>中央控制服务器。</td>
+<td>apps/control</td>
+</tr>
+<tr>
+<td>L08</td>
+<td>节点发现服务。</td>
+<td>apps/control 的发现模块</td>
+</tr>
+<tr>
+<td>L09</td>
+<td>流量中继服务器。</td>
+<td>apps/relay</td>
+</tr>
+<tr>
+<td>L10</td>
+<td>数据持久化模块。</td>
+<td>crates/storage、db</td>
+</tr>
+<tr>
+<td>L11</td>
+<td>Web 管理后台。</td>
+<td>apps/web-admin</td>
+</tr>
+<tr>
+<td>L12</td>
+<td>管理 API 文档。</td>
+<td>contracts/admin-api</td>
+</tr>
+<tr>
+<td>L13</td>
+<td>服务端部署程序。</td>
+<td>deploy/single-vps</td>
+</tr>
+<tr>
+<td>L14</td>
+<td>客户端安装及卸载程序。</td>
+<td>packaging 三端</td>
+</tr>
+<tr>
+<td>L15</td>
+<td>系统配置文档。</td>
+<td>ops/runbooks</td>
+</tr>
+<tr>
+<td>L16</td>
+<td>自动化测试程序。</td>
+<td>tests、ci</td>
+</tr>
+<tr>
+<td>L17</td>
+<td>系统测试及验收报告。</td>
+<td>records/acceptance</td>
+</tr>
+<tr>
+<td>L18</td>
+<td>用户使用及运维文档。</td>
+<td>ops/runbooks 与 docs</td>
+</tr>
+</tbody>
+</table></div>
+<h2>验收留档字段</h2>
+<p>用例编号、需求版本、构建版本、平台与架构、拓扑、前置状态、动作、预期、实际、时间、脱敏证据、结论、缺陷、复测版本和签收人。每轮在 <code>records/acceptance/</code> 独立归档。未执行、受阻、失败和通过单独统计，不把空白当作通过。</p>
+<hr />
+<p><a href="#d12">12 开发顺序与验证计划</a> · <a href="#home">项目首页</a> · <a href="#d14">14 决策风险与变更记录</a></p></article><article id="d14"><h1>14 决策风险与变更记录</h1>
+<p><strong>记录版本 0.1 · 2026-12-29 · 待评审。</strong> 基线为 PRD V1.0。未收到技术定案、排期或开发指令。此表供后续逐项确认。</p>
+<h2>已有依据</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>编号</th>
+<th>约束</th>
+<th>来源</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>B01</td>
+<td>私有化，单 VPS 能运行全部必要服务，控制与数据面分离</td>
+<td>PRD 第 1、14、16、18 节</td>
+</tr>
+<tr>
+<td>B02</td>
+<td>Rust 共享核心和后台服务，三端具备普通节点与网关能力</td>
+<td>第 3、4、17 节</td>
+</tr>
+<tr>
+<td>B03</td>
+<td>隧道加密，私钥留在客户端，默认拒绝，中继不读业务明文</td>
+<td>第 3、6、16 节</td>
+</tr>
+<tr>
+<td>B04</td>
+<td>三层可路由接入。MVP 检测并阻止冲突，地址映射后置</td>
+<td>第 5、17、19 节</td>
+</tr>
+<tr>
+<td>B05</td>
+<td>CLI、Web 必要，桌面端可选，界面关闭不影响服务</td>
+<td>第 2、11 至 13、18 节</td>
+</tr>
+</tbody>
+</table></div>
+<h2>待决策和建议</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>编号</th>
+<th>问题</th>
+<th>初始建议</th>
+<th>决策责任及影响</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Q01</td>
+<td>哪些系统版本和 CPU 组合是首发必测</td>
+<td>分 Linux 发行版、Windows 版本、macOS 版本列六类架构组合，实际支持以真机为准</td>
+<td>产品与平台，M1 前决定实验资源，影响 A02、A03、A23</td>
+</tr>
+<tr>
+<td>Q02</td>
+<td>内外层 IPv4 与 IPv6 范围</td>
+<td>首轮实验从 IPv4 开始，分别确认虚拟地址、现场网段和公网传输的双栈需求</td>
+<td>产品与网络，冻结地址模型前决定，不能自动删去 IPv6 需求</td>
+</tr>
+<tr>
+<td>Q03</td>
+<td>A16 时限与断控容忍</td>
+<td>在线 30 秒、离线租约上限 5 分钟仅作实验值，按现场断控成本调整</td>
+<td>产品与安全，M2 前确认，影响可用性和最坏撤权窗口</td>
+</tr>
+<tr>
+<td>Q04</td>
+<td>三端网关及分发可行性</td>
+<td>先验证原生能力，再评估用户态三层 NAT 和必要的系统载体</td>
+<td>平台负责人，M1 结论决定实现路线，失败不能宣称 P0 已满足</td>
+</tr>
+<tr>
+<td>Q05</td>
+<td>隧道、发现和中继实现</td>
+<td>评估 BoringTun、私有 STUN 与候选检查、WSS 中继，保留 TURN 对照</td>
+<td>网络与安全，依据 R03、R04 决定</td>
+</tr>
+<tr>
+<td>Q06</td>
+<td>单机容量及性能目标</td>
+<td>补齐设备数、并发设备对、网关并发、吞吐、可容忍中断、VPS 带宽和资源规格</td>
+<td>产品与运维，M1 定负载，M5 固化门槛</td>
+</tr>
+<tr>
+<td>Q07</td>
+<td>离线身份、角色与首次登记</td>
+<td>私有信任根、一次性登记、按网络审批，管理与数据权限分离</td>
+<td>安全与产品，影响证书分发、角色矩阵、遗失恢复</td>
+</tr>
+<tr>
+<td>Q08</td>
+<td>数据库、部署介质与恢复要求</td>
+<td>PostgreSQL 和 Compose 作候选，明确是否允许容器、可丢数据窗口、恢复时长和审计保留期</td>
+<td>运维与后端，M2 前确定持久化方式</td>
+</tr>
+<tr>
+<td>Q09</td>
+<td>现场业务范围</td>
+<td>收集真实目标 IP 协议和端口、是否依赖广播、是否需保留访问方源 IP</td>
+<td>产品与现场，若必须保留源 IP，需评估回程路由与免改现场的冲突</td>
+</tr>
+<tr>
+<td>Q10</td>
+<td>管理端技术栈及版本支持</td>
+<td>先评审六页面、接口契约和支持浏览器，再选团队可维护的静态 Web 方案</td>
+<td>前端与后端，影响构建和部署，当前不锁定框架</td>
+</tr>
+</tbody>
+</table></div>
+<h2>风险跟踪</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>风险</th>
+<th>首个预警</th>
+<th>应对与复核</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>高 · 三端能力不一致</td>
+<td>未登录时密钥不可读或网关无法回程</td>
+<td>R01、R02 分开验证，失败提交平台限制、替代方案和范围影响</td>
+</tr>
+<tr>
+<td>高 · 撤权延迟</td>
+<td>客户端显示撤销但旧流仍在转发</td>
+<td>R05 以真实流量计时，复查接收端、网关、缓存和中继</td>
+</tr>
+<tr>
+<td>高 · 地址重叠误投</td>
+<td>Wi-Fi 切换后选择到错误现场</td>
+<td>R06 检查实际路由和目标，隔离受影响前缀</td>
+</tr>
+<tr>
+<td>高 · 恢复旧权限</td>
+<td>备份版本比撤销记录更早</td>
+<td>R07 先冻结授权，核对增量变更与审计再开放</td>
+</tr>
+<tr>
+<td>中 · 直连率低及成本高</td>
+<td>中继出站或排队持续增长</td>
+<td>R04 分网络类型统计，核定单机带宽与配额</td>
+</tr>
+<tr>
+<td>中 · 底层依赖分发不满足要求</td>
+<td>目标构建、签名或条款审查失败</td>
+<td>锁版本前验证候选依赖、驱动及安装载体，留下替换路线</td>
+</tr>
+</tbody>
+</table></div>
+<h2>变更记录</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>日期</th>
+<th>版本</th>
+<th>内容</th>
+<th>状态</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>2026-12-29</td>
+<td>0.1</td>
+<td>归档原始 PRD，建立模块文档、调研依据、路径与验收计划</td>
+<td>文档已建立，技术选择待评审，未开发</td></tr><tr><td>2026-12-29</td><td>planning-v0.1</td><td>项目迁入 jobs 下的 MeshNet 独立 Git 仓库，main 分支记录首版规划</td><td>本地规划基线，未开发</td>
+</tr>
+</tbody>
+</table></div>
+<p>后续决策单独放入 <code>records/decisions/</code>，记录编号、背景、候选、证据、批准人、决定日期、受影响的 P0 与 A 编号、后果及重新评估条件。若改动 PRD，新增版本并维护差异记录，保留原始附件。</p>
+<hr />
+<p><a href="#d13">13 验收矩阵与交付清单</a> · <a href="#home">项目首页</a> · <a href="#d15">15 完整项目目录</a></p></article><article id="d15"><h1>15 完整项目目录</h1>
+<p><strong>项目根目录 <code>MeshNet/</code>。</strong> 本清单按实际磁盘目录生成。项目使用独立的本地 Git 仓库管理。README 和 docs 为维护入口，根目录的 HTML 是规划版离线阅读快照。树中省略 .git 元数据目录及各预留目录的 .gitkeep 占位文件。</p>
+<h2>目录用途</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>目录</th>
+<th>责任范围</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>docs/</td>
+<td>原始 PRD、调研、开发方案、流程和验收基线。</td>
+</tr>
+<tr>
+<td>apps/</td>
+<td>可交付程序。agent 负责后台运行，cli 负责本地管理，control 合并控制、发现和 API，relay 独立转发，web-admin 部署静态资源。</td>
+</tr>
+<tr>
+<td>crates/</td>
+<td>Rust 共享库。引擎调度隧道与路径，身份和策略独立。ipam 管理地址，control-domain 管审批，storage 负责持久化。</td>
+</tr>
+<tr>
+<td>platform/</td>
+<td>系统接口、服务、密钥存储、转发和恢复适配。平台绑定代码不进入共享引擎。</td>
+</tr>
+<tr>
+<td>contracts/</td>
+<td>分别记录管理、设备同步、本地和中继协议版本与兼容性。</td>
+</tr>
+<tr>
+<td>db/</td>
+<td>未来存放迁移和不含真实凭证的测试数据。</td>
+</tr>
+<tr>
+<td>deploy/</td>
+<td>统一部署入口、独立中继与备份恢复。</td>
+</tr>
+<tr>
+<td>packaging/</td>
+<td>安装、升级、签名和卸载。与运行时平台代码分开。</td>
+</tr>
+<tr>
+<td>tests/</td>
+<td>单元测试随模块。这里负责集成、模拟网络、真机、端到端、安全、性能和长稳。</td>
+</tr>
+<tr>
+<td>ops/</td>
+<td>告警定义及运维手册。</td>
+</tr>
+<tr>
+<td>ci/</td>
+<td>构建、测试与发布计划。确认托管平台后再落地流水线。</td>
+</tr>
+<tr>
+<td>records/</td>
+<td>未来存放已批准决策、实测报告和验收证据。初始待决清单在文档 14。</td>
+</tr>
+</tbody>
+</table></div>
+<h2>完整目录树</h2>
+<pre><code class="language-text">MeshNet/
+├── .gitattributes
+├── .gitignore
+├── MeshNet-项目规划与技术调研.html
+├── README.md
+├── docs/
+│   ├── 00-需求基线与范围.md
+│   ├── 01-技术调研与选型.md
+│   ├── 02-系统架构与模块边界.md
+│   ├── 03-身份授权与安全.md
+│   ├── 04-虚拟网卡与隧道引擎.md
+│   ├── 05-节点发现与中继.md
+│   ├── 06-子网网关与路由冲突.md
+│   ├── 07-控制服务与数据模型.md
+│   ├── 08-接口与同步协议.md
+│   ├── 09-后台服务与管理入口.md
+│   ├── 10-安装部署与运维.md
+│   ├── 11-端到端业务流程.md
+│   ├── 12-开发顺序与验证计划.md
+│   ├── 13-验收矩阵与交付清单.md
+│   ├── 14-决策风险与变更记录.md
+│   ├── 15-完整项目目录.md
+│   └── source/
+│       └── PRD-v1.0.md
+├── apps/
+│   ├── agent/
+│   ├── cli/
+│   ├── control/
+│   ├── relay/
+│   └── web-admin/
+├── ci/
+│   ├── build/
+│   ├── release/
+│   └── test/
+├── contracts/
+│   ├── admin-api/
+│   ├── device-sync/
+│   ├── local-ipc/
+│   └── relay/
+├── crates/
+│   ├── connectivity/
+│   ├── control-domain/
+│   ├── engine/
+│   ├── gateway/
+│   ├── identity/
+│   ├── ipam/
+│   ├── policy/
+│   ├── storage/
+│   ├── telemetry/
+│   └── tunnel/
+├── db/
+│   ├── fixtures/
+│   └── migrations/
+├── deploy/
+│   ├── backup-restore/
+│   ├── single-vps/
+│   └── standalone-relay/
+├── ops/
+│   ├── monitoring/
+│   └── runbooks/
+├── packaging/
+│   ├── linux/
+│   ├── macos/
+│   └── windows/
+├── platform/
+│   ├── linux/
+│   ├── macos/
+│   └── windows/
+├── records/
+│   ├── acceptance/
+│   ├── decisions/
+│   └── experiments/
+└── tests/
+    ├── e2e/
+    ├── integration/
+    ├── network-lab/
+    ├── performance/
+    ├── platform/
+    ├── security/
+    └── soak/
+</code></pre>
+<h2>未来工程约定</h2>
+<ul>
+<li>apps 负责可运行入口，crates 负责可复用逻辑，platform 隔离系统差异。contracts 放协议约定，db 只处理版本化的数据结构和测试数据。</li>
+<li>部署服务器使用 deploy，交付客户端安装包使用 packaging。运行期维护说明归 ops，测试资产归 tests，实际验证证据归 records。</li>
+<li>获准开发并确认技术路线后，再创建 Rust 工作区清单、依赖锁文件、前端工程、接口规范、数据库迁移、构建流水线和部署脚本。当前无可启动程序。</li>
+<li>目录树是本次归档快照。Git 通过 .gitkeep 文件保留尚无内容的目录。新增实际文件后可移除对应占位文件。</li>
+</ul>
+<hr />
+<p><a href="#d14">14 决策风险与变更记录</a> · <a href="#home">项目首页</a></p></article><article id="source"><h1>虚拟组网与边缘设备远程接入平台</h1>
+<p><strong>产品需求文档（PRD）</strong></p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>项目</th>
+<th>内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>产品代号</td>
+<td>MeshNet（暂定）</td>
+</tr>
+<tr>
+<td>文档版本</td>
+<td>V1.0</td>
+</tr>
+<tr>
+<td>产品阶段</td>
+<td>MVP</td>
+</tr>
+<tr>
+<td>产品类型</td>
+<td>虚拟组网 / 边缘设备远程接入</td>
+</tr>
+<tr>
+<td>部署方式</td>
+<td>私有化部署</td>
+</tr>
+<tr>
+<td>核心开发语言</td>
+<td>Rust</td>
+</tr>
+<tr>
+<td>支持平台</td>
+<td>Linux、Windows、macOS</td>
+</tr>
+</tbody>
+</table></div>
+<h2>1. 产品概述</h2>
+<h3>1.1 产品定位</h3>
+<p>开发一款类似 ZeroTier 的跨平台虚拟组网工具，通过加密虚拟网络连接处于不同物理网络环境中的计算机、服务器及边缘设备。</p>
+<p>系统应支持设备之间的 P2P 直接通信，在无法建立直接连接时自动使用服务器进行中继。</p>
+<p>同时，允许已经加入虚拟网络的设备作为子网网关，使其他授权设备能够远程访问该网关所在局域网中的设备，而不需要在每台边缘设备上安装客户端。</p>
+<h3>1.2 产品目标</h3>
+<ul>
+<li>实现跨互联网的虚拟局域网。</li>
+<li>无需客户端具备公网 IP。</li>
+<li>支持 P2P 直接通信。</li>
+<li>支持加密通信及自动中继切换。</li>
+<li>支持局域网及边缘设备远程接入。</li>
+<li>支持多操作系统及无人值守运行。</li>
+<li>支持服务端私有化部署。</li>
+<li>提供统一的设备、网络及访问权限管理能力。</li>
+</ul>
+<h3>1.3 应用场景</h3>
+<ul>
+<li>企业内部远程组网。</li>
+<li>工业边缘设备远程维护。</li>
+<li>多工厂、多站点设备接入。</li>
+<li>物联网设备远程管理。</li>
+<li>远程服务器及 NAS 访问。</li>
+<li>跨地域计算机互联。</li>
+<li>无公网 IP 环境下的远程运维。</li>
+</ul>
+<h2>2. 系统组成</h2>
+<p>系统由以下必要部件组成：</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>编号</th>
+<th>部件</th>
+<th>部署位置</th>
+<th>是否必要</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>C01</td>
+<td>核心网络引擎</td>
+<td>客户端</td>
+<td>是</td>
+</tr>
+<tr>
+<td>C02</td>
+<td>客户端后台服务</td>
+<td>客户端</td>
+<td>是</td>
+</tr>
+<tr>
+<td>C03</td>
+<td>虚拟网络接口</td>
+<td>客户端</td>
+<td>是</td>
+</tr>
+<tr>
+<td>C04</td>
+<td>命令行管理工具</td>
+<td>客户端</td>
+<td>是</td>
+</tr>
+<tr>
+<td>C05</td>
+<td>子网网关模块</td>
+<td>客户端</td>
+<td>是</td>
+</tr>
+<tr>
+<td>S01</td>
+<td>中央控制服务器</td>
+<td>VPS</td>
+<td>是</td>
+</tr>
+<tr>
+<td>S02</td>
+<td>节点发现服务</td>
+<td>VPS</td>
+<td>是</td>
+</tr>
+<tr>
+<td>S03</td>
+<td>流量中继服务</td>
+<td>VPS</td>
+<td>是</td>
+</tr>
+<tr>
+<td>S04</td>
+<td>数据持久化模块</td>
+<td>VPS</td>
+<td>是</td>
+</tr>
+<tr>
+<td>S05</td>
+<td>管理 API</td>
+<td>VPS</td>
+<td>是</td>
+</tr>
+<tr>
+<td>U01</td>
+<td>Web 管理后台</td>
+<td>VPS</td>
+<td>是</td>
+</tr>
+<tr>
+<td>U02</td>
+<td>桌面图形客户端</td>
+<td>客户端</td>
+<td>可选</td>
+</tr>
+<tr>
+<td>D01</td>
+<td>客户端安装与卸载程序</td>
+<td>客户端</td>
+<td>是</td>
+</tr>
+<tr>
+<td>D02</td>
+<td>服务端部署程序</td>
+<td>VPS</td>
+<td>是</td>
+</tr>
+</tbody>
+</table></div>
+<p>以上为逻辑功能部件，不要求每个部件均作为独立进程运行。允许相关功能合并部署。</p>
+<h2>3. 客户端核心网络引擎</h2>
+<p>核心网络引擎使用 Rust 开发，并作为跨平台共享的底层模块。</p>
+<h3>3.1 虚拟网络接口</h3>
+<ul>
+<li>创建及管理操作系统虚拟网络接口。</li>
+<li>支持虚拟 IP 地址配置。</li>
+<li>支持虚拟网络数据包接收和发送。</li>
+<li>支持系统路由配置。</li>
+<li>支持多个虚拟网络。</li>
+<li>支持网络接口异常恢复。</li>
+<li>在退出网络或卸载客户端时清理相关配置。</li>
+</ul>
+<h3>3.2 加密通信</h3>
+<ul>
+<li>所有虚拟网络节点间的隧道通信必须加密。</li>
+<li>每台客户端具备唯一的设备身份。</li>
+<li>支持设备密钥生成及安全存储。</li>
+<li>支持通信双方身份验证。</li>
+<li>防止未经授权的设备加入网络。</li>
+<li>中继服务器不得获取隧道业务数据明文。</li>
+<li>支持设备身份及授权吊销。</li>
+</ul>
+<p>不得自行设计未经验证的密码学算法。</p>
+<h3>3.3 P2P 通信</h3>
+<ul>
+<li>自动发现网络中的授权节点。</li>
+<li>自动获取节点可用的连接地址。</li>
+<li>支持 NAT 环境下的连接建立。</li>
+<li>支持局域网直接连接。</li>
+<li>支持跨互联网直接连接。</li>
+<li>优先使用可用的 P2P 连接。</li>
+<li>支持连接状态检测。</li>
+<li>支持网络环境变化后的连接恢复。</li>
+</ul>
+<h3>3.4 中继通信</h3>
+<ul>
+<li>当 P2P 连接不可用时，自动使用中继服务器。</li>
+<li>当直接连接恢复时，自动切换至 P2P 模式。</li>
+<li>支持中继服务器连接状态检测。</li>
+<li>支持中继异常后的自动重连。</li>
+<li>支持中继流量统计。</li>
+<li>尽可能降低连接切换对业务通信的影响。</li>
+</ul>
+<h3>3.5 网络状态管理</h3>
+<p>客户端应能够获取以下信息：</p>
+<ul>
+<li>当前网络连接状态。</li>
+<li>当前虚拟 IP 地址。</li>
+<li>已加入的虚拟网络。</li>
+<li>可访问的网络节点。</li>
+<li>当前连接模式：直接连接或中继。</li>
+<li>网络延迟。</li>
+<li>数据发送及接收流量。</li>
+<li>控制服务器连接状态。</li>
+</ul>
+<h2>4. 客户端后台服务</h2>
+<p>客户端必须具备独立于图形界面运行的系统级后台服务。</p>
+<h3>4.1 基础要求</h3>
+<ul>
+<li>使用 Rust 开发。</li>
+<li>支持操作系统开机自动启动。</li>
+<li>支持无人值守运行。</li>
+<li>不依赖桌面用户登录。</li>
+<li>不依赖图形界面持续运行。</li>
+<li>支持异常退出后的自动恢复。</li>
+<li>支持配置持久化。</li>
+<li>支持设备身份持久化。</li>
+<li>支持自动连接及重新加入已授权网络。</li>
+<li>支持安全的本地管理接口。</li>
+</ul>
+<h3>4.2 平台支持</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>平台</th>
+<th>普通节点</th>
+<th>后台服务</th>
+<th>开机自启</th>
+<th>子网网关</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Linux</td>
+<td>支持</td>
+<td>支持</td>
+<td>支持</td>
+<td>支持</td>
+</tr>
+<tr>
+<td>Windows</td>
+<td>支持</td>
+<td>支持</td>
+<td>支持</td>
+<td>支持</td>
+</tr>
+<tr>
+<td>macOS</td>
+<td>支持</td>
+<td>支持</td>
+<td>支持</td>
+<td>支持</td>
+</tr>
+</tbody>
+</table></div>
+<h3>4.3 运行状态</h3>
+<p>后台服务至少应具有以下状态：</p>
+<ul>
+<li>未初始化。</li>
+<li>未注册。</li>
+<li>等待授权。</li>
+<li>正在连接。</li>
+<li>已连接。</li>
+<li>重新连接中。</li>
+<li>已断开。</li>
+<li>授权失效。</li>
+<li>运行异常。</li>
+</ul>
+<h2>5. 子网网关及边缘设备接入</h2>
+<h3>5.1 子网网关功能</h3>
+<p>允许任意具备相应系统权限的客户端作为子网网关，将其所在物理局域网发布至虚拟网络。</p>
+<p>例如：</p>
+<ul>
+<li>电脑 A 的虚拟 IP：10.10.0.2</li>
+<li>电脑 A 的局域网 IP：192.168.10.10</li>
+<li>电脑 A 发布的子网：192.168.10.0/24</li>
+<li>电脑 B 的虚拟 IP：10.10.0.3</li>
+</ul>
+<p>电脑 B 获得访问权限后，可以通过电脑 A 访问其局域网中的设备。</p>
+<h3>5.2 功能要求</h3>
+<ul>
+<li>支持发布一个或多个局域网网段。</li>
+<li>支持子网路由申请。</li>
+<li>支持管理员审批子网路由。</li>
+<li>支持客户端自动接收已授权路由。</li>
+<li>支持虚拟网络与物理网络之间的数据转发。</li>
+<li>支持边缘设备返回流量处理。</li>
+<li>支持源地址转换。</li>
+<li>支持子网路由启用及禁用。</li>
+<li>支持网关离线状态检测。</li>
+<li>支持基于设备、网段及端口的访问权限控制。</li>
+<li>支持不修改边缘设备配置的接入方式。</li>
+</ul>
+<h3>5.3 边缘设备要求</h3>
+<p>边缘设备无需安装本产品客户端。</p>
+<p>系统应支持访问具备可路由 IP 网络通信能力的设备，包括但不限于：</p>
+<ul>
+<li>PLC。</li>
+<li>工控机。</li>
+<li>摄像头。</li>
+<li>NAS。</li>
+<li>IoT 设备。</li>
+<li>边缘计算服务器。</li>
+<li>网络打印机。</li>
+<li>其他局域网设备。</li>
+</ul>
+<h3>5.4 网络地址冲突</h3>
+<p>系统应能够检测以下网络冲突：</p>
+<ul>
+<li>不同现场使用相同局域网网段。</li>
+<li>远程客户端本地网段与目标现场网段相同。</li>
+<li>虚拟网络地址与物理网络地址冲突。</li>
+<li>多个网关发布相同或重叠网段。</li>
+</ul>
+<p>MVP 阶段必须能够检测冲突并阻止未经明确处理的冲突路由生效。</p>
+<p>后续版本应支持虚拟子网地址映射，使不同现场的相同 IP 地址能够通过不同虚拟地址访问。</p>
+<h2>6. 中央控制服务器</h2>
+<p>中央控制服务器负责整个虚拟网络的统一管理。</p>
+<h3>6.1 用户管理</h3>
+<ul>
+<li>用户登录及身份认证。</li>
+<li>管理员账户管理。</li>
+<li>普通用户账户管理。</li>
+<li>用户启用及禁用。</li>
+<li>用户角色及权限管理。</li>
+</ul>
+<h3>6.2 虚拟网络管理</h3>
+<ul>
+<li>创建虚拟网络。</li>
+<li>修改虚拟网络。</li>
+<li>删除虚拟网络。</li>
+<li>配置虚拟网络地址范围。</li>
+<li>生成网络唯一标识。</li>
+<li>管理网络成员。</li>
+<li>支持多个相互隔离的虚拟网络。</li>
+</ul>
+<h3>6.3 设备管理</h3>
+<ul>
+<li>设备注册。</li>
+<li>设备身份验证。</li>
+<li>设备加入网络申请。</li>
+<li>设备审批及拒绝。</li>
+<li>设备名称管理。</li>
+<li>设备在线状态管理。</li>
+<li>设备虚拟 IP 分配。</li>
+<li>设备移除及禁用。</li>
+<li>设备授权吊销。</li>
+<li>设备最后在线时间记录。</li>
+</ul>
+<h3>6.4 路由管理</h3>
+<ul>
+<li>接收客户端发布的子网路由。</li>
+<li>审批子网路由。</li>
+<li>启用及禁用子网路由。</li>
+<li>向授权客户端分发路由。</li>
+<li>检测路由冲突。</li>
+<li>记录网关在线状态。</li>
+</ul>
+<h3>6.5 访问控制</h3>
+<ul>
+<li>默认拒绝未经授权的访问。</li>
+<li>支持虚拟网络之间的隔离。</li>
+<li>支持指定设备之间的访问控制。</li>
+<li>支持指定子网的访问控制。</li>
+<li>支持目标 IP、协议及端口限制。</li>
+<li>支持访问规则更新及撤销。</li>
+<li>支持安全策略向客户端同步。</li>
+</ul>
+<h2>7. 节点发现服务</h2>
+<p>节点发现服务负责辅助客户端建立直接连接。</p>
+<h3>7.1 功能要求</h3>
+<ul>
+<li>接收设备连接地址信息。</li>
+<li>识别设备可用的网络地址。</li>
+<li>辅助设备发现其他授权节点。</li>
+<li>向授权节点交换必要的连接信息。</li>
+<li>支持网络地址变化更新。</li>
+<li>支持设备连接信息有效期管理。</li>
+<li>防止未授权设备获取私有网络节点信息。</li>
+</ul>
+<p>节点发现服务可以与中央控制服务器合并部署。</p>
+<h2>8. 中继服务器</h2>
+<p>中继服务器负责在设备无法直接通信时转发加密数据。</p>
+<h3>8.1 功能要求</h3>
+<ul>
+<li>接收已认证客户端的中继连接。</li>
+<li>转发节点之间的加密数据。</li>
+<li>支持多个客户端同时连接。</li>
+<li>支持连接生命周期管理。</li>
+<li>支持客户端异常断开检测。</li>
+<li>支持流量统计。</li>
+<li>支持带宽限制。</li>
+<li>支持并发连接限制。</li>
+<li>支持服务健康状态检测。</li>
+<li>防止未经授权的中继使用。</li>
+</ul>
+<h3>8.2 部署要求</h3>
+<ul>
+<li>支持独立部署。</li>
+<li>支持与中央控制服务器部署在同一台 VPS。</li>
+<li>支持客户端配置中继服务器地址。</li>
+<li>架构应允许后续扩展多个中继服务器。</li>
+</ul>
+<h2>9. 数据持久化</h2>
+<p>系统必须持久化保存以下数据：</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>数据类型</th>
+<th>保存内容</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>用户数据</td>
+<td>账户、角色、权限</td>
+</tr>
+<tr>
+<td>网络数据</td>
+<td>网络 ID、名称、地址范围</td>
+</tr>
+<tr>
+<td>设备数据</td>
+<td>设备身份、公钥、名称、虚拟 IP</td>
+</tr>
+<tr>
+<td>成员关系</td>
+<td>设备与虚拟网络的关系</td>
+</tr>
+<tr>
+<td>路由数据</td>
+<td>子网、网关、审批状态</td>
+</tr>
+<tr>
+<td>安全策略</td>
+<td>访问控制规则</td>
+</tr>
+<tr>
+<td>中继配置</td>
+<td>中继服务器地址及状态</td>
+</tr>
+<tr>
+<td>审计日志</td>
+<td>管理操作及安全事件</td>
+</tr>
+<tr>
+<td>系统配置</td>
+<td>服务运行配置</td>
+</tr>
+</tbody>
+</table></div>
+<p>服务端重启后不得丢失已注册设备、网络、授权及路由配置。</p>
+<p>客户端重启后不得丢失设备身份及已保存的网络配置。</p>
+<h2>10. 管理 API</h2>
+<p>中央控制服务器必须提供统一的管理接口。</p>
+<h3>10.1 接口范围</h3>
+<ul>
+<li>用户认证。</li>
+<li>网络管理。</li>
+<li>设备注册。</li>
+<li>设备授权。</li>
+<li>设备状态同步。</li>
+<li>虚拟 IP 分配。</li>
+<li>节点信息同步。</li>
+<li>路由发布及审批。</li>
+<li>访问控制管理。</li>
+<li>中继服务器信息获取。</li>
+<li>系统状态查询。</li>
+<li>审计日志查询。</li>
+</ul>
+<h3>10.2 安全要求</h3>
+<ul>
+<li>接口通信必须加密。</li>
+<li>管理接口必须进行身份认证。</li>
+<li>支持权限验证。</li>
+<li>支持请求频率限制。</li>
+<li>敏感管理操作必须记录审计日志。</li>
+<li>禁止未授权用户获取其他网络的信息。</li>
+</ul>
+<h2>11. 命令行管理工具</h2>
+<p>命令行工具作为 MVP 阶段的必要客户端管理入口。</p>
+<h3>11.1 功能要求</h3>
+<ul>
+<li>初始化客户端。</li>
+<li>配置控制服务器地址。</li>
+<li>注册设备。</li>
+<li>加入虚拟网络。</li>
+<li>离开虚拟网络。</li>
+<li>查看设备状态。</li>
+<li>查看网络列表。</li>
+<li>查看节点列表。</li>
+<li>查看虚拟 IP。</li>
+<li>查看当前连接模式。</li>
+<li>发布局域网子网。</li>
+<li>接收已授权子网路由。</li>
+<li>启动及停止后台服务。</li>
+<li>查看运行日志。</li>
+<li>执行网络诊断。</li>
+</ul>
+<p>命令行工具与后台服务通过安全的本地接口进行通信，不直接承担核心网络通信功能。</p>
+<h2>12. Web 管理后台</h2>
+<p>Web 管理后台用于统一管理整个虚拟网络系统。</p>
+<h3>12.1 概览页面</h3>
+<ul>
+<li>虚拟网络数量。</li>
+<li>注册设备数量。</li>
+<li>在线设备数量。</li>
+<li>离线设备数量。</li>
+<li>子网网关数量。</li>
+<li>已发布子网数量。</li>
+<li>P2P 直接连接比例。</li>
+<li>中继连接数量。</li>
+<li>中继流量统计。</li>
+<li>系统运行状态。</li>
+</ul>
+<h3>12.2 网络管理页面</h3>
+<ul>
+<li>创建及删除网络。</li>
+<li>修改网络配置。</li>
+<li>查看网络成员。</li>
+<li>配置网络地址范围。</li>
+</ul>
+<h3>12.3 设备管理页面</h3>
+<ul>
+<li>查看设备列表。</li>
+<li>查看设备在线状态。</li>
+<li>查看设备操作系统。</li>
+<li>查看设备虚拟 IP。</li>
+<li>审批设备加入申请。</li>
+<li>禁用及移除设备。</li>
+<li>查看设备最后在线时间。</li>
+</ul>
+<h3>12.4 子网管理页面</h3>
+<ul>
+<li>查看已发布子网。</li>
+<li>查看所属网关。</li>
+<li>审批子网路由。</li>
+<li>启用及禁用路由。</li>
+<li>查看路由冲突。</li>
+<li>查看网关在线状态。</li>
+</ul>
+<h3>12.5 权限管理页面</h3>
+<ul>
+<li>管理用户。</li>
+<li>管理用户角色。</li>
+<li>管理设备访问规则。</li>
+<li>管理子网访问规则。</li>
+<li>管理端口访问规则。</li>
+</ul>
+<h3>12.6 日志管理页面</h3>
+<ul>
+<li>用户登录日志。</li>
+<li>设备注册日志。</li>
+<li>设备授权日志。</li>
+<li>网络变更日志。</li>
+<li>路由变更日志。</li>
+<li>权限变更日志。</li>
+<li>系统异常日志。</li>
+</ul>
+<h2>13. 桌面图形客户端</h2>
+<p>桌面图形客户端不作为 MVP 核心通信能力的必要依赖。</p>
+<p>后续应支持 Windows、macOS 及具备桌面环境的 Linux 系统。</p>
+<h3>13.1 功能要求</h3>
+<ul>
+<li>配置控制服务器地址。</li>
+<li>注册设备。</li>
+<li>加入及离开虚拟网络。</li>
+<li>查看网络状态。</li>
+<li>查看虚拟 IP。</li>
+<li>查看连接方式。</li>
+<li>查看可访问设备。</li>
+<li>配置子网网关。</li>
+<li>查看流量统计。</li>
+<li>查看运行日志。</li>
+<li>管理后台服务。</li>
+</ul>
+<p>关闭图形界面不得导致虚拟网络断开。</p>
+<h2>14. 安装与部署</h2>
+<h3>14.1 服务端部署</h3>
+<ul>
+<li>支持在一台具有公网 IP 的 VPS 上部署全部必要服务。</li>
+<li>提供统一部署入口。</li>
+<li>支持自定义服务域名及端口。</li>
+<li>支持配置文件管理。</li>
+<li>支持服务自动启动。</li>
+<li>支持服务异常恢复。</li>
+<li>支持数据备份及恢复。</li>
+<li>支持服务升级。</li>
+<li>提供部署及运维文档。</li>
+</ul>
+<h3>14.2 客户端安装</h3>
+<ul>
+<li>支持 Linux、Windows、macOS。</li>
+<li>自动安装必要的后台服务。</li>
+<li>自动配置必要的系统权限。</li>
+<li>支持开机自动启动。</li>
+<li>支持版本升级。</li>
+<li>支持完整卸载。</li>
+<li>卸载时清理虚拟网卡、路由及相关系统服务。</li>
+</ul>
+<h3>14.3 硬件架构</h3>
+<p>优先支持：</p>
+<ul>
+<li>x86_64。</li>
+<li>ARM64。</li>
+</ul>
+<h2>15. 核心业务流程</h2>
+<h3>15.1 新设备加入网络</h3>
+<ol>
+<li>管理员创建虚拟网络。</li>
+<li>用户安装客户端。</li>
+<li>客户端生成唯一设备身份。</li>
+<li>客户端连接控制服务器。</li>
+<li>客户端申请加入虚拟网络。</li>
+<li>管理员审批设备。</li>
+<li>控制服务器分配虚拟 IP。</li>
+<li>客户端配置虚拟网络接口。</li>
+<li>客户端发现其他授权节点。</li>
+<li>建立直接或中继连接。</li>
+</ol>
+<h3>15.2 边缘网关接入</h3>
+<ol>
+<li>现场计算机安装客户端。</li>
+<li>计算机加入虚拟网络。</li>
+<li>启用子网网关功能。</li>
+<li>配置需要发布的局域网网段。</li>
+<li>管理员审批子网路由。</li>
+<li>控制服务器向授权节点分发路由。</li>
+<li>远程客户端自动配置访问路由。</li>
+<li>远程客户端访问已授权的局域网设备。</li>
+</ol>
+<h3>15.3 网络异常恢复</h3>
+<ol>
+<li>客户端检测连接异常。</li>
+<li>尝试恢复直接连接。</li>
+<li>无法直连时使用中继。</li>
+<li>持续检测直接连接可用性。</li>
+<li>直接连接恢复后自动切换。</li>
+<li>更新连接状态及运行日志。</li>
+</ol>
+<h2>16. 非功能性需求</h2>
+<h3>16.1 稳定性</h3>
+<ul>
+<li>支持 7×24 小时后台运行。</li>
+<li>支持长时间无人值守。</li>
+<li>支持网络断开后的自动恢复。</li>
+<li>支持操作系统重启后的自动恢复。</li>
+<li>支持服务异常退出后的自动重启。</li>
+<li>不得因图形界面关闭影响网络连接。</li>
+</ul>
+<h3>16.2 安全性</h3>
+<ul>
+<li>所有虚拟网络隧道流量必须加密。</li>
+<li>设备必须经过身份认证。</li>
+<li>私有密钥不得上传至中央控制服务器。</li>
+<li>未授权设备不得访问虚拟网络。</li>
+<li>中继服务器不得解密业务流量。</li>
+<li>子网访问必须经过授权。</li>
+<li>敏感管理操作必须保留审计记录。</li>
+<li>授权过期后不得继续提供未授权访问。</li>
+<li>日志不得记录私有密钥及业务数据明文。</li>
+</ul>
+<h3>16.3 性能</h3>
+<ul>
+<li>优先使用 P2P 连接，减少服务器带宽消耗。</li>
+<li>控制后台服务的 CPU 和内存占用。</li>
+<li>支持多个并发网络连接。</li>
+<li>支持持续的大流量数据传输。</li>
+<li>支持多个客户端同时访问同一子网网关。</li>
+<li>避免单个连接异常影响其他连接。</li>
+<li>合理处理网络丢包及数据包大小限制。</li>
+</ul>
+<h3>16.4 可维护性</h3>
+<ul>
+<li>底层核心模块统一使用 Rust 开发。</li>
+<li>核心网络引擎与图形界面分离。</li>
+<li>控制平面与业务数据平面分离。</li>
+<li>平台相关功能与跨平台核心逻辑分离。</li>
+<li>支持模块化开发及独立测试。</li>
+<li>支持统一日志及错误处理。</li>
+<li>支持自动化构建及测试。</li>
+<li>提供完整部署及使用文档。</li>
+</ul>
+<h3>16.5 故障容忍</h3>
+<p>中央控制服务器暂时不可用时：</p>
+<ul>
+<li>已建立的直接连接应尽可能保持运行。</li>
+<li>已授权的网络配置应能够在有效期内继续使用。</li>
+<li>客户端应自动尝试恢复控制服务器连接。</li>
+<li>不允许未经授权的新设备加入。</li>
+<li>不允许无限期使用失效的访问权限。</li>
+</ul>
+<h2>17. MVP 功能范围</h2>
+<h3>P0：必须实现</h3>
+<ul>
+<li>Rust 核心网络引擎。</li>
+<li>Linux、Windows、macOS 客户端。</li>
+<li>虚拟网络接口。</li>
+<li>设备身份及认证。</li>
+<li>虚拟 IP 分配。</li>
+<li>多节点虚拟组网。</li>
+<li>加密通信。</li>
+<li>P2P 连接及 NAT 穿透。</li>
+<li>VPS 中继服务。</li>
+<li>直接连接与中继自动切换。</li>
+<li>系统后台服务。</li>
+<li>开机自动启动。</li>
+<li>自动重新连接。</li>
+<li>子网网关及局域网访问。</li>
+<li>子网路由审批。</li>
+<li>源地址转换。</li>
+<li>网络地址冲突检测。</li>
+<li>基础访问权限控制。</li>
+<li>中央控制服务器。</li>
+<li>数据持久化。</li>
+<li>管理 API。</li>
+<li>命令行工具。</li>
+<li>基础 Web 管理后台。</li>
+<li>客户端安装及卸载。</li>
+<li>服务端统一部署。</li>
+</ul>
+<h3>P1：增强功能</h3>
+<ul>
+<li>桌面图形客户端。</li>
+<li>系统托盘管理。</li>
+<li>虚拟子网地址映射。</li>
+<li>多中继服务器。</li>
+<li>中继服务器自动选择。</li>
+<li>子网网关故障切换。</li>
+<li>多站点局域网互联。</li>
+<li>客户端自动更新。</li>
+<li>详细网络诊断。</li>
+<li>高级访问控制。</li>
+<li>自定义 DNS。</li>
+<li>数据备份自动化。</li>
+</ul>
+<h3>P2：扩展功能</h3>
+<ul>
+<li>Android 客户端。</li>
+<li>iOS 客户端。</li>
+<li>OpenWrt 专用客户端。</li>
+<li>边缘设备自动发现。</li>
+<li>边缘设备资产管理。</li>
+<li>边缘设备在线监控。</li>
+<li>网络拓扑可视化。</li>
+<li>企业单点登录。</li>
+<li>多租户管理。</li>
+<li>高可用控制服务器。</li>
+<li>互联网出口节点。</li>
+<li>二层虚拟网络支持。</li>
+</ul>
+<h2>18. MVP 验收标准</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>编号</th>
+<th>验收项目</th>
+<th>通过标准</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>A01</td>
+<td>服务端部署</td>
+<td>单台 VPS 可运行全部必要服务</td>
+</tr>
+<tr>
+<td>A02</td>
+<td>客户端安装</td>
+<td>三种桌面操作系统均可安装运行</td>
+</tr>
+<tr>
+<td>A03</td>
+<td>开机自启</td>
+<td>系统重启后自动恢复网络服务</td>
+</tr>
+<tr>
+<td>A04</td>
+<td>设备注册</td>
+<td>新设备能够提交加入网络申请</td>
+</tr>
+<tr>
+<td>A05</td>
+<td>设备审批</td>
+<td>未审批设备无法访问虚拟网络</td>
+</tr>
+<tr>
+<td>A06</td>
+<td>虚拟 IP</td>
+<td>已授权设备获得唯一虚拟 IP</td>
+</tr>
+<tr>
+<td>A07</td>
+<td>虚拟网络</td>
+<td>不同物理网络中的设备能够互通</td>
+</tr>
+<tr>
+<td>A08</td>
+<td>P2P 连接</td>
+<td>在允许直连的网络环境中建立直接连接</td>
+</tr>
+<tr>
+<td>A09</td>
+<td>中继连接</td>
+<td>无法直接连接时能够通过 VPS 通信</td>
+</tr>
+<tr>
+<td>A10</td>
+<td>自动切换</td>
+<td>直接连接及中继能够自动切换</td>
+</tr>
+<tr>
+<td>A11</td>
+<td>加密通信</td>
+<td>隧道及中继流量不存在业务数据明文</td>
+</tr>
+<tr>
+<td>A12</td>
+<td>子网发布</td>
+<td>客户端能够发布其所在局域网</td>
+</tr>
+<tr>
+<td>A13</td>
+<td>边缘访问</td>
+<td>远程客户端能够访问未安装客户端的授权边缘设备</td>
+</tr>
+<tr>
+<td>A14</td>
+<td>子网权限</td>
+<td>未授权客户端无法访问受保护子网</td>
+</tr>
+<tr>
+<td>A15</td>
+<td>网络隔离</td>
+<td>不同虚拟网络默认相互隔离</td>
+</tr>
+<tr>
+<td>A16</td>
+<td>权限撤销</td>
+<td>吊销设备授权后，在规定时间内阻止其继续访问</td>
+</tr>
+<tr>
+<td>A17</td>
+<td>冲突检测</td>
+<td>能够识别并阻止冲突路由自动生效</td>
+</tr>
+<tr>
+<td>A18</td>
+<td>数据持久化</td>
+<td>服务重启后保留网络及设备配置</td>
+</tr>
+<tr>
+<td>A19</td>
+<td>异常恢复</td>
+<td>网络断开并恢复后能够自动重连</td>
+</tr>
+<tr>
+<td>A20</td>
+<td>独立运行</td>
+<td>关闭管理界面不影响后台网络服务</td>
+</tr>
+<tr>
+<td>A21</td>
+<td>持续运行</td>
+<td>连续运行至少 72 小时，无不可恢复异常</td>
+</tr>
+<tr>
+<td>A22</td>
+<td>管理后台</td>
+<td>可完成网络、设备、路由及权限管理</td>
+</tr>
+<tr>
+<td>A23</td>
+<td>完整卸载</td>
+<td>卸载后不残留相关虚拟网卡和生效路由</td>
+</tr>
+</tbody>
+</table></div>
+<h2>19. MVP 不包含的内容</h2>
+<ul>
+<li>与 ZeroTier 原生协议兼容。</li>
+<li>与其他虚拟组网产品协议兼容。</li>
+<li>完整二层虚拟以太网。</li>
+<li>跨网络广播及组播发现。</li>
+<li>非 IP 网络协议转发。</li>
+<li>实时工业控制及确定性网络保证。</li>
+<li>大规模商业计费系统。</li>
+<li>公有云 SaaS 运营平台。</li>
+<li>强制依赖图形客户端。</li>
+<li>强制依赖第三方公共控制或中继服务。</li>
+</ul>
+<h2>20. 最终交付物</h2>
+<ul>
+<li>Rust 核心网络引擎源代码。</li>
+<li>客户端后台服务源代码。</li>
+<li>客户端命令行工具。</li>
+<li>Linux 客户端安装包。</li>
+<li>Windows 客户端安装包。</li>
+<li>macOS 客户端安装包。</li>
+<li>中央控制服务器。</li>
+<li>节点发现服务。</li>
+<li>流量中继服务器。</li>
+<li>数据持久化模块。</li>
+<li>Web 管理后台。</li>
+<li>管理 API 文档。</li>
+<li>服务端部署程序。</li>
+<li>客户端安装及卸载程序。</li>
+<li>系统配置文档。</li>
+<li>自动化测试程序。</li>
+<li>系统测试及验收报告。</li>
+<li>用户使用及运维文档。</li>
+</ul></article></main></body></html>

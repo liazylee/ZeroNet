@@ -1,0 +1,14 @@
+# Local build outputs and machine-specific files
+/target/
+node_modules/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local environment and private keys
+.env
+.env.*
+!.env.example
+*.key
+*.p12
+*.pfx
