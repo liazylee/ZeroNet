@@ -9,6 +9,12 @@ MeshNet is a learning project: build a mesh VPN to understand the technology and
 | `docs/source/` | The original PRD, never edited. |
 | `records/decisions/` | Which approaches were compared before building, and why one won. |
 
+## Built so far
+
+| # | Feature | What exists |
+|---|---|---|
+| 1 | [Encrypted tunnel](features/01-encrypted-tunnel.md) | Library on Windows and Linux; live demo on Linux only |
+
 ## Every feature page answers
 
 1. **What problem does this solve?** Plain language, no assumed networking knowledge.
