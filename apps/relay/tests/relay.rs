@@ -1,0 +1,379 @@
+//! The relay against real sockets on this machine.
+
+use std::{future::Future, net::SocketAddr, time::Duration};
+
+use futures_util::{SinkExt, StreamExt};
+use meshnet_connectivity::{
+    Endpoint, EndpointConfig, Identity, PathConfig, PeerId, ProbeKey, RelayConfig, Route,
+    SendError,
+    relay_protocol::{
+        MAX_FRAME, MAX_PAYLOAD, WELCOME, decode_datagram, encode_datagram, encode_login,
+    },
+    stun,
+};
+use meshnet_relay::{Config, Relay, Traffic};
+use tokio::{
+    net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
+    time::{sleep, timeout},
+};
+use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
+
+const NAME: &str = "test-relay";
+type Client = WebSocketStream<TcpStream>;
+
+async fn start(config: Config) -> (Relay, SocketAddr) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let relay = Relay::new(config);
+    let server = relay.clone();
+    tokio::spawn(async move { server.serve(listener).await });
+    (relay, address)
+}
+
+/// Connects without any help from the real client, so tests can misbehave.
+/// Returns `None` if the relay does not welcome us.
+async fn login(relay: SocketAddr, identity: &Identity, name: &str) -> Option<Client> {
+    login_over(TcpStream::connect(relay).await.ok()?, identity, name).await
+}
+
+async fn login_over(tcp: TcpStream, identity: &Identity, name: &str) -> Option<Client> {
+    let (mut client, _) = client_async("ws://relay/", tcp).await.ok()?;
+    let challenge = client.next().await?.ok()?.into_data();
+    let login = encode_login(identity, name, challenge.as_ref().try_into().unwrap());
+    client.send(Message::binary(login)).await.ok()?;
+    (client.next().await?.ok()?.into_data() == WELCOME).then_some(client)
+}
+
+async fn receive(client: &mut Client) -> Option<(PeerId, Vec<u8>)> {
+    let message = timeout(Duration::from_secs(5), client.next())
+        .await
+        .expect("in time")?
+        .ok()?;
+    let (source, payload) = decode_datagram(&message.into_data())?;
+    Some((source, payload.to_vec()))
+}
+
+async fn send(client: &mut Client, to: &Identity, payload: &[u8]) {
+    client
+        .send(Message::Binary(encode_datagram(&to.id(), payload)))
+        .await
+        .unwrap();
+}
+
+async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+    let waiting = async {
+        while !condition() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    };
+    timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap_or_else(|_| panic!("never happened: {what}"));
+}
+
+fn people<const N: usize>() -> [Identity; N] {
+    std::array::from_fn(|_| Identity::generate())
+}
+
+#[tokio::test]
+async fn forwards_an_allowed_pair_and_stamps_the_source() {
+    let [alice, bob] = people();
+    let (relay, address) = start(Config::new(NAME, vec![(alice.id(), bob.id())])).await;
+    let mut a = login(address, &alice, NAME).await.unwrap();
+    let mut b = login(address, &bob, NAME).await.unwrap();
+
+    send(&mut a, &bob, b"hello").await;
+    assert_eq!(receive(&mut b).await, Some((alice.id(), b"hello".to_vec())));
+    send(&mut b, &alice, b"hi").await;
+    assert_eq!(receive(&mut a).await, Some((bob.id(), b"hi".to_vec())));
+
+    assert_eq!(
+        relay.traffic(alice.id(), bob.id()),
+        Some(Traffic {
+            frames: 1,
+            bytes: 5,
+            dropped: 0
+        })
+    );
+    assert_eq!(
+        relay.traffic(bob.id(), alice.id()),
+        Some(Traffic {
+            frames: 1,
+            bytes: 2,
+            dropped: 0
+        })
+    );
+}
+
+#[tokio::test]
+async fn refuses_a_pair_that_is_not_allowed() {
+    let [alice, bob, carol, dave] = people();
+    let pairs = vec![(alice.id(), bob.id()), (carol.id(), dave.id())];
+    let (relay, address) = start(Config::new(NAME, pairs)).await;
+    let mut b = login(address, &bob, NAME).await.unwrap();
+    let mut a = login(address, &alice, NAME).await.unwrap();
+    let mut c = login(address, &carol, NAME).await.unwrap();
+
+    send(&mut c, &bob, b"let me in").await;
+    eventually("refusal", || relay.refused_frames() == 1).await;
+    // Bob's first message is Alice's, so Carol's never reached him.
+    send(&mut a, &bob, b"hello").await;
+    assert_eq!(receive(&mut b).await, Some((alice.id(), b"hello".to_vec())));
+}
+
+#[tokio::test]
+async fn refuses_identities_that_are_unknown_or_not_proven() {
+    let [alice, bob, stranger] = people();
+    let (relay, address) = start(Config::new(NAME, vec![(alice.id(), bob.id())])).await;
+
+    assert!(login(address, &stranger, NAME).await.is_none(), "unknown");
+    assert!(
+        login(address, &alice, "other-relay").await.is_none(),
+        "signed for another relay"
+    );
+
+    // The stranger claims to be Alice, but can only sign as himself.
+    let tcp = TcpStream::connect(address).await.unwrap();
+    let (mut client, _) = client_async("ws://relay/", tcp).await.unwrap();
+    let challenge = client.next().await.unwrap().unwrap().into_data();
+    let mut claim = encode_login(&stranger, NAME, challenge.as_ref().try_into().unwrap());
+    claim[..32].copy_from_slice(&alice.id().0);
+    client.send(Message::binary(claim)).await.unwrap();
+    assert!(!matches!(client.next().await, Some(Ok(Message::Binary(_)))));
+
+    eventually("three refusals", || relay.refused_logins() == 3).await;
+    assert_eq!(relay.connected(), 0);
+}
+
+#[tokio::test]
+async fn an_oversized_frame_ends_that_connection_only() {
+    let [alice, bob] = people();
+    let (relay, address) = start(Config::new(NAME, vec![(alice.id(), bob.id())])).await;
+    let mut a = login(address, &alice, NAME).await.unwrap();
+    let mut b = login(address, &bob, NAME).await.unwrap();
+
+    send(&mut a, &bob, &[7; MAX_PAYLOAD]).await;
+    assert_eq!(
+        receive(&mut b).await,
+        Some((alice.id(), vec![7; MAX_PAYLOAD])),
+        "largest allowed"
+    );
+
+    let _ = a.send(Message::binary(vec![0; MAX_FRAME + 1])).await;
+    eventually("hang up", || relay.connected() == 1).await;
+    let mut a = login(address, &alice, NAME).await.unwrap();
+    send(&mut a, &bob, b"back").await;
+    assert_eq!(receive(&mut b).await, Some((alice.id(), b"back".to_vec())));
+}
+
+#[tokio::test]
+async fn a_client_that_stops_reading_does_not_slow_others() {
+    let [alice, sleeper, bob] = people();
+    let pairs = vec![(alice.id(), sleeper.id()), (alice.id(), bob.id())];
+    let (relay, address) = start(Config::new(NAME, pairs)).await;
+    // A small receive buffer fills quickly.
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let _asleep = login_over(socket.connect(address).await.unwrap(), &sleeper, NAME)
+        .await
+        .unwrap();
+    let mut a = login(address, &alice, NAME).await.unwrap();
+    let mut b = login(address, &bob, NAME).await.unwrap();
+
+    let dropped = || relay.traffic(alice.id(), sleeper.id()).unwrap().dropped;
+    timeout(Duration::from_secs(20), async {
+        while dropped() < 100 {
+            send(&mut a, &sleeper, &[0; MAX_PAYLOAD]).await;
+        }
+    })
+    .await
+    .expect("the relay must keep reading from Alice");
+    assert_eq!(
+        relay.connected(),
+        3,
+        "dropped because slow, not because offline"
+    );
+
+    send(&mut a, &bob, b"still quick?").await;
+    let answer = timeout(Duration::from_secs(1), receive(&mut b))
+        .await
+        .expect("not held up");
+    assert_eq!(answer, Some((alice.id(), b"still quick?".to_vec())));
+}
+
+#[tokio::test]
+async fn connections_over_the_limit_are_closed_and_slots_are_reused() {
+    let [alice, bob, carol] = people();
+    let mut config = Config::new(NAME, vec![(alice.id(), bob.id()), (alice.id(), carol.id())]);
+    config.max_connections = 2;
+    let (relay, address) = start(config).await;
+    let a = login(address, &alice, NAME).await.unwrap();
+    let _b = login(address, &bob, NAME).await.unwrap();
+    assert!(login(address, &carol, NAME).await.is_none());
+
+    drop(a);
+    eventually("slot freed", || relay.connected() == 1).await;
+    timeout(Duration::from_secs(5), async {
+        while login(address, &carol, NAME).await.is_none() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("Carol gets the free slot");
+}
+
+#[tokio::test]
+async fn a_second_login_replaces_the_first() {
+    let [alice, bob] = people();
+    let (relay, address) = start(Config::new(NAME, vec![(alice.id(), bob.id())])).await;
+    let mut old = login(address, &bob, NAME).await.unwrap();
+    let mut new = login(address, &bob, NAME).await.unwrap();
+    let mut a = login(address, &alice, NAME).await.unwrap();
+
+    assert_eq!(receive(&mut old).await, None, "the old connection ends");
+    assert_eq!(relay.connected(), 2);
+    send(&mut a, &bob, b"hello").await;
+    assert_eq!(
+        receive(&mut new).await,
+        Some((alice.id(), b"hello".to_vec()))
+    );
+}
+
+async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
+    timeout(Duration::from_secs(10), future)
+        .await
+        .unwrap_or_else(|_| panic!("timed out: {what}"))
+}
+
+/// Everything together: STUN, probes and payload on one socket per side,
+/// starting on the relay and ending up direct.
+#[tokio::test]
+async fn two_endpoints_start_on_the_relay_and_go_direct() {
+    let [alice, bob] = people();
+    let (relay, relay_address) = start(Config::new(NAME, vec![(alice.id(), bob.id())])).await;
+    let stun_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let stun_server = stun_socket.local_addr().unwrap();
+    tokio::spawn(stun::serve(stun_socket));
+
+    let endpoint = |identity: &Identity| {
+        Endpoint::bind(EndpointConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            identity: identity.clone(),
+            stun_server: Some(stun_server),
+            relay: Some(RelayConfig {
+                address: relay_address.to_string(),
+                name: NAME.into(),
+            }),
+            path: PathConfig {
+                fast_interval: Duration::from_millis(50),
+                ..PathConfig::default()
+            },
+        })
+    };
+    let mut a = endpoint(&alice).await.unwrap();
+    let mut b = endpoint(&bob).await.unwrap();
+    let key = ProbeKey::from_bytes([1; 32]);
+    let mut a_status = a.add_peer(bob.id(), key.clone()).await.unwrap();
+    let mut b_status = b.add_peer(alice.id(), key).await.unwrap();
+
+    within(
+        "relay",
+        a_status.wait_for(|s| s.relay_connected && s.rtt.is_some()),
+    )
+    .await
+    .unwrap();
+    // First byte 1, like a WireGuard handshake and a STUN response.
+    let payload = [&[1, 0, 0, 0], b"payload".as_slice()].concat();
+    a.send(bob.id(), payload.clone()).unwrap();
+    let received = within("payload by relay", b.recv()).await.unwrap();
+    assert_eq!(
+        (received.peer, received.via, &received.payload[..]),
+        (alice.id(), Route::Relay, &payload[..])
+    );
+    let by_relay = relay.traffic(alice.id(), bob.id()).unwrap().frames;
+    assert!(by_relay > 0);
+
+    // Alice alone learns Bob's address; Bob learns Alice's from her probes.
+    let mut public = b.public_address();
+    let bob_address = within("STUN", public.wait_for(Option::is_some))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bob_address, b.local_address());
+    a.add_candidate(bob.id(), bob_address).await.unwrap();
+    within(
+        "direct",
+        a_status.wait_for(|s| s.route == Route::Direct(bob_address)),
+    )
+    .await
+    .unwrap();
+    within(
+        "direct",
+        b_status.wait_for(|s| s.route == Route::Direct(a.local_address())),
+    )
+    .await
+    .unwrap();
+
+    b.send(alice.id(), payload.clone()).unwrap();
+    let received = within("payload direct", a.recv()).await.unwrap();
+    assert_eq!(
+        (received.via, &received.payload[..]),
+        (Route::Direct(bob_address), &payload[..])
+    );
+
+    // A stranger's packets are not delivered, whatever they contain.
+    let stranger = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    stranger
+        .send_to(b"\x01\0\0\0noise", a.local_address())
+        .await
+        .unwrap();
+    b.send(alice.id(), b"after".as_slice()).unwrap();
+    assert_eq!(
+        &within("next", a.recv()).await.unwrap().payload[..],
+        b"after"
+    );
+
+    assert_eq!(
+        a.send(bob.id(), vec![0; MAX_PAYLOAD + 1]),
+        Err(SendError::TooLarge)
+    );
+    assert_eq!(
+        a.send(bob.id(), b"MNP1...".as_slice()),
+        Err(SendError::LooksLikeProbe)
+    );
+}
+
+/// On Windows, sending to a closed port makes the *next receive* fail.
+#[tokio::test]
+async fn a_closed_port_at_the_other_end_does_not_break_the_socket() {
+    let [alice, bob] = people();
+    let config = |identity: &Identity| EndpointConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        identity: identity.clone(),
+        stun_server: None,
+        relay: None,
+        path: PathConfig {
+            fast_interval: Duration::from_millis(20),
+            ..PathConfig::default()
+        },
+    };
+    let key = ProbeKey::from_bytes([1; 32]);
+    let a = Endpoint::bind(config(&alice)).await.unwrap();
+    let mut status = a.add_peer(bob.id(), key.clone()).await.unwrap();
+    let closed = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    a.add_candidate(bob.id(), closed).await.unwrap();
+    sleep(Duration::from_millis(200)).await;
+
+    let b = Endpoint::bind(config(&bob)).await.unwrap();
+    b.add_peer(alice.id(), key).await.unwrap();
+    b.add_candidate(alice.id(), a.local_address())
+        .await
+        .unwrap();
+    within("direct", status.wait_for(|s| s.route != Route::Relay))
+        .await
+        .unwrap();
+}
