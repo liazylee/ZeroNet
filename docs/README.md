@@ -20,3 +20,11 @@ MeshNet is a learning project: build a mesh VPN to understand the technology and
 7. **Words to know.** Short glossary.
 
 A feature is finished only when its page is, and its commands have been run as written.
+
+## The test lab
+
+`MeshNetLab` is an Ubuntu system in WSL2 where we can be root, create virtual network cards, and simulate routers with network namespaces. From PowerShell: `wsl -d MeshNetLab -u root`. The repository is at `/mnt/c/Users/ADMIN/Documents/jobs/MeshNet`; Rust is in `/root/.cargo/bin`.
+
+Two traps found during research:
+- A simulated router must **drop** uninvited incoming packets in its `input` chain, or hole punching fails for a reason real routers don't have.
+- This kernel has no `netem`, so packet loss and delay must be injected in our own test code.

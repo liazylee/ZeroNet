@@ -4,3 +4,7 @@
 .gitattributes text eol=lf
 .gitignore text eol=lf
 docs/source/PRD-v1.0.md -text
+*.sh text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+Cargo.lock text eol=lf

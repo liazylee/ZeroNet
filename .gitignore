@@ -12,3 +12,6 @@ Desktop.ini
 *.key
 *.p12
 *.pfx
+
+# Agent worktrees
+/.claude/worktrees/
