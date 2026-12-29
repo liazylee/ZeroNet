@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# Two devices behind two simulated routers, plus a public server with STUN and
+# a relay. Three situations run at the same time, each in its own set of
+# network namespaces:
+#
+#   device a --- router a --- internet (STUN + relay) --- router b --- device b
+#   10.1.0.2     203.0.113.2     .1            .1     198.51.100.2     10.2.0.2
+#
+# Run as root in the lab. Everything it creates starts with "cn2" and is
+# removed at the end, also after Ctrl-C.
+set -euo pipefail
+
+repo=$(cd "$(dirname "$0")/../../.." && pwd)
+export PATH="$PATH:/root/.cargo/bin"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/target-connectivity}"
+
+exec 9>/run/cn2-demo.lock
+flock -n 9 || { echo "another copy of this demo is running"; exit 1; }
+
+remove_namespaces() {
+    local ns
+    for ns in $(ip netns list | awk '/^cn2-/ {print $1}'); do
+        ip netns pids "$ns" | xargs -r kill 2>/dev/null || true
+        ip netns delete "$ns" || true
+    done
+}
+clean_up() {
+    trap - EXIT INT TERM
+    [ -z "$(jobs -p)" ] || kill $(jobs -p) 2>/dev/null || true
+    remove_namespaces
+    rm -rf "$work"
+}
+work=$(mktemp -d /tmp/cn2-demo.XXXXXX)
+trap clean_up EXIT
+trap 'exit 130' INT TERM
+remove_namespaces
+
+echo "building..."
+cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-relay
+cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-connectivity --example peer
+relay_bin=$CARGO_TARGET_DIR/debug/meshnet-relay
+peer_bin=$CARGO_TARGET_DIR/debug/examples/peer
+# Uptime, not the time of day: WSL may adjust the latter while we run.
+uptime() { cut -d" " -f1 /proc/uptime; }
+started=$(uptime)
+
+say() { awk -v now="$(uptime)" -v start="$started" -v text="$1" 'BEGIN {printf "[%6.2fs] %s\n", now - start, text}'; }
+
+# connect NS_1 DEV_1 ADDRESS_1 NS_2 DEV_2 ADDRESS_2: a cable between two namespaces.
+connect() {
+    ip -n "$1" link add "$2" type veth peer name "$5" netns "$4"
+    ip -n "$1" address add "$3/24" dev "$2"
+    ip -n "$4" address add "$6/24" dev "$5"
+    ip -n "$1" link set "$2" up
+    ip -n "$4" link set "$5" up
+}
+
+# router NS NAT_OPTION: a home router. "random" gives every destination a
+# different outside port, which is what makes a NAT "symmetric".
+router() {
+    ip netns exec "$1" sysctl -qw net.ipv4.ip_forward=1
+    ip netns exec "$1" nft -f - <<EOF
+table inet cn2 {
+    chain input {
+        # Uninvited packets are dropped, like on a real router.
+        type filter hook input priority filter; policy drop;
+        ct state established,related accept
+        iifname "cn2lan" accept
+    }
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+        ct state established,related accept
+        iifname "cn2lan" oifname "cn2wan" accept
+    }
+    chain postrouting {
+        type nat hook postrouting priority srcnat;
+        oifname "cn2wan" masquerade $2
+    }
+}
+EOF
+}
+
+# scenario NAME SECONDS NAT_A NAT_B: builds one network and runs both devices.
+scenario() {
+    local dir=$work/$1 n=cn2-$1 seconds=$2 ns
+    mkdir -p "$dir/exchange"
+    for ns in a ra net rb b; do
+        ip netns add "$n-$ns"
+        ip -n "$n-$ns" link set lo up
+    done
+    connect "$n-a"  cn2eth 10.1.0.2     "$n-ra" cn2lan 10.1.0.1
+    connect "$n-b"  cn2eth 10.2.0.2     "$n-rb" cn2lan 10.2.0.1
+    connect "$n-ra" cn2wan 203.0.113.2  "$n-net" cn2a 203.0.113.1
+    connect "$n-rb" cn2wan 198.51.100.2 "$n-net" cn2b 198.51.100.1
+    ip -n "$n-a"  route add default via 10.1.0.1
+    ip -n "$n-b"  route add default via 10.2.0.1
+    ip -n "$n-ra" route add default via 203.0.113.1
+    ip -n "$n-rb" route add default via 198.51.100.1
+    router "$n-ra" "$3"
+    router "$n-rb" "$4"
+    ip netns exec "$n-net" sysctl -qw net.ipv4.ip_forward=1
+
+    local id_a id_b
+    id_a=$("$peer_bin" keygen "$dir/a.secret")
+    id_b=$("$peer_bin" keygen "$dir/b.secret")
+    od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$dir/pair.secret"
+
+    # STUN gets a fixed address: on 0.0.0.0 a machine with two network cards may
+    # answer from the other card, and router b would drop that as uninvited.
+    ip netns exec "$n-net" "$relay_bin" --stun 203.0.113.1:3478 --name lab-relay --allow "$id_a:$id_b" >"$dir/relay.log" 2>&1 &
+    local relay_pid=$!
+    until grep -q '^relay' "$dir/relay.log"; do
+        kill -0 "$relay_pid" || { cat "$dir/relay.log"; return 1; }
+        sleep 0.05
+    done
+
+    # Both devices reach the server at one address: it is one machine.
+    local common=(--relay 203.0.113.1:8080 --relay-name lab-relay --stun 203.0.113.1:3478
+        --pair-key "$dir/pair.secret" --exchange "$dir/exchange" --started "$started" --seconds "$seconds")
+    ip netns exec "$n-a" "$peer_bin" run --name a --key "$dir/a.secret" --peer "$id_b" --bind 10.1.0.2:4000 "${common[@]}" &
+    local a_pid=$!
+    ip netns exec "$n-b" "$peer_bin" run --name b --key "$dir/b.secret" --peer "$id_a" --bind 10.2.0.2:4000 "${common[@]}" &
+    local b_pid=$!
+    if [ "$1" = cut ]; then
+        sleep 7
+        say "--- the internet starts dropping direct UDP between the routers"
+        ip netns exec "$n-net" nft -f - <<<'table inet cn2 { chain forward { type filter hook forward priority filter; meta l4proto udp drop; }; }'
+        sleep 8
+        say "--- direct UDP works again"
+        ip netns exec "$n-net" nft delete table inet cn2
+    fi
+    wait "$a_pid"
+    wait "$b_pid"
+    sleep 2.2 # the relay reports every two seconds
+    # Its last report, from the most recent "N connected" line on.
+    awk '/connected/ {last = ""; next} {last = last "relay carried:" $0 "\n"} END {printf "%s", last}' "$dir/relay.log"
+    kill "$relay_pid"
+}
+
+echo "running three situations at once, about 30 seconds..."
+declare -A job
+scenario friendly  8  ""     ""     >"$work/friendly.txt"  2>&1 & job[friendly]=$!
+scenario symmetric 12 random ""     >"$work/symmetric.txt" 2>&1 & job[symmetric]=$!
+scenario cut       26 ""     ""     >"$work/cut.txt"       2>&1 & job[cut]=$!
+
+failed=0
+show() { # NAME TITLE FINAL_ROUTE
+    wait "${job[$1]}" || failed=1
+    printf '\n=== %s\n' "$2"
+    grep "^\[" "$work/$1.txt" | sort -s -k1.2,1.8n || true
+    grep -v "^\[" "$work/$1.txt" || true
+    if [ "$(grep -c "finished on $3" "$work/$1.txt")" = 2 ]; then
+        echo "RESULT: both devices finished on $3, as expected"
+    else
+        echo "RESULT: UNEXPECTED, wanted both devices to finish on $3"
+        failed=1
+    fi
+}
+show friendly  "(a) two friendly routers"                      direct
+show symmetric "(b) router a is symmetric"                     relay
+show cut       "(c) friendly routers, direct path cut for 8 s" direct
+exit "$failed"

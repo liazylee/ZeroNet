@@ -1,0 +1,242 @@
+//! Authenticated ping and pong, used to test whether a path works.
+//!
+//! ```text
+//!  0        4      5            37                 49         57        89
+//!  | "MNP1" | kind | sender id  | transaction id   | sequence | tag     |
+//! ```
+//!
+//! The tag is HMAC-SHA256 over everything before it plus the receiver's id,
+//! using a key only these two peers hold. Sender id and sequence are readable
+//! by anyone on the wire, but nobody without the key can alter or invent them.
+
+use std::{fmt, str::FromStr};
+
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
+
+use crate::identity::{InvalidHex, PeerId, parse_hex};
+
+pub const MAGIC: [u8; 4] = *b"MNP1";
+pub const LEN: usize = 89;
+const SIGNED_LEN: usize = LEN - 32;
+
+/// Secret shared by exactly two peers. Where it comes from is the caller's
+/// business; see "open points" in the feature page.
+#[derive(Clone)]
+pub struct ProbeKey([u8; 32]);
+
+impl ProbeKey {
+    pub fn from_bytes(key: [u8; 32]) -> Self {
+        Self(key)
+    }
+
+    fn mac(&self, signed: &[u8], receiver: &PeerId) -> Hmac<Sha256> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.0).expect("HMAC accepts any key length");
+        mac.update(signed);
+        mac.update(&receiver.0);
+        mac
+    }
+}
+
+impl FromStr for ProbeKey {
+    type Err = InvalidHex;
+
+    fn from_str(text: &str) -> Result<Self, InvalidHex> {
+        parse_hex(text).map(Self)
+    }
+}
+
+impl fmt::Debug for ProbeKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ProbeKey(secret)")
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Ping,
+    Pong,
+}
+
+pub type TransactionId = [u8; 12];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Probe {
+    pub kind: Kind,
+    pub sender: PeerId,
+    /// Random. A pong repeats it to show which ping it answers.
+    pub transaction: TransactionId,
+    /// Only ever grows for a given sender. A pong repeats it.
+    pub sequence: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rejected {
+    /// Marked as a probe, but not shaped like one.
+    Malformed,
+    /// Sent by someone other than the expected peer (including our own probe
+    /// reflected back at us).
+    WrongPeer,
+    /// Forged or altered.
+    BadTag,
+    /// A ping we have already seen, or one too old to tell.
+    Replayed,
+    /// A pong for a ping we did not send on this route, that was already
+    /// answered, or that we stopped waiting for.
+    UnknownTransaction,
+}
+
+pub fn looks_like_probe(packet: &[u8]) -> bool {
+    packet.starts_with(&MAGIC)
+}
+
+/// The claimed sender, before any proof. Only good for picking a key.
+pub fn claimed_sender(packet: &[u8]) -> Option<PeerId> {
+    (packet.len() == LEN).then(|| PeerId(packet[5..37].try_into().expect("32 bytes")))
+}
+
+impl Probe {
+    pub fn seal(&self, key: &ProbeKey, receiver: &PeerId) -> Vec<u8> {
+        let mut packet = Vec::with_capacity(LEN);
+        packet.extend(MAGIC);
+        packet.push(match self.kind {
+            Kind::Ping => 1,
+            Kind::Pong => 2,
+        });
+        packet.extend(self.sender.0);
+        packet.extend(self.transaction);
+        packet.extend(self.sequence.to_be_bytes());
+        let tag = key.mac(&packet, receiver).finalize().into_bytes();
+        packet.extend(tag);
+        packet
+    }
+
+    /// Proves the packet was made by `peer`, for `local`, by a key holder.
+    pub fn open(
+        packet: &[u8],
+        key: &ProbeKey,
+        local: &PeerId,
+        peer: &PeerId,
+    ) -> Result<Self, Rejected> {
+        let sender = claimed_sender(packet)
+            .filter(|_| looks_like_probe(packet))
+            .ok_or(Rejected::Malformed)?;
+        if sender != *peer {
+            return Err(Rejected::WrongPeer);
+        }
+        let (signed, tag) = packet.split_at(SIGNED_LEN);
+        key.mac(signed, local)
+            .verify_slice(tag)
+            .map_err(|_| Rejected::BadTag)?;
+        Ok(Self {
+            kind: match signed[4] {
+                1 => Kind::Ping,
+                2 => Kind::Pong,
+                _ => return Err(Rejected::Malformed),
+            },
+            sender,
+            transaction: signed[37..49].try_into().expect("12 bytes"),
+            sequence: u64::from_be_bytes(signed[49..57].try_into().expect("8 bytes")),
+        })
+    }
+}
+
+/// Remembers which ping sequence numbers were used. Pings may arrive slightly
+/// out of order, so the last 64 are tracked one by one; older ones are refused.
+#[derive(Debug, Default)]
+pub struct ReplayWindow {
+    highest: u64,
+    /// Bit `n` set means `highest - n` was seen.
+    seen: u64,
+}
+
+impl ReplayWindow {
+    /// Marks `sequence` as used. Returns false if it was used before or is too old.
+    pub fn accept(&mut self, sequence: u64) -> bool {
+        if sequence > self.highest {
+            let shift = u32::try_from(sequence - self.highest).unwrap_or(u32::MAX);
+            self.seen = self.seen.checked_shl(shift).unwrap_or(0) | 1;
+            self.highest = sequence;
+            return true;
+        }
+        let age = self.highest - sequence;
+        if age >= 64 || self.seen & (1 << age) != 0 {
+            return false;
+        }
+        self.seen |= 1 << age;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALICE: PeerId = PeerId([1; 32]);
+    const BOB: PeerId = PeerId([2; 32]);
+
+    fn ping() -> Probe {
+        Probe {
+            kind: Kind::Ping,
+            sender: ALICE,
+            transaction: [3; 12],
+            sequence: 4,
+        }
+    }
+
+    #[test]
+    fn opens_only_for_the_right_key_and_people() {
+        let key = ProbeKey::from_bytes([9; 32]);
+        let packet = ping().seal(&key, &BOB);
+        assert_eq!(packet.len(), LEN);
+        assert_eq!(Probe::open(&packet, &key, &BOB, &ALICE), Ok(ping()));
+
+        let wrong_key = ProbeKey::from_bytes([8; 32]);
+        assert_eq!(
+            Probe::open(&packet, &wrong_key, &BOB, &ALICE),
+            Err(Rejected::BadTag)
+        );
+        assert_eq!(
+            Probe::open(&packet, &key, &PeerId([5; 32]), &ALICE),
+            Err(Rejected::BadTag)
+        );
+        // Alice's own ping reflected back to her.
+        assert_eq!(
+            Probe::open(&packet, &key, &ALICE, &BOB),
+            Err(Rejected::WrongPeer)
+        );
+    }
+
+    #[test]
+    fn changing_any_bit_or_the_length_is_detected() {
+        let key = ProbeKey::from_bytes([9; 32]);
+        let packet = ping().seal(&key, &BOB);
+        for bit in 0..LEN * 8 {
+            let mut altered = packet.clone();
+            altered[bit / 8] ^= 1 << (bit % 8);
+            assert!(
+                Probe::open(&altered, &key, &BOB, &ALICE).is_err(),
+                "bit {bit}"
+            );
+        }
+        for len in 0..LEN {
+            assert_eq!(
+                Probe::open(&packet[..len], &key, &BOB, &ALICE),
+                Err(Rejected::Malformed)
+            );
+        }
+    }
+
+    #[test]
+    fn replay_window_accepts_each_number_once() {
+        let mut window = ReplayWindow::default();
+        assert!(window.accept(1000));
+        assert!(!window.accept(1000));
+        assert!(window.accept(998), "a little late is fine");
+        assert!(!window.accept(998));
+        assert!(!window.accept(936), "too old to judge, so refused");
+        assert!(window.accept(937));
+        assert!(window.accept(u64::MAX));
+        assert!(!window.accept(1000));
+    }
+}

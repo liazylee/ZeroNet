@@ -1,0 +1,434 @@
+//! Decides which way packets to one peer should go. No sockets, no clock: the
+//! caller passes in packets and the time, and collects what to send. That makes
+//! ten minutes of bad network testable in milliseconds.
+//!
+//! ```text
+//!              several good probes in a row
+//!   +-------+ -----------------------------> +--------+
+//!   | relay |                                | direct |
+//!   +-------+ <----------------------------- +--------+
+//!     start        no answer for 2 seconds
+//! ```
+
+use std::{
+    cmp::min,
+    collections::VecDeque,
+    fmt,
+    net::SocketAddr,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use crate::{
+    identity::PeerId,
+    probe::{Kind, Probe, ProbeKey, Rejected, ReplayWindow, TransactionId},
+};
+
+/// Upper bound on addresses tried per peer.
+const MAX_CANDIDATES: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Route {
+    Relay,
+    Direct(SocketAddr),
+}
+
+impl fmt::Display for Route {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Relay => f.write_str("relay"),
+            Self::Direct(address) => write!(f, "direct {address}"),
+        }
+    }
+}
+
+/// Why the current route was chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reason {
+    /// The relay is where every path begins.
+    Start,
+    /// This many direct probes in a row were answered.
+    DirectProven { probes: u32 },
+    /// The direct path stopped answering.
+    DirectSilent { for_: Duration },
+}
+
+impl fmt::Display for Reason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Start => f.write_str("starting point"),
+            Self::DirectProven { probes } => write!(f, "{probes} direct probes in a row answered"),
+            Self::DirectSilent { for_ } => {
+                write!(f, "direct path silent for {} ms", for_.as_millis())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathStatus {
+    pub route: Route,
+    pub reason: Reason,
+    /// Round trip on the current route, averaged over recent probes.
+    pub rtt: Option<Duration>,
+    /// Whether our own connection to the relay is up.
+    pub relay_connected: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PathConfig {
+    /// Time between probes while they matter: searching, or using direct.
+    pub fast_interval: Duration,
+    /// Time between probes otherwise. Must stay well under 30 seconds, or
+    /// routers forget the mapping the probes keep open.
+    pub slow_interval: Duration,
+    /// How long to search fast before settling into the slow interval.
+    pub fast_window: Duration,
+    /// A pong later than this counts as lost.
+    pub probe_timeout: Duration,
+    /// Give up on direct after this long without a good pong.
+    pub direct_timeout: Duration,
+    /// Good probes in a row needed to switch to direct. Doubles after each
+    /// short-lived direct period, up to eight times this value.
+    pub promote_after: u32,
+    /// A direct period at least this long clears that doubling.
+    pub stable_after: Duration,
+}
+
+impl Default for PathConfig {
+    fn default() -> Self {
+        Self {
+            fast_interval: Duration::from_millis(500),
+            slow_interval: Duration::from_secs(5),
+            fast_window: Duration::from_secs(10),
+            probe_timeout: Duration::from_secs(1),
+            direct_timeout: Duration::from_secs(2),
+            promote_after: 5,
+            stable_after: Duration::from_secs(60),
+        }
+    }
+}
+
+/// One way that might work, with its probe history.
+#[derive(Debug)]
+struct Candidate {
+    route: Route,
+    in_flight: Vec<(TransactionId, Instant)>,
+    /// Good probes since the last lost one.
+    streak: u32,
+    last_pong: Option<Instant>,
+    rtt: Option<Duration>,
+    next_ping: Instant,
+    fast_until: Instant,
+    /// The peer proved, by a valid probe, that it uses this address.
+    proven: bool,
+    last_useful: Instant,
+}
+
+impl Candidate {
+    fn new(route: Route, now: Instant, config: &PathConfig) -> Self {
+        Self {
+            route,
+            in_flight: Vec::new(),
+            streak: 0,
+            last_pong: None,
+            rtt: None,
+            next_ping: now,
+            fast_until: now + config.fast_window,
+            proven: false,
+            last_useful: now,
+        }
+    }
+
+    fn interval(&self, current: Route, now: Instant, config: &PathConfig) -> Duration {
+        let searching = now < self.fast_until;
+        let fast = match (self.route, current) {
+            (Route::Relay, _) => searching && self.rtt.is_none(),
+            (candidate, Route::Direct(_)) => candidate == current,
+            (_, Route::Relay) => searching || self.streak > 0,
+        };
+        if fast {
+            config.fast_interval
+        } else {
+            config.slow_interval
+        }
+    }
+}
+
+/// The path to one peer.
+#[derive(Debug)]
+pub struct PathMachine {
+    config: PathConfig,
+    local: PeerId,
+    peer: PeerId,
+    key: ProbeKey,
+    /// `[0]` is always the relay; the rest are direct.
+    candidates: Vec<Candidate>,
+    current: Route,
+    reason: Reason,
+    direct_since: Instant,
+    /// Doublings of `promote_after` earned by unstable direct paths.
+    penalty: u32,
+    relay_connected: bool,
+    next_sequence: u64,
+    replay: ReplayWindow,
+    outgoing: VecDeque<(Route, Vec<u8>)>,
+}
+
+impl PathMachine {
+    /// `first_sequence` must be higher than any this device used with this peer
+    /// before, including before a restart. See [`first_sequence`].
+    pub fn new(
+        config: PathConfig,
+        local: PeerId,
+        peer: PeerId,
+        key: ProbeKey,
+        first_sequence: u64,
+        now: Instant,
+    ) -> Self {
+        Self {
+            candidates: vec![Candidate::new(Route::Relay, now, &config)],
+            config,
+            local,
+            peer,
+            key,
+            current: Route::Relay,
+            reason: Reason::Start,
+            direct_since: now,
+            penalty: 0,
+            relay_connected: false,
+            next_sequence: first_sequence,
+            replay: ReplayWindow::default(),
+            outgoing: VecDeque::new(),
+        }
+    }
+
+    /// Adds an address worth trying. When full, the least recently useful one goes.
+    pub fn add_candidate(&mut self, address: SocketAddr, now: Instant) {
+        let route = Route::Direct(address);
+        if self.candidates.iter().any(|c| c.route == route) {
+            return;
+        }
+        if self.candidates.len() > MAX_CANDIDATES {
+            let current = self.current;
+            let evict = (1..self.candidates.len())
+                .filter(|&i| self.candidates[i].route != current)
+                .min_by_key(|&i| self.candidates[i].last_useful)
+                .expect("at most one of many candidates is current");
+            self.candidates.swap_remove(evict);
+        }
+        self.candidates
+            .push(Candidate::new(route, now, &self.config));
+    }
+
+    pub fn set_relay_connected(&mut self, connected: bool, now: Instant) {
+        self.relay_connected = connected;
+        let relay = &mut self.candidates[0];
+        relay.rtt = None;
+        relay.in_flight.clear();
+        relay.next_ping = now;
+        relay.fast_until = now + self.config.fast_window;
+    }
+
+    /// Where payload should go right now.
+    pub fn route(&self) -> Route {
+        self.current
+    }
+
+    pub fn status(&self) -> PathStatus {
+        let rtt = self
+            .candidates
+            .iter()
+            .find(|c| c.route == self.current)
+            .and_then(|c| c.rtt);
+        PathStatus {
+            route: self.current,
+            reason: self.reason,
+            rtt,
+            relay_connected: self.relay_connected,
+        }
+    }
+
+    /// Whether a valid probe from the peer has ever arrived from this address.
+    /// Tells the driver whose payload it is holding; it does not prove that the
+    /// payload is genuine, since a source address can be faked.
+    pub fn has_proven(&self, address: SocketAddr) -> bool {
+        self.candidates
+            .iter()
+            .any(|c| c.proven && c.route == Route::Direct(address))
+    }
+
+    /// Next packet to send, if any.
+    pub fn poll_transmit(&mut self) -> Option<(Route, Vec<u8>)> {
+        self.outgoing.pop_front()
+    }
+
+    /// When [`Self::handle_timeout`] must next be called.
+    pub fn poll_timeout(&self) -> Instant {
+        self.candidates
+            .iter()
+            .flat_map(|c| {
+                let expiry = c
+                    .in_flight
+                    .first()
+                    .map(|(_, sent)| *sent + self.config.probe_timeout);
+                [Some(c.next_ping), expiry]
+            })
+            .flatten()
+            .chain(self.direct_deadline())
+            .min()
+            .expect("the relay candidate always exists")
+    }
+
+    pub fn handle_timeout(&mut self, now: Instant) {
+        for candidate in &mut self.candidates {
+            let before = candidate.in_flight.len();
+            candidate
+                .in_flight
+                .retain(|(_, sent)| now < *sent + self.config.probe_timeout);
+            if candidate.in_flight.len() < before {
+                candidate.streak = 0;
+            }
+        }
+        if self
+            .direct_deadline()
+            .is_some_and(|deadline| now >= deadline)
+        {
+            self.fall_back(now);
+        }
+        for candidate in &mut self.candidates {
+            if now < candidate.next_ping {
+                continue;
+            }
+            candidate.next_ping = now + candidate.interval(self.current, now, &self.config);
+            let ping = Probe {
+                kind: Kind::Ping,
+                sender: self.local,
+                transaction: crate::random(),
+                sequence: self.next_sequence,
+            };
+            self.next_sequence += 1;
+            candidate.in_flight.push((ping.transaction, now));
+            self.outgoing
+                .push_back((candidate.route, ping.seal(&self.key, &self.peer)));
+        }
+    }
+
+    /// Takes a probe that arrived over `from`. Anything rejected leaves the
+    /// machine exactly as it was.
+    pub fn handle_probe(
+        &mut self,
+        from: Route,
+        packet: &[u8],
+        now: Instant,
+    ) -> Result<Kind, Rejected> {
+        let probe = Probe::open(packet, &self.key, &self.local, &self.peer)?;
+        let kind = probe.kind;
+        match kind {
+            Kind::Ping => self.handle_ping(from, probe, now)?,
+            Kind::Pong => self.handle_pong(from, probe, now)?,
+        }
+        Ok(kind)
+    }
+
+    /// A ping is answered, and tells us an address to try. It never switches
+    /// the path: that takes answers to our own pings.
+    fn handle_ping(&mut self, from: Route, ping: Probe, now: Instant) -> Result<(), Rejected> {
+        if !self.replay.accept(ping.sequence) {
+            return Err(Rejected::Replayed);
+        }
+        if let Route::Direct(address) = from {
+            self.add_candidate(address, now);
+        }
+        let on_relay = self.current == Route::Relay;
+        if let Some(candidate) = self.candidates.iter_mut().find(|c| c.route == from) {
+            candidate.proven = true;
+            candidate.last_useful = now;
+            if on_relay && from != Route::Relay {
+                // It reached us, so our pings may get through now too.
+                candidate.fast_until = now + self.config.fast_window;
+                candidate.next_ping = min(candidate.next_ping, now + self.config.fast_interval);
+            }
+        }
+        let pong = Probe {
+            kind: Kind::Pong,
+            sender: self.local,
+            ..ping
+        };
+        self.outgoing
+            .push_back((from, pong.seal(&self.key, &self.peer)));
+        Ok(())
+    }
+
+    fn handle_pong(&mut self, from: Route, pong: Probe, now: Instant) -> Result<(), Rejected> {
+        // The pong must come back from where the ping went, once, and in time.
+        let candidate = self
+            .candidates
+            .iter_mut()
+            .find(|c| c.route == from)
+            .ok_or(Rejected::UnknownTransaction)?;
+        let index = candidate
+            .in_flight
+            .iter()
+            .position(|(id, sent)| {
+                *id == pong.transaction && now < *sent + self.config.probe_timeout
+            })
+            .ok_or(Rejected::UnknownTransaction)?;
+        let (_, sent) = candidate.in_flight.remove(index);
+
+        let sample = now - sent;
+        candidate.rtt = Some(candidate.rtt.map_or(sample, |rtt| (rtt * 7 + sample) / 8));
+        candidate.streak += 1;
+        candidate.last_pong = Some(now);
+        candidate.last_useful = now;
+        candidate.proven = true;
+        let streak = candidate.streak;
+
+        if self.current == Route::Relay && from != Route::Relay {
+            candidate.next_ping = min(candidate.next_ping, now + self.config.fast_interval);
+            if streak >= self.config.promote_after << self.penalty {
+                self.current = from;
+                self.reason = Reason::DirectProven { probes: streak };
+                self.direct_since = now;
+            }
+        }
+        Ok(())
+    }
+
+    fn direct_deadline(&self) -> Option<Instant> {
+        let current = self.candidates[1..]
+            .iter()
+            .find(|c| c.route == self.current)?;
+        current.last_pong.map(|at| at + self.config.direct_timeout)
+    }
+
+    fn fall_back(&mut self, now: Instant) {
+        let last_pong = self
+            .direct_deadline()
+            .map_or(now, |d| d - self.config.direct_timeout);
+        let was_stable = now - self.direct_since >= self.config.stable_after;
+        self.penalty = if was_stable {
+            0
+        } else {
+            min(self.penalty + 1, 3)
+        };
+        self.current = Route::Relay;
+        self.reason = Reason::DirectSilent {
+            for_: now - last_pong,
+        };
+        for candidate in &mut self.candidates[1..] {
+            candidate.streak = 0;
+            candidate.in_flight.clear();
+            candidate.next_ping = now;
+            candidate.fast_until = now + self.config.fast_window;
+        }
+    }
+}
+
+/// A starting sequence that is higher after every restart, as long as the
+/// system clock does not go backwards. Two devices' clocks are never compared.
+pub fn first_sequence() -> u64 {
+    let since_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    since_epoch.as_micros() as u64
+}
