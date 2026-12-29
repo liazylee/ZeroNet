@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Two simulated computers talk through the tunnel while tcpdump listens in two places:
+# on the wire between them, and on the virtual card inside the tunnel.
+# Run as root in MeshNetLab. Everything created is named tun1* and removed on exit.
+set -euo pipefail
+
+export PATH="/root/.cargo/bin:$PATH"
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/target-tunnel}"
+crate="$(cd "$(dirname "$0")/.." && pwd)"
+marker='MESHNET-SECRET!!'
+
+cargo build --quiet --manifest-path "$crate/Cargo.toml" --example tunnel_demo
+demo="$CARGO_TARGET_DIR/debug/examples/tunnel_demo"
+
+umask 077
+work="$(mktemp -d /tmp/tun1.XXXXXX)"
+cleanup() {
+    status=$?
+    trap - EXIT
+    set +e
+    if [ "$status" -ne 0 ]; then tail -n 20 "$work"/*.log; fi
+    for ns in tun1-a tun1-b; do
+        ip netns pids "$ns" 2>/dev/null | xargs -r kill
+        ip netns del "$ns" 2>/dev/null
+    done
+    wait 2>/dev/null
+    rm -rf "$work"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+in_a() { ip netns exec tun1-a "$@"; }
+in_b() { ip netns exec tun1-b "$@"; }
+wait_for() { # wait_for <text> <file>
+    for _ in $(seq 100); do
+        if grep -q "$1" "$2" 2>/dev/null; then return; fi
+        sleep 0.1
+    done
+    echo "timed out waiting for '$1' in $2" >&2
+    return 1
+}
+
+echo '== 1. Two computers joined by one cable'
+ip netns add tun1-a
+ip netns add tun1-b
+ip -n tun1-a link add tun1-wire type veth peer name tun1-wire netns tun1-b
+ip -n tun1-a addr add 192.0.2.1/24 dev tun1-wire
+ip -n tun1-b addr add 192.0.2.2/24 dev tun1-wire
+ip -n tun1-a link set tun1-wire up
+ip -n tun1-b link set tun1-wire up
+
+echo '== 2. Each makes a key pair and starts its end of the tunnel'
+key_a="$("$demo" genkey "$work/a.key")"
+key_b="$("$demo" genkey "$work/b.key")"
+echo "A is $key_a"
+echo "B is $key_b"
+in_a "$demo" run tun1-tun 10.77.0.1 "$work/a.key" 192.0.2.1:51820 "$key_b" 10.77.0.2 192.0.2.2:51820 >"$work/a.log" 2>&1 &
+in_b "$demo" run tun1-tun 10.77.0.2 "$work/b.key" 192.0.2.2:51820 "$key_a" 10.77.0.1 192.0.2.1:51820 >"$work/b.log" 2>&1 &
+wait_for ready "$work/a.log"
+wait_for ready "$work/b.log"
+
+echo '== 3. Start listening, then ping B through the tunnel'
+in_a tcpdump -Z root -U -n -i tun1-wire -w "$work/outside.pcap" udp port 51820 2>"$work/outside.log" &
+in_b tcpdump -Z root -U -n -i tun1-tun -w "$work/inside.pcap" icmp 2>"$work/inside.log" &
+wait_for 'listening on' "$work/outside.log"
+wait_for 'listening on' "$work/inside.log"
+in_a ping -c 3 -i 0.3 -W 2 -p "$(printf %s "$marker" | od -An -tx1 | tr -d ' \n')" 10.77.0.2
+echo '-- the largest packet the tunnel card accepts (1280 bytes), fragmentation forbidden'
+in_a ping -c 1 -W 2 -M do -s 1252 10.77.0.2 | grep 'bytes from'
+sleep 0.5
+
+echo '== 4. What each listener saw'
+echo '-- on the wire:'
+tcpdump -n -r "$work/outside.pcap" 2>/dev/null
+echo '-- inside the tunnel:'
+tcpdump -n -r "$work/inside.pcap" 2>/dev/null
+outside="$(grep -aoF "$marker" "$work/outside.pcap" | wc -l || true)"
+inside="$(grep -aoF "$marker" "$work/inside.pcap" | wc -l || true)"
+echo "times '$marker' is readable on the wire:       $outside"
+echo "times '$marker' is readable inside the tunnel: $inside"
+[ -s "$work/outside.pcap" ] && [ "$outside" -eq 0 ] && [ "$inside" -gt 0 ]
+echo 'PASS'
