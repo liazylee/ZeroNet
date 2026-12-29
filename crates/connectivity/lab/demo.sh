@@ -1,10 +1,13 @@
 #!/usr/bin/env bash
 # Two devices behind two simulated routers, plus a public server with STUN and
-# a relay. Three situations run at the same time, each in its own set of
-# network namespaces:
+# a relay. Four situations run at the same time, each in its own set of
+# network namespaces. The first three look like this:
 #
 #   device a --- router a --- internet (STUN + relay) --- router b --- device b
 #   10.1.0.2     203.0.113.2     .1            .1     198.51.100.2     10.2.0.2
+#
+# In the fourth, device b is on router a's network too, as 10.1.0.3. Nobody
+# tells a device where the other one is.
 #
 # Run as root in the lab. Everything it creates starts with "cn2" and is
 # removed at the end, also after Ctrl-C.
@@ -55,6 +58,14 @@ connect() {
     ip -n "$4" link set "$5" up
 }
 
+# plug NS ADDRESS ROUTER_NS PORT: a cable from a device to a router's switch.
+plug() {
+    ip -n "$1" link add cn2eth type veth peer name "$4" netns "$3"
+    ip -n "$1" address add "$2/24" dev cn2eth
+    ip -n "$1" link set cn2eth up
+    ip -n "$3" link set "$4" master cn2lan up
+}
+
 # router NS NAT_OPTION: a home router. "random" gives every destination a
 # different outside port, which is what makes a NAT "symmetric".
 router() {
@@ -81,23 +92,39 @@ EOF
 }
 
 # scenario NAME SECONDS NAT_A NAT_B: builds one network and runs both devices.
+# With NAT_B "same-lan", b is plugged into router a's network.
 scenario() {
-    local dir=$work/$1 n=cn2-$1 seconds=$2 ns
-    mkdir -p "$dir/exchange"
+    local dir=$work/$1 n=cn2-$1 seconds=$2 ns bind_a=10.1.0.2:4000 bind_b=10.2.0.2:4000
+    mkdir -p "$dir"
     for ns in a ra net rb b; do
         ip netns add "$n-$ns"
         ip -n "$n-$ns" link set lo up
     done
-    connect "$n-a"  cn2eth 10.1.0.2     "$n-ra" cn2lan 10.1.0.1
-    connect "$n-b"  cn2eth 10.2.0.2     "$n-rb" cn2lan 10.2.0.1
+    if [ "$4" = same-lan ]; then
+        # The router's built-in switch, with a cable to each device.
+        ip -n "$n-ra" link add cn2lan type bridge
+        # A real switch does not ask the router's firewall. Linux does, if this
+        # is on. The setting is this namespace's own.
+        ip netns exec "$n-ra" sysctl -qe -w net.bridge.bridge-nf-call-iptables=0
+        ip -n "$n-ra" address add 10.1.0.1/24 dev cn2lan
+        ip -n "$n-ra" link set cn2lan up
+        plug "$n-a" 10.1.0.2 "$n-ra" cn2port1
+        plug "$n-b" 10.1.0.3 "$n-ra" cn2port2
+        ip -n "$n-b" route add default via 10.1.0.1
+        # Not told which address is theirs, so they must find out.
+        bind_a=0.0.0.0:4000 bind_b=0.0.0.0:4000
+    else
+        connect "$n-a" cn2eth 10.1.0.2 "$n-ra" cn2lan 10.1.0.1
+        connect "$n-b" cn2eth 10.2.0.2 "$n-rb" cn2lan 10.2.0.1
+        ip -n "$n-b" route add default via 10.2.0.1
+        router "$n-rb" "$4"
+    fi
     connect "$n-ra" cn2wan 203.0.113.2  "$n-net" cn2a 203.0.113.1
     connect "$n-rb" cn2wan 198.51.100.2 "$n-net" cn2b 198.51.100.1
-    ip -n "$n-a"  route add default via 10.1.0.1
-    ip -n "$n-b"  route add default via 10.2.0.1
+    ip -n "$n-a" route add default via 10.1.0.1
     ip -n "$n-ra" route add default via 203.0.113.1
     ip -n "$n-rb" route add default via 198.51.100.1
     router "$n-ra" "$3"
-    router "$n-rb" "$4"
     ip netns exec "$n-net" sysctl -qw net.ipv4.ip_forward=1
 
     local id_a id_b
@@ -116,10 +143,10 @@ scenario() {
 
     # Both devices reach the server at one address: it is one machine.
     local common=(--relay 203.0.113.1:8080 --relay-name lab-relay --stun 203.0.113.1:3478
-        --pair-key "$dir/pair.secret" --exchange "$dir/exchange" --started "$started" --seconds "$seconds")
-    ip netns exec "$n-a" "$peer_bin" run --name a --key "$dir/a.secret" --peer "$id_b" --bind 10.1.0.2:4000 "${common[@]}" &
+        --pair-key "$dir/pair.secret" --started "$started" --seconds "$seconds")
+    ip netns exec "$n-a" "$peer_bin" run --name a --key "$dir/a.secret" --peer "$id_b" --bind "$bind_a" "${common[@]}" &
     local a_pid=$!
-    ip netns exec "$n-b" "$peer_bin" run --name b --key "$dir/b.secret" --peer "$id_a" --bind 10.2.0.2:4000 "${common[@]}" &
+    ip netns exec "$n-b" "$peer_bin" run --name b --key "$dir/b.secret" --peer "$id_a" --bind "$bind_b" "${common[@]}" &
     local b_pid=$!
     if [ "$1" = cut ]; then
         sleep 7
@@ -137,11 +164,13 @@ scenario() {
     kill "$relay_pid"
 }
 
-echo "running three situations at once, about 30 seconds..."
+echo "running four situations at once, about 30 seconds..."
 declare -A job
 scenario friendly  8  ""     ""     >"$work/friendly.txt"  2>&1 & job[friendly]=$!
 scenario symmetric 12 random ""     >"$work/symmetric.txt" 2>&1 & job[symmetric]=$!
 scenario cut       26 ""     ""     >"$work/cut.txt"       2>&1 & job[cut]=$!
+
+scenario samelan   8  ""     same-lan >"$work/samelan.txt" 2>&1 & job[samelan]=$!
 
 failed=0
 show() { # NAME TITLE FINAL_ROUTE
@@ -159,4 +188,5 @@ show() { # NAME TITLE FINAL_ROUTE
 show friendly  "(a) two friendly routers"                      direct
 show symmetric "(b) router a is symmetric"                     relay
 show cut       "(c) friendly routers, direct path cut for 8 s" direct
+show samelan   "(d) both devices behind the same router"       direct
 exit "$failed"

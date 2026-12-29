@@ -2,15 +2,12 @@
 //! 20 ms, and reports every path change and every gap in what it receives.
 //!
 //! The payload is NOT encrypted here; that is the tunnel's job. The two sides
-//! swap addresses through files in a shared directory, a stand-in for the
-//! future control server.
+//! are told each other's identity, but not each other's address.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     error::Error,
     fs,
-    net::SocketAddr,
-    path::Path,
     time::{Duration, Instant},
 };
 
@@ -71,7 +68,6 @@ async fn run(options: HashMap<&str, &str>) -> Result<()> {
     // The file has the same format as a PeerId: 64 hexadecimal digits.
     let secret: PeerId = fs::read_to_string(option("--key")?)?.parse()?;
     let identity = Identity::from_bytes(secret.0);
-    let local = identity.id();
     let mut endpoint = Endpoint::bind(EndpointConfig {
         bind: option("--bind")?.parse()?,
         identity,
@@ -81,21 +77,17 @@ async fn run(options: HashMap<&str, &str>) -> Result<()> {
             name: option("--relay-name")?.into(),
         }),
         path: PathConfig::default(),
+        exclude: Vec::new(),
     })
     .await?;
     let pair_key = fs::read_to_string(option("--pair-key")?)?.parse()?;
     let mut status = endpoint.add_peer(peer, pair_key).await?;
     let mut public_address = endpoint.public_address();
-    let exchange = Path::new(option("--exchange")?);
-    let ours = exchange.join(local.to_string());
-    let theirs = exchange.join(peer.to_string());
-    publish(&ours, &[Some(endpoint.local_address())])?;
+    let mut offered = endpoint.offered_addresses();
 
     let finish = sleep(Duration::from_secs(option("--seconds")?.parse()?));
     tokio::pin!(finish);
     let mut send = interval(SEND_EVERY);
-    let mut poll = interval(Duration::from_millis(200));
-    let mut known = HashSet::new();
     let mut shown = None;
     let mut sent = 0u64;
     let mut log = ReceiveLog::default();
@@ -107,22 +99,16 @@ async fn run(options: HashMap<&str, &str>) -> Result<()> {
                     sent += 1;
                 }
             }
-            _ = poll.tick() => {
-                let listed = fs::read_to_string(&theirs).unwrap_or_default();
-                for address in listed.lines().filter_map(|line| line.parse::<SocketAddr>().ok()) {
-                    if known.insert(address) {
-                        endpoint.add_candidate(peer, address).await?;
-                    }
-                }
-            }
             changed = public_address.changed() => {
                 changed?;
-                let public = *public_address.borrow_and_update();
-                let private = endpoint.local_address();
-                publish(&ours, &[Some(private), public])?;
-                if let Some(public) = public {
-                    say(format!("STUN says my address {private} looks like {public}"));
+                if let Some(public) = *public_address.borrow_and_update() {
+                    say(format!("STUN says I look like {public}"));
                 }
+            }
+            changed = offered.changed() => {
+                changed?;
+                let list: Vec<_> = offered.borrow_and_update().iter().map(|a| a.to_string()).collect();
+                say(format!("telling my peer to try {}", list.join(" or ")));
             }
             changed = status.changed() => {
                 changed?;
@@ -157,19 +143,6 @@ async fn run(options: HashMap<&str, &str>) -> Result<()> {
 fn uptime() -> Result<f64> {
     let text = fs::read_to_string("/proc/uptime")?;
     Ok(text.split(' ').next().unwrap_or_default().parse()?)
-}
-
-/// Writes then renames, so the other side never reads half a file.
-fn publish(file: &Path, addresses: &[Option<SocketAddr>]) -> Result<()> {
-    let text: String = addresses
-        .iter()
-        .flatten()
-        .map(|address| format!("{address}\n"))
-        .collect();
-    let temporary = file.with_extension("tmp");
-    fs::write(&temporary, text)?;
-    fs::rename(&temporary, file)?;
-    Ok(())
 }
 
 #[derive(Default)]

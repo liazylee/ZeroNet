@@ -1,6 +1,6 @@
 //! Keeps one connection to the relay alive, reconnecting when it breaks.
 
-use std::{io, time::Duration};
+use std::{io, net::SocketAddr, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
@@ -23,7 +23,8 @@ const FIRST_RETRY: Duration = Duration::from_millis(500);
 const LAST_RETRY: Duration = Duration::from_secs(10);
 
 pub(crate) enum Event {
-    Connected,
+    /// Logged in to the relay at this address.
+    Connected(SocketAddr),
     Disconnected,
     Datagram(PeerId, Bytes),
 }
@@ -38,11 +39,11 @@ pub(crate) async fn run(
     let mut retry = FIRST_RETRY;
     while !events.is_closed() {
         let login = timeout(protocol::HANDSHAKE_TIMEOUT, connect(&config, &identity)).await;
-        if let Ok(Ok(stream)) = login {
+        if let Ok(Ok((stream, address))) = login {
             retry = FIRST_RETRY;
             // Packets queued before the break are stale by now.
             while outgoing.try_recv().is_ok() {}
-            if events.send(Event::Connected).await.is_err() {
+            if events.send(Event::Connected(address)).await.is_err() {
                 return;
             }
             let _ = exchange(stream, &mut outgoing, &events).await;
@@ -60,10 +61,11 @@ pub(crate) async fn run(
 async fn connect(
     config: &RelayConfig,
     identity: &Identity,
-) -> Result<WebSocketStream<TcpStream>, Error> {
+) -> Result<(WebSocketStream<TcpStream>, SocketAddr), Error> {
     let refused = || Error::Io(io::Error::from(io::ErrorKind::PermissionDenied));
     let tcp = TcpStream::connect(&config.address).await?;
     tcp.set_nodelay(true)?;
+    let address = tcp.peer_addr()?;
     let url = format!("ws://{}/", config.address);
     let (mut stream, _) =
         client_async_with_config(url, tcp, Some(protocol::websocket_config())).await?;
@@ -73,7 +75,7 @@ async fn connect(
     let login = protocol::encode_login(identity, &config.name, &challenge);
     stream.send(Message::binary(login)).await?;
     match stream.next().await {
-        Some(Ok(Message::Binary(reply))) if reply == protocol::WELCOME => Ok(stream),
+        Some(Ok(Message::Binary(reply))) if reply == protocol::WELCOME => Ok((stream, address)),
         Some(Err(error)) => Err(error),
         _ => Err(refused()),
     }
