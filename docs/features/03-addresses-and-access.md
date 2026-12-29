@@ -1,6 +1,6 @@
 # 03: Addresses, route conflicts and access rules
 
-> **This is decision logic only.** The code answers "may this packet pass?" and "do these networks clash?". Nothing asks it about live packets yet, so today it protects nothing.
+> **This is decision logic only.** The code answers "may this packet pass?" and "do these networks clash?". The [engine](04-engine.md) asks the first question for every packet, but no running program uses the engine yet, so today it protects nothing.
 
 ## First, what does `192.168.10.0/24` mean?
 
@@ -177,7 +177,7 @@ What it means: a full 1 Gbit/s connection carries about 89,000 large packets per
 
 **Does not work yet:**
 
-- **Nothing enforces this.** The tunnel must call it for every packet, in both directions, and give it the proven identity of the sender. Skipping either breaks the guarantees above.
+- **This part does not enforce anything itself.** The [engine](04-engine.md) does: it calls it for every packet, in both directions, with the proven identity of the sender. Conflict detection is not used by any program yet.
 - **Nothing is saved.** Restarting forgets addresses, resting periods, rules and flows. There is no way to load them back yet.
 - **IPv4 only.** Of the protocols, only TCP, UDP and ping can be allowed.
 - **Network error messages are refused**, including "your packet is too big". Some connections could stall until that is handled.

@@ -458,6 +458,55 @@ fn timers_retry_a_lost_handshake_even_under_attack() {
 }
 
 #[test]
+fn connect_starts_a_session_without_a_packet() {
+    let (mut a, mut b) = pair();
+    let b_key = b.public_key();
+    let lost = a.connect(&b_key).unwrap();
+    let again = a.connect(&b_key).unwrap();
+    assert_ne!(lost, again);
+    assert_eq!(
+        exchange(vec![again.bytes], &mut b, &mut a),
+        (vec![], vec![])
+    );
+    assert!(a.peer_stats(&b_key).unwrap().handshake_age.is_some());
+    assert_eq!(a.connect(&b_key), None, "already connected");
+    assert_eq!(a.connect(&PrivateKey::generate().public_key()), None);
+}
+
+/// boringtun reads the real clock, so this needs 95 real seconds. Run it with `--ignored`.
+#[test]
+#[ignore = "takes 95 seconds"]
+fn connect_revives_a_peer_that_was_given_up_on() {
+    let (mut a, mut b) = pair();
+    let b_key = b.public_key();
+    a.connect(&b_key).unwrap();
+    for _ in 0..95 {
+        a.tick();
+        sleep(Duration::from_secs(1));
+    }
+    assert!(a.peer_stats(&b_key).unwrap().gave_up);
+    assert_eq!(a.tick(), [], "boringtun no longer tries by itself");
+
+    let start = a.connect(&b_key).unwrap();
+    exchange(vec![start.bytes], &mut b, &mut a);
+    let stats = a.peer_stats(&b_key).unwrap();
+    assert!(stats.handshake_age.is_some() && !stats.gave_up);
+}
+
+#[test]
+fn shared_keys_match_only_for_the_same_pair_and_purpose() {
+    let [a, b, c] = [(); 3].map(|()| Tunnel::new(PrivateKey::generate()));
+    let key = |from: &Tunnel, to: &Tunnel, info| from.derive_shared_key(&to.public_key(), info);
+    assert_eq!(key(&a, &b, b"x"), key(&b, &a, b"x"));
+    assert_ne!(key(&a, &b, b"x"), key(&a, &b, b"y"));
+    assert_ne!(key(&a, &b, b"x"), key(&a, &c, b"x"));
+    // For these public keys the Diffie-Hellman result is zero whoever computes it.
+    for low_order in [[0; 32], std::array::from_fn(|i| u8::from(i == 0))] {
+        assert_eq!(a.derive_shared_key(&encode_key(low_order), b"x"), None);
+    }
+}
+
+#[test]
 fn private_keys_do_not_leak_and_keys_round_trip() {
     let key = PrivateKey::generate();
     let secret = key.expose_base64();

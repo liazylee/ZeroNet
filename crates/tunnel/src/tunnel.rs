@@ -73,7 +73,8 @@ pub struct PeerStats {
     pub rx_bytes: u64,
     /// Age of the current session's handshake, or `None` if there is no usable session.
     pub handshake_age: Option<Duration>,
-    /// The library stopped trying to reach this peer. The next packet sent to it retries.
+    /// The library stopped trying to reach this peer. The next packet sent to it,
+    /// or [`Tunnel::connect`], tries again.
     pub gave_up: bool,
 }
 
@@ -135,6 +136,12 @@ impl Tunnel {
         self.public_key
     }
 
+    /// A secret shared with `peer` for a purpose other than the tunnel itself, named by
+    /// `info`. Both sides must pass the same `info`. `None` if `peer` is not a usable key.
+    pub fn derive_shared_key(&self, peer: &PublicKey, info: &[u8]) -> Option<[u8; 32]> {
+        self.private_key.derive_shared_key(peer, info)
+    }
+
     /// Two peers may own overlapping prefixes (the more specific one wins) but not the
     /// same prefix. On error nothing changes.
     pub fn add_peer(&mut self, config: PeerConfig) -> Result<(), AddPeerError> {
@@ -185,6 +192,24 @@ impl Tunnel {
         self.by_index.remove(&peer.index);
         self.routes.retain(|(_, owner)| owner != key);
         true
+    }
+
+    /// Starts a handshake without waiting for a packet to send, also with a peer that
+    /// was given up on. If one is already under way, its first message is sent again.
+    ///
+    /// Returns `None` if there is nothing to do: a session exists, or no such peer.
+    pub fn connect(&mut self, key: &PublicKey) -> Option<Datagram> {
+        let session = &mut self.peers.get_mut(key)?.session;
+        if session.time_since_last_handshake().is_some() {
+            return None;
+        }
+        match session.format_handshake_initiation(&mut self.buffer, true) {
+            TunnResult::WriteToNetwork(bytes) => Some(Datagram {
+                peer: *key,
+                bytes: bytes.to_vec(),
+            }),
+            _ => None,
+        }
     }
 
     /// Encrypts an IP packet for whichever peer owns its destination.

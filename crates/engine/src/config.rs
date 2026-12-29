@@ -1,0 +1,433 @@
+//! Reads and checks the configuration. A [`Config`] that exists is valid, except for what
+//! only the private keys can tell; [`Engine`](crate::Engine) checks that.
+
+use std::{
+    collections::HashMap,
+    fmt,
+    hash::Hash,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    str::FromStr,
+};
+
+use meshnet_connectivity::PeerId;
+use meshnet_policy::{DeviceId, Prefix, PrefixError, Service, ServiceError};
+use meshnet_tunnel::PublicKey;
+use serde::Deserialize;
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    pub(crate) device: Device,
+    pub(crate) connection: Connection,
+    pub(crate) peers: Vec<Peer>,
+    pub(crate) rules: Vec<RuleEntry>,
+}
+
+/// This device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    pub name: String,
+    pub id: DeviceId,
+    pub address: Ipv4Addr,
+    pub network: Prefix,
+    pub tunnel_key_file: PathBuf,
+    pub path_key_file: PathBuf,
+}
+
+/// For the program around the engine; the engine itself never connects to anything.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Connection {
+    /// Local UDP address. Port 0 lets the system choose.
+    #[serde(default = "any_port")]
+    pub listen: SocketAddr,
+    pub stun_server: Option<SocketAddr>,
+    pub relay: Option<Relay>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Relay {
+    /// `host:port`
+    pub address: String,
+    /// The name the relay knows itself by.
+    pub name: String,
+}
+
+/// One other device. These fields together are its identity.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peer {
+    pub name: String,
+    pub id: DeviceId,
+    pub tunnel_key: PublicKey,
+    pub path_id: PeerId,
+    pub address: Ipv4Addr,
+    pub static_addresses: Vec<SocketAddr>,
+}
+
+/// `source` may use `service` on `destination`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuleEntry {
+    pub source: DeviceId,
+    pub destination: DeviceId,
+    pub service: Service,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ConfigError {
+    #[error("line {line}: {message}")]
+    Syntax { line: usize, message: String },
+    #[error("{entry}: {problem}")]
+    Invalid { entry: Entry, problem: Problem },
+    #[error("changing {0} needs a restart")]
+    NeedsRestart(&'static str),
+}
+
+/// The part of the file an error is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Entry {
+    ThisDevice,
+    Connection,
+    Peer(String),
+    /// Counted from 1, in the order of the file.
+    Rule(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum Problem {
+    #[error("the name is empty")]
+    EmptyName,
+    #[error("{0}")]
+    Network(PrefixError),
+    #[error("address must be one IPv4 address; subnets behind a gateway are not supported yet")]
+    MalformedAddress,
+    #[error("{address} is outside the network {network}")]
+    OutsideNetwork { address: Ipv4Addr, network: Prefix },
+    #[error("{0} is reserved: the first and last address and the gateway cannot be used")]
+    ReservedAddress(Ipv4Addr),
+    /// The text is not repeated: it may be a private key pasted in the wrong place.
+    #[error("tunnel_key must be 32 bytes in base64")]
+    MalformedTunnelKey,
+    #[error("path_id must be 64 hexadecimal digits")]
+    MalformedPathId,
+    #[error("tunnel_key is one of a few values that give no secrecy")]
+    WeakTunnelKey,
+    #[error("the {field} is already used by {other}")]
+    Duplicate { field: &'static str, other: Entry },
+    #[error("nothing can be sent to {0}")]
+    UnusableAddress(SocketAddr),
+    #[error("{0} lies inside the virtual network, so it cannot be the way to reach it")]
+    InsideTunnel(SocketAddr),
+    #[error("no device is named {0:?}")]
+    UnknownDevice(String),
+    #[error("{0:?} is not a device name; subnets behind a gateway are not supported yet")]
+    SubnetInRule(String),
+    #[error("source and destination are the same device")]
+    SourceIsDestination,
+    #[error("{0}")]
+    Service(ServiceError),
+    #[error("says the same as {0}")]
+    DuplicateRule(Entry),
+}
+
+/// The file as written, before any checks beyond its shape.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    device: RawDevice,
+    #[serde(default)]
+    connection: Connection,
+    #[serde(default)]
+    peers: Vec<RawPeer>,
+    #[serde(default)]
+    rules: Vec<RawRule>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDevice {
+    name: String,
+    id: u64,
+    address: String,
+    network: String,
+    tunnel_key_file: PathBuf,
+    path_key_file: PathBuf,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPeer {
+    name: String,
+    id: u64,
+    tunnel_key: String,
+    path_id: String,
+    address: String,
+    #[serde(default)]
+    static_addresses: Vec<SocketAddr>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRule {
+    source: String,
+    destination: String,
+    service: String,
+}
+
+impl Default for Connection {
+    fn default() -> Self {
+        Self {
+            listen: any_port(),
+            stun_server: None,
+            relay: None,
+        }
+    }
+}
+
+fn any_port() -> SocketAddr {
+    (Ipv4Addr::UNSPECIFIED, 0).into()
+}
+
+impl FromStr for Config {
+    type Err = ConfigError;
+
+    fn from_str(text: &str) -> Result<Self, ConfigError> {
+        let raw: RawConfig = toml::from_str(text).map_err(|error| syntax_error(text, &error))?;
+
+        let own = Entry::ThisDevice;
+        let network: Prefix = raw
+            .device
+            .network
+            .parse()
+            .map_err(|error| own.error(Problem::Network(error)))?;
+        let device = Device {
+            address: member_address(&raw.device.address, network, &own)?,
+            name: raw.device.name,
+            id: DeviceId(raw.device.id),
+            network,
+            tunnel_key_file: raw.device.tunnel_key_file,
+            path_key_file: raw.device.path_key_file,
+        };
+
+        let mut names = Unique::new("name");
+        let mut ids = Unique::new("device id");
+        let mut addresses = Unique::new("virtual address");
+        let mut tunnel_keys = Unique::new("tunnel key");
+        let mut path_ids = Unique::new("path id");
+        if device.name.is_empty() {
+            return Err(own.error(Problem::EmptyName));
+        }
+        names.claim(device.name.clone(), &own)?;
+        ids.claim(device.id, &own)?;
+        addresses.claim(device.address, &own)?;
+
+        let mut devices = HashMap::from([(device.name.clone(), device.id)]);
+        let mut peers = Vec::with_capacity(raw.peers.len());
+        for raw in raw.peers {
+            let entry = Entry::Peer(raw.name.clone());
+            if raw.name.is_empty() {
+                return Err(entry.error(Problem::EmptyName));
+            }
+            let peer = Peer {
+                id: DeviceId(raw.id),
+                tunnel_key: raw
+                    .tunnel_key
+                    .parse()
+                    .map_err(|_| entry.error(Problem::MalformedTunnelKey))?,
+                path_id: raw
+                    .path_id
+                    .parse()
+                    .map_err(|_| entry.error(Problem::MalformedPathId))?,
+                address: member_address(&raw.address, network, &entry)?,
+                static_addresses: raw.static_addresses,
+                name: raw.name,
+            };
+            names.claim(peer.name.clone(), &entry)?;
+            ids.claim(peer.id, &entry)?;
+            addresses.claim(peer.address, &entry)?;
+            tunnel_keys.claim(peer.tunnel_key, &entry)?;
+            path_ids.claim(peer.path_id, &entry)?;
+            for &address in &peer.static_addresses {
+                check_outer_address(address, network, &entry)?;
+            }
+            devices.insert(peer.name.clone(), peer.id);
+            peers.push(peer);
+        }
+        if let Some(server) = raw.connection.stun_server {
+            check_outer_address(server, network, &Entry::Connection)?;
+        }
+
+        let mut rules: Vec<RuleEntry> = Vec::with_capacity(raw.rules.len());
+        for (index, raw) in raw.rules.into_iter().enumerate() {
+            let entry = Entry::Rule(index + 1);
+            let find = |name: String| match devices.get(&name) {
+                Some(&id) => Ok(id),
+                None if looks_like_address(&name) => Err(entry.error(Problem::SubnetInRule(name))),
+                None => Err(entry.error(Problem::UnknownDevice(name))),
+            };
+            let rule = RuleEntry {
+                source: find(raw.source)?,
+                destination: find(raw.destination)?,
+                service: raw
+                    .service
+                    .parse()
+                    .map_err(|error| entry.error(Problem::Service(error)))?,
+            };
+            if rule.source == rule.destination {
+                return Err(entry.error(Problem::SourceIsDestination));
+            }
+            if let Some(earlier) = rules.iter().position(|other| *other == rule) {
+                return Err(entry.error(Problem::DuplicateRule(Entry::Rule(earlier + 1))));
+            }
+            rules.push(rule);
+        }
+
+        Ok(Self {
+            device,
+            connection: raw.connection,
+            peers,
+            rules,
+        })
+    }
+}
+
+impl Config {
+    pub fn device(&self) -> &Device {
+        &self.device
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
+    pub fn peers(&self) -> &[Peer] {
+        &self.peers
+    }
+
+    pub fn rules(&self) -> &[RuleEntry] {
+        &self.rules
+    }
+
+    /// Refuses `new` if it changes something that is only read at start.
+    pub(crate) fn check_same_device(&self, new: &Self) -> Result<(), ConfigError> {
+        let (old, new_device) = (&self.device, &new.device);
+        let changed = [
+            ("this device's id", old.id != new_device.id),
+            ("this device's address", old.address != new_device.address),
+            ("the network", old.network != new_device.network),
+            (
+                "this device's key files",
+                old.tunnel_key_file != new_device.tunnel_key_file
+                    || old.path_key_file != new_device.path_key_file,
+            ),
+            (
+                "the [connection] settings",
+                self.connection != new.connection,
+            ),
+        ];
+        match changed.into_iter().find(|(_, changed)| *changed) {
+            Some((what, _)) => Err(ConfigError::NeedsRestart(what)),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Finds two entries that claim the same value.
+struct Unique<T> {
+    field: &'static str,
+    claimed: HashMap<T, Entry>,
+}
+
+impl<T: Eq + Hash> Unique<T> {
+    fn new(field: &'static str) -> Self {
+        Self {
+            field,
+            claimed: HashMap::new(),
+        }
+    }
+
+    fn claim(&mut self, value: T, entry: &Entry) -> Result<(), ConfigError> {
+        match self.claimed.insert(value, entry.clone()) {
+            None => Ok(()),
+            Some(other) => Err(entry.error(Problem::Duplicate {
+                field: self.field,
+                other,
+            })),
+        }
+    }
+}
+
+fn member_address(text: &str, network: Prefix, entry: &Entry) -> Result<Ipv4Addr, ConfigError> {
+    let address = text
+        .parse()
+        .map_err(|_| entry.error(Problem::MalformedAddress))?;
+    if !network.contains(address) {
+        return Err(entry.error(Problem::OutsideNetwork { address, network }));
+    }
+    // The same three that `meshnet_ipam::Pool` never hands out. In a /31 every address is
+    // a host, and the gateway takes the first.
+    let net = network.net();
+    let edge = net.prefix_len() < 31 && [net.network(), net.broadcast()].contains(&address);
+    if edge || net.hosts().next() == Some(address) {
+        return Err(entry.error(Problem::ReservedAddress(address)));
+    }
+    Ok(address)
+}
+
+fn check_outer_address(
+    address: SocketAddr,
+    network: Prefix,
+    entry: &Entry,
+) -> Result<(), ConfigError> {
+    let ip = address.ip().to_canonical();
+    if address.port() == 0 || ip.is_unspecified() || ip.is_multicast() {
+        return Err(entry.error(Problem::UnusableAddress(address)));
+    }
+    match ip {
+        IpAddr::V4(ip) if network.contains(ip) => Err(entry.error(Problem::InsideTunnel(address))),
+        _ => Ok(()),
+    }
+}
+
+fn looks_like_address(name: &str) -> bool {
+    let address = name.split_once('/').map_or(name, |(address, _)| address);
+    address.parse::<IpAddr>().is_ok()
+}
+
+/// `toml`'s own message quotes the offending line, which could hold a misplaced secret.
+/// This keeps the line number and what was expected, but no values.
+fn syntax_error(text: &str, error: &toml::de::Error) -> ConfigError {
+    let start = error.span().map_or(0, |span| span.start);
+    let line = 1 + text.bytes().take(start).filter(|&b| b == b'\n').count();
+    let message = error.message();
+    let message = match message.split_once(": ") {
+        Some((kind, rest)) if kind.starts_with("invalid ") => match rest.rsplit_once(", expected ")
+        {
+            Some((_, expected)) => format!("{kind}, expected {expected}"),
+            None => kind.to_owned(),
+        },
+        _ => message.to_owned(),
+    };
+    ConfigError::Syntax { line, message }
+}
+
+impl Entry {
+    pub(crate) fn error(&self, problem: Problem) -> ConfigError {
+        ConfigError::Invalid {
+            entry: self.clone(),
+            problem,
+        }
+    }
+}
+
+impl fmt::Display for Entry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ThisDevice => write!(f, "this device"),
+            Self::Connection => write!(f, "[connection]"),
+            Self::Peer(name) => write!(f, "peer {name:?}"),
+            Self::Rule(number) => write!(f, "rule {number}"),
+        }
+    }
+}

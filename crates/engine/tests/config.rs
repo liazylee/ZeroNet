@@ -1,0 +1,199 @@
+//! Every way to get the configuration wrong, and what the error says.
+
+mod common;
+
+use std::time::Instant;
+
+use common::Device;
+use meshnet_engine::{Config, ConfigError, Engine, KeyFileError};
+
+fn refusal(text: &str) -> String {
+    text.parse::<Config>().unwrap_err().to_string()
+}
+
+#[test]
+fn the_annotated_example_is_valid() {
+    let config: Config = include_str!("../examples/laptop.toml").parse().unwrap();
+    assert_eq!(config.device().name, "laptop");
+    assert_eq!(config.connection().listen.port(), 41000);
+    assert_eq!(
+        config.connection().relay.as_ref().unwrap().name,
+        "relay.example"
+    );
+    assert_eq!(config.peers()[0].static_addresses.len(), 1);
+    assert_eq!(config.rules().len(), 2);
+}
+
+#[test]
+fn errors_name_the_entry() {
+    let (me, a, b) = (
+        Device::new("me", 1),
+        Device::new("a", 2),
+        Device::new("b", 3),
+    );
+    let rules = [("me", "a", "ping"), ("me", "b", "tcp/443")];
+    let good = me.config_text(&[&a, &b], &rules);
+    good.parse::<Config>().unwrap();
+
+    let a_key = a.tunnel.public_key().to_string();
+    let b_key = b.tunnel.public_key().to_string();
+    let (a_path, b_path) = (a.path_id().to_string(), b.path_id().to_string());
+    let reserved = "is reserved: the first and last address and the gateway cannot be used";
+    let subnets = "subnets behind a gateway are not supported yet";
+    let cases = [
+        ("name = \"b\"", "name = \"a\"", r#"peer "a": the name is already used by peer "a""#.into()),
+        ("name = \"b\"", "name = \"\"", r#"peer "": the name is empty"#.into()),
+        ("id = 3", "id = 2", r#"peer "b": the device id is already used by peer "a""#.into()),
+        ("id = 3", "id = 1", r#"peer "b": the device id is already used by this device"#.into()),
+        (b_key.as_str(), a_key.as_str(), r#"peer "b": the tunnel key is already used by peer "a""#.into()),
+        (&b_path, &a_path, r#"peer "b": the path id is already used by peer "a""#.into()),
+        ("10.77.0.13", "10.77.0.12", r#"peer "b": the virtual address is already used by peer "a""#.into()),
+        ("10.77.0.13", "10.77.0.11", r#"peer "b": the virtual address is already used by this device"#.into()),
+        ("10.77.0.13", "10.78.0.13", r#"peer "b": 10.78.0.13 is outside the network 10.77.0.0/24"#.into()),
+        ("10.77.0.13", "10.77.0.0", format!(r#"peer "b": 10.77.0.0 {reserved}"#)),
+        ("10.77.0.13", "10.77.0.1", format!(r#"peer "b": 10.77.0.1 {reserved}"#)),
+        ("10.77.0.11", "10.77.0.255", format!("this device: 10.77.0.255 {reserved}")),
+        ("10.77.0.13\"", "10.77.0.13/32\"", format!(r#"peer "b": address must be one IPv4 address; {subnets}"#)),
+        ("10.77.0.0/24", "0.0.0.0/0", "this device: 0.0.0.0/0 is broader than /8, the largest private network".into()),
+        (&b_key, "AAAA", r#"peer "b": tunnel_key must be 32 bytes in base64"#.into()),
+        (&b_path, "abcd", r#"peer "b": path_id must be 64 hexadecimal digits"#.into()),
+        ("destination = \"b\"", "destination = \"c\"", r#"rule 2: no device is named "c""#.into()),
+        ("destination = \"b\"", "destination = \"192.168.1.0/24\"", format!(r#"rule 2: "192.168.1.0/24" is not a device name; {subnets}"#)),
+        ("destination = \"b\"", "destination = \"me\"", "rule 2: source and destination are the same device".into()),
+        ("tcp/443", "tcp/0", "rule 2: port 0 does not exist".into()),
+        ("tcp/443", "ping/443", "rule 2: ping has no ports".into()),
+        ("destination = \"b\"\nservice = \"tcp/443\"", "destination = \"a\"\nservice = \"ping\"", "rule 2: says the same as rule 1".into()),
+        ("id = 3", "id = 3\nsubnets = []", "line 17: unknown field `subnets`, expected one of `name`, `id`, `tunnel_key`, `path_id`, `address`, `static_addresses`".into()),
+        ("10.77.0.13\"", "10.77.0.13\"\nstatic_addresses = [\"10.77.0.12:1\"]", r#"peer "b": 10.77.0.12:1 lies inside the virtual network, so it cannot be the way to reach it"#.into()),
+        ("10.77.0.13\"", "10.77.0.13\"\nstatic_addresses = [\"192.0.2.1:0\"]", r#"peer "b": nothing can be sent to 192.0.2.1:0"#.into()),
+    ];
+    for (from, to, expected) in cases {
+        let last = good.rfind(from).expect(from);
+        let mut bad = good.clone();
+        bad.replace_range(last..last + from.len(), to);
+        assert_eq!(refusal(&bad), expected, "{from} -> {to}");
+    }
+}
+
+#[test]
+fn small_networks_have_the_right_reserved_addresses() {
+    let me = Device::new("me", 1);
+    let accepts = |network: &str, address: &str| {
+        me.config_text(&[], &[])
+            .replace("10.77.0.0/24", network)
+            .replace("10.77.0.11", address)
+            .parse::<Config>()
+            .is_ok()
+    };
+    let usable = |network: &str| -> Vec<u8> {
+        (0..5)
+            .filter(|last| accepts(network, &format!("10.0.0.{last}")))
+            .collect()
+    };
+    assert_eq!(usable("10.0.0.0/30"), [2]);
+    assert_eq!(usable("10.0.0.0/31"), [1]);
+    assert!(usable("10.0.0.0/32").is_empty());
+}
+
+#[test]
+fn own_keys_and_worthless_keys_are_refused_as_peers() {
+    let (me, a) = (Device::new("me", 1), Device::new("a", 2));
+    let refusal = |peer: &Device, replace: (&str, &str)| {
+        let text = me.config_text(&[peer], &[]).replace(replace.0, replace.1);
+        let config = text.parse().unwrap();
+        Engine::new(config, me.tunnel.clone(), me.path_id(), Instant::now())
+            .unwrap_err()
+            .to_string()
+    };
+    let same_key = Device {
+        tunnel: me.tunnel.clone(),
+        ..a.clone()
+    };
+    let same_path = Device {
+        path: me.path.clone(),
+        ..a.clone()
+    };
+    let nothing = ("", "");
+    assert_eq!(
+        refusal(&same_key, nothing),
+        r#"peer "a": the tunnel key is already used by this device"#
+    );
+    assert_eq!(
+        refusal(&same_path, nothing),
+        r#"peer "a": the path id is already used by this device"#
+    );
+    let zero = format!("{}=", "A".repeat(43));
+    assert_eq!(
+        refusal(&a, (&a.tunnel.public_key().to_string(), &zero)),
+        r#"peer "a": tunnel_key is one of a few values that give no secrecy"#
+    );
+}
+
+/// A private key pasted into any wrong place must not come back in the error.
+#[test]
+fn errors_never_repeat_a_misplaced_secret() {
+    let (me, a) = (Device::new("me", 1), Device::new("a", 2));
+    let secret = me.tunnel.expose_base64();
+    let good = me.config_text(&[&a], &[]);
+    let bad = [
+        good.replace("id = 2", &format!("id = {secret:?}")),
+        good.replace(
+            "id = 2",
+            &format!("id = 2\ntunnel_private_key = {secret:?}"),
+        ),
+        good.replace("id = 2", &format!("id = 2\n{secret}")),
+        good.replace(&a.ip.to_string(), &secret),
+        good.replace(&a.path_id().to_string(), &secret),
+        good.replace("tunnel_key = \"", &format!("tunnel_key = \"{secret}")),
+        good.replace(
+            "id = 2",
+            &format!("id = 2\nstatic_addresses = [{secret:?}]"),
+        ),
+        good.replace(
+            "[[peers]]",
+            &format!("[connection]\nlisten = {secret:?}\n[[peers]]"),
+        ),
+        good.replace("[[peers]]", &format!("connection = {secret:?}\n[[peers]]")),
+    ];
+    for text in bad {
+        let error = text.parse::<Config>().unwrap_err();
+        let shown = format!("{error} {error:?}");
+        assert!(!shown.contains(&secret[..20]), "{shown}");
+        assert!(matches!(
+            error,
+            ConfigError::Invalid { .. } | ConfigError::Syntax { line: 2.., .. }
+        ));
+    }
+}
+
+#[test]
+fn key_files_are_read_but_never_shown() {
+    let folder = std::env::temp_dir().join(format!("tun1-keys-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let me = Device::new("me", 1);
+    let config = me.config(&[], &[]);
+    let (tunnel, path) = (folder.join("tunnel.key"), folder.join("path.key"));
+    let hex: String = me
+        .path
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    std::fs::write(&tunnel, me.tunnel.expose_base64() + "\n").unwrap();
+    std::fs::write(&path, &hex).unwrap();
+    let keys = config.load_keys(&folder).unwrap();
+    assert_eq!(keys.tunnel.public_key(), me.tunnel.public_key());
+    assert_eq!(keys.path.id(), me.path_id());
+    let shown = format!("{keys:?}");
+    assert!(!shown.contains(&me.tunnel.expose_base64()) && !shown.contains(&hex));
+
+    std::fs::write(&path, &hex[1..]).unwrap();
+    let error = config.load_keys(&folder).unwrap_err();
+    let shown = format!("{error} {error:?}");
+    assert!(shown.contains("path.key") && !shown.contains(&hex[1..]));
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert!(matches!(
+        config.load_keys(&folder),
+        Err(KeyFileError::Unreadable { .. })
+    ));
+}

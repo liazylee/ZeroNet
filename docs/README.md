@@ -15,7 +15,8 @@ MeshNet is a learning project: build a mesh VPN to understand the technology and
 |---|---|---|
 | 1 | [Encrypted tunnel](features/01-encrypted-tunnel.md) | Library on Windows and Linux; live demo on Linux only |
 | 2 | [Finding a path](features/02-finding-a-path.md) | Direct connection with relay fallback; live demo with simulated routers on Linux |
-| 3 | [Addresses and access rules](features/03-addresses-and-access.md) | Decision logic on Windows and Linux; not yet connected to live traffic |
+| 3 | [Addresses and access rules](features/03-addresses-and-access.md) | Decision logic on Windows and Linux; access rules are applied by the engine |
+| 4 | [The engine](features/04-engine.md) | Joins identity, access rules and tunnel; tested in memory on Windows and Linux, not yet a program |
 
 ## Every feature page answers
 
