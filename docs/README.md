@@ -35,4 +35,4 @@ A feature is finished only when its page is, and its commands have been run as w
 
 Two traps found during research:
 - A simulated router must **drop** uninvited incoming packets in its `input` chain, or hole punching fails for a reason real routers don't have.
-- This kernel has no `netem`, so packet loss and delay must be injected in our own test code.
+- This kernel has no `netem`. Packet loss can be made with an nft rule (`numgen random mod 100 < 5 drop`); delay must be injected in our own test code.
