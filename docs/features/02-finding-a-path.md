@@ -63,7 +63,7 @@ Anyone can send a UDP packet and lie about where it came from. So a probe only c
 | An answer repeats the random number of a ping we sent to *that* address, less than a second ago, and is counted once | recorded or late answers |
 | A ping has a sequence number not seen before | recorded pings |
 
-And a ping alone never moves the path; only answers to our own pings do. This cannot stop someone who controls a router *between* the devices: they can always drop packets, or pass probes and drop data. They still cannot read the data, which is the [tunnel's](../../records/decisions/0001-tunnel-library.md) job.
+And a ping alone never moves the path; only answers to our own pings do. This cannot stop someone who controls a router *between* the devices: they can always drop packets, or pass probes and drop data. They still cannot read the data, which is the [tunnel's](01-encrypted-tunnel.md) job.
 
 ### Three kinds of packet, one socket
 
@@ -182,6 +182,7 @@ At first device b never got a STUN answer, though the relay worked. The server h
 
 - **The relay has no TLS.** Data is protected by the tunnel, but an observer sees which devices talk, and someone in the middle could take over a connection after login. Do not put it on the internet like this.
 - **Where does the probe key come from?** Still open. The caller must supply one secret per pair. Likely answers: derive it from both devices' tunnel keys, or have the control server hand it out (which would then know it).
+- Strangers can use up the relay's 1,024 connection slots for up to 5 seconds at a time, because a slot is taken before login. A public relay also needs a limit per address.
 - The relay limits connections and frame size, but not bandwidth. Its list of pairs is fixed at start.
 - If the relay connection dies silently, we may need up to 30 seconds to notice.
 - Probing costs each side roughly 470 bytes per second per direct peer, about 40 MB a day. Too much for phones or large networks.
