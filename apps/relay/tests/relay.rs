@@ -6,6 +6,7 @@ use futures_util::{SinkExt, StreamExt};
 use meshnet_connectivity::{
     Endpoint, EndpointConfig, Identity, PathConfig, PeerId, ProbeKey, RelayConfig, Route,
     SendError,
+    probe::{Kind, Probe},
     relay_protocol::{
         MAX_FRAME, MAX_PAYLOAD, WELCOME, decode_datagram, encode_datagram, encode_login,
     },
@@ -246,7 +247,7 @@ async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
 }
 
 /// Everything together: STUN, probes and payload on one socket per side,
-/// starting on the relay and ending up direct.
+/// starting on the relay and ending up direct, with no help from the caller.
 #[tokio::test]
 async fn two_endpoints_start_on_the_relay_and_go_direct() {
     let [alice, bob] = people();
@@ -268,6 +269,7 @@ async fn two_endpoints_start_on_the_relay_and_go_direct() {
                 fast_interval: Duration::from_millis(50),
                 ..PathConfig::default()
             },
+            exclude: Vec::new(),
         })
     };
     let mut a = endpoint(&alice).await.unwrap();
@@ -293,14 +295,9 @@ async fn two_endpoints_start_on_the_relay_and_go_direct() {
     let by_relay = relay.traffic(alice.id(), bob.id()).unwrap().frames;
     assert!(by_relay > 0);
 
-    // Alice alone learns Bob's address; Bob learns Alice's from her probes.
-    let mut public = b.public_address();
-    let bob_address = within("STUN", public.wait_for(Option::is_some))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(bob_address, b.local_address());
-    a.add_candidate(bob.id(), bob_address).await.unwrap();
+    // STUN and the socket agree here, so there is one address to tell.
+    let bob_address = b.local_address();
+    assert_eq!(*b.offered_addresses().borrow(), [bob_address]);
     within(
         "direct",
         a_status.wait_for(|s| s.route == Route::Direct(bob_address)),
@@ -341,6 +338,86 @@ async fn two_endpoints_start_on_the_relay_and_go_direct() {
         a.send(bob.id(), b"MNP1...".as_slice()),
         Err(SendError::LooksLikeProbe)
     );
+
+    // Three payloads reach Alice, but she removes Bob before reading them.
+    for number in 0..3 {
+        b.send(alice.id(), vec![number]).unwrap();
+    }
+    sleep(Duration::from_millis(200)).await;
+    assert_eq!(&a.recv().await.unwrap().payload[..], [0], "they did arrive");
+    a.remove_peer(bob.id()).await.unwrap();
+    assert!(a_status.wait_for(|_| false).await.is_err(), "watch closed");
+    b.send(alice.id(), b"direct, too late".as_slice()).unwrap();
+    // Without answers Bob returns to the relay, and that is no way in either.
+    within("fallback", b_status.wait_for(|s| s.route == Route::Relay))
+        .await
+        .unwrap();
+    b.send(alice.id(), b"by relay, too late".as_slice())
+        .unwrap();
+    let nothing = timeout(Duration::from_millis(300), a.recv()).await;
+    assert!(nothing.is_err(), "{nothing:?}");
+
+    // Bob can be added again, and only then is he heard.
+    let key = ProbeKey::from_bytes([1; 32]);
+    a.add_peer(bob.id(), key).await.unwrap();
+    b.send(alice.id(), b"welcome back".as_slice()).unwrap();
+    let received = within("after adding again", a.recv()).await.unwrap();
+    assert_eq!(&received.payload[..], b"welcome back");
+}
+
+#[tokio::test]
+async fn removing_a_peer_stops_probes_and_excluded_addresses_get_none() {
+    let [alice, bob, carol] = people();
+    let elsewhere = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let excluded = UdpSocket::bind("127.0.0.2:0").await;
+    let a = Endpoint::bind(EndpointConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        identity: alice.clone(),
+        stun_server: None,
+        relay: None,
+        path: PathConfig {
+            fast_interval: Duration::from_millis(20),
+            ..PathConfig::default()
+        },
+        exclude: vec!["127.0.0.2".parse().unwrap()..="127.0.0.9".parse().unwrap()],
+    })
+    .await
+    .unwrap();
+    let key = ProbeKey::from_bytes([1; 32]);
+    a.add_peer(bob.id(), key.clone()).await.unwrap();
+    if let Ok(excluded) = &excluded {
+        let address = excluded.local_addr().unwrap();
+        a.add_candidate(bob.id(), address).await.unwrap();
+        // Even a genuine ping from there gets no answer.
+        let ping = Probe {
+            kind: Kind::Ping,
+            sender: bob.id(),
+            transaction: [0; 12],
+            sequence: 1,
+        }
+        .seal(&key, &alice.id());
+        let to = a.local_address();
+        excluded.send_to(&ping, to).await.unwrap();
+    }
+    let address = elsewhere.local_addr().unwrap();
+    a.add_candidate(bob.id(), address).await.unwrap();
+    let mut buffer = [0; 200];
+    for _ in 0..3 {
+        within("probe", elsewhere.recv_from(&mut buffer))
+            .await
+            .unwrap();
+    }
+
+    a.remove_peer(bob.id()).await.unwrap();
+    a.remove_peer(carol.id()).await.unwrap();
+    // Whatever was sent before that has arrived by now.
+    sleep(Duration::from_millis(100)).await;
+    while elsewhere.try_recv_from(&mut buffer).is_ok() {}
+    let more = timeout(Duration::from_millis(300), elsewhere.recv_from(&mut buffer)).await;
+    assert!(more.is_err(), "still probing");
+    if let Ok(excluded) = excluded {
+        assert!(excluded.try_recv_from(&mut buffer).is_err());
+    }
 }
 
 /// On Windows, sending to a closed port makes the *next receive* fail.
@@ -356,6 +433,7 @@ async fn a_closed_port_at_the_other_end_does_not_break_the_socket() {
             fast_interval: Duration::from_millis(20),
             ..PathConfig::default()
         },
+        exclude: Vec::new(),
     };
     let key = ProbeKey::from_bytes([1; 32]);
     let a = Endpoint::bind(config(&alice)).await.unwrap();

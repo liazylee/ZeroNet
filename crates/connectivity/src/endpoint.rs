@@ -9,22 +9,27 @@
 //! | starts with `MNP1` | the sender's path machine, which checks the tag |
 //! | anything else, from an address a peer has proven | the application |
 //! | anything else | dropped |
+//!
+//! It also tells every peer, over the relay, where this device can be reached.
 
 use std::{
     collections::HashMap,
     fmt, io,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
+    ops::RangeInclusive,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
 use tokio::{
     net::UdpSocket,
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     time::{sleep, sleep_until},
 };
 use tokio_tungstenite::tungstenite::Bytes;
 
 use crate::{
+    addresses::{self, AddressRules},
     identity::{Identity, PeerId},
     path::{PathConfig, PathMachine, PathStatus, Route, first_sequence},
     probe::{self, ProbeKey},
@@ -40,6 +45,8 @@ const STUN_RETRY: Duration = Duration::from_millis(500);
 /// Repeating the question keeps the router's mapping open (they last about 30
 /// seconds) and notices when it changes.
 const STUN_REFRESH: Duration = Duration::from_secs(20);
+/// How often to look whether our own local address changed.
+const LOCAL_ADDRESS_CHECK: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct RelayConfig {
@@ -56,6 +63,11 @@ pub struct EndpointConfig {
     pub stun_server: Option<SocketAddr>,
     pub relay: Option<RelayConfig>,
     pub path: PathConfig,
+    /// Addresses that must never be used to reach a peer: they are not offered,
+    /// not accepted, and packets from them are dropped. List everything that is
+    /// routed *into* the VPN, or the tunnel could end up inside itself. Both
+    /// ends of a range must be IPv4, or both IPv6.
+    pub exclude: Vec<RangeInclusive<IpAddr>>,
 }
 
 /// One payload from a peer. "From" is a routing hint, not proof: the tunnel
@@ -94,16 +106,22 @@ impl std::error::Error for SendError {}
 enum Command {
     AddPeer(PeerId, ProbeKey, watch::Sender<PathStatus>),
     AddCandidate(PeerId, SocketAddr),
+    RemovePeer(PeerId, oneshot::Sender<()>),
     Send(PeerId, Bytes),
 }
+
+/// Lives as long as the peer it belongs to. Payloads waiting in the queue hold a
+/// weak link to it, so they die with the peer.
+type Membership = Arc<()>;
 
 /// Handle to the background task that owns the socket. Dropping it stops
 /// everything.
 pub struct Endpoint {
     local_address: SocketAddr,
     commands: mpsc::Sender<Command>,
-    received: mpsc::Receiver<Received>,
+    received: mpsc::Receiver<(Weak<()>, Received)>,
     public_address: watch::Receiver<Option<SocketAddr>>,
+    offered_addresses: watch::Receiver<Vec<SocketAddr>>,
 }
 
 impl Endpoint {
@@ -114,6 +132,7 @@ impl Endpoint {
         let (commands, command_queue) = mpsc::channel(QUEUE);
         let (deliver, received) = mpsc::channel(QUEUE);
         let (public_sender, public_address) = watch::channel(None);
+        let (offered_sender, offered_addresses) = watch::channel(Vec::new());
         let (relay_queue, relay_outgoing) = mpsc::channel(QUEUE);
         let (relay_sender, relay_events) = mpsc::channel(QUEUE);
         if let Some(relay) = config.relay {
@@ -135,9 +154,16 @@ impl Endpoint {
                 next: Instant::now(),
             }),
             public_address: public_sender,
+            rules: AddressRules {
+                bound: local_address,
+                exclude: config.exclude,
+            },
+            offered_addresses: offered_sender,
+            next_address_check: Instant::now(),
             deliver,
             relay_queue,
             relay_connected: false,
+            relay_address: None,
             _relay_sender: relay_sender,
         };
         tokio::spawn(driver.run(command_queue, relay_events));
@@ -146,6 +172,7 @@ impl Endpoint {
             commands,
             received,
             public_address,
+            offered_addresses,
         })
     }
 
@@ -158,8 +185,15 @@ impl Endpoint {
         self.public_address.clone()
     }
 
+    /// Where we tell our peers to try us: the public address, if known, and our
+    /// own on the local network. Peers are told automatically.
+    pub fn offered_addresses(&self) -> watch::Receiver<Vec<SocketAddr>> {
+        self.offered_addresses.clone()
+    }
+
     /// Starts looking for a path to `peer`. The returned watch always holds the
-    /// latest route, reason and round trip. Adding a peer again starts it over.
+    /// latest route, reason and round trip. Adding a peer again starts it over,
+    /// as if it had been removed first.
     pub async fn add_peer(
         &self,
         peer: PeerId,
@@ -176,7 +210,22 @@ impl Endpoint {
         Ok(status)
     }
 
-    /// Suggests an address where `peer` might be reachable.
+    /// Forgets `peer`: no more probes to it, and its proven addresses mean
+    /// nothing any more. The status watch closes.
+    ///
+    /// Once this returns, [`Self::recv`] never yields a payload from it, not even
+    /// one that was already waiting. Payloads passed to [`Self::send`] before this
+    /// call may still leave; later ones are discarded. Removing an unknown peer
+    /// does nothing.
+    pub async fn remove_peer(&self, peer: PeerId) -> Result<(), SendError> {
+        let (done, removed) = oneshot::channel();
+        self.command(Command::RemovePeer(peer, done)).await?;
+        removed.await.map_err(|_| SendError::Closed)
+    }
+
+    /// Suggests a fixed address where `peer` might be reachable. Not needed for
+    /// addresses the peer can discover itself; it sends those. Ignored if the
+    /// address is in [`EndpointConfig::exclude`].
     pub async fn add_candidate(&self, peer: PeerId, address: SocketAddr) -> Result<(), SendError> {
         self.command(Command::AddCandidate(peer, address)).await
     }
@@ -201,7 +250,12 @@ impl Endpoint {
 
     /// The next payload from any peer; `None` once the endpoint has stopped.
     pub async fn recv(&mut self) -> Option<Received> {
-        self.received.recv().await
+        loop {
+            let (membership, received) = self.received.recv().await?;
+            if membership.strong_count() > 0 {
+                return Some(received);
+            }
+        }
     }
 
     async fn command(&self, command: Command) -> Result<(), SendError> {
@@ -221,6 +275,7 @@ struct StunClient {
 struct Peer {
     machine: PathMachine,
     status: watch::Sender<PathStatus>,
+    membership: Membership,
 }
 
 struct Driver {
@@ -230,9 +285,14 @@ struct Driver {
     peers: HashMap<PeerId, Peer>,
     stun: Option<StunClient>,
     public_address: watch::Sender<Option<SocketAddr>>,
-    deliver: mpsc::Sender<Received>,
+    rules: AddressRules,
+    offered_addresses: watch::Sender<Vec<SocketAddr>>,
+    next_address_check: Instant,
+    deliver: mpsc::Sender<(Weak<()>, Received)>,
     relay_queue: mpsc::Sender<Bytes>,
     relay_connected: bool,
+    /// Known after the first login.
+    relay_address: Option<SocketAddr>,
     /// Keeps the event channel open when no relay is configured.
     _relay_sender: mpsc::Sender<Event>,
 }
@@ -269,7 +329,14 @@ impl Driver {
     /// changes, and returns when it must run again.
     async fn do_timed_work(&mut self) -> Instant {
         let now = Instant::now();
-        let mut deadline = now + Duration::from_secs(60);
+        if now >= self.next_address_check {
+            self.next_address_check = now + LOCAL_ADDRESS_CHECK;
+            if self.update_offer() {
+                // On another network, the public address differs too.
+                self.ask_stun_now();
+            }
+        }
+        let mut deadline = self.next_address_check;
         if let Some(client) = &mut self.stun {
             if now >= client.next {
                 client.next = now + STUN_RETRY;
@@ -303,6 +370,27 @@ impl Driver {
         deadline
     }
 
+    /// Works out where peers can try us, and tells them if that changed.
+    fn update_offer(&mut self) -> bool {
+        let servers = [self.stun.as_ref().map(|c| c.server), self.relay_address];
+        let observed = *self.public_address.borrow();
+        let offer = self.rules.offer(observed, servers.into_iter().flatten());
+        let changed = *self.offered_addresses.borrow() != offer;
+        if changed {
+            for peer in self.peers.values_mut() {
+                peer.machine.set_own_addresses(&offer, Instant::now());
+            }
+            self.offered_addresses.send_replace(offer);
+        }
+        changed
+    }
+
+    fn ask_stun_now(&mut self) {
+        if let Some(client) = &mut self.stun {
+            client.next = Instant::now();
+        }
+    }
+
     async fn handle_command(&mut self, command: Command) {
         let now = Instant::now();
         match command {
@@ -310,10 +398,22 @@ impl Driver {
                 let mut machine =
                     PathMachine::new(self.path_config, self.local, id, key, first_sequence(), now);
                 machine.set_relay_connected(self.relay_connected, now);
-                self.peers.insert(id, Peer { machine, status });
+                machine.set_own_addresses(&self.offered_addresses.borrow(), now);
+                let peer = Peer {
+                    machine,
+                    status,
+                    membership: Membership::default(),
+                };
+                self.peers.insert(id, peer);
+            }
+            Command::RemovePeer(id, done) => {
+                self.peers.remove(&id);
+                let _ = done.send(());
             }
             Command::AddCandidate(id, address) => {
-                if let Some(peer) = self.peers.get_mut(&id) {
+                if let Some(peer) = self.peers.get_mut(&id)
+                    && !self.rules.excludes(address.ip())
+                {
                     peer.machine.add_candidate(address, now);
                 }
             }
@@ -342,7 +442,12 @@ impl Driver {
     fn handle_relay(&mut self, event: Event) {
         match event {
             Event::Datagram(source, packet) => self.handle_packet(source, Route::Relay, packet),
-            Event::Connected => self.set_relay_connected(true),
+            Event::Connected(address) => {
+                self.relay_address = Some(address);
+                self.update_offer();
+                self.ask_stun_now();
+                self.set_relay_connected(true);
+            }
             Event::Disconnected => self.set_relay_connected(false),
         }
     }
@@ -355,6 +460,9 @@ impl Driver {
     }
 
     fn handle_udp(&mut self, from: SocketAddr, packet: &[u8]) {
+        if self.rules.excludes(from.ip()) {
+            return;
+        }
         // Also checking the source means that a tunnel packet which happens to
         // contain the cookie is still delivered.
         if let Some(client) = self.stun.as_mut().filter(|client| client.server == from)
@@ -370,6 +478,7 @@ impl Driver {
                 client.next = Instant::now() + STUN_REFRESH;
                 self.public_address
                     .send_if_modified(|old| old.replace(mapped) != Some(mapped));
+                self.update_offer();
             }
             return;
         }
@@ -391,14 +500,21 @@ impl Driver {
         let Some(peer) = self.peers.get_mut(&sender) else {
             return;
         };
-        if probe::looks_like_probe(&packet) {
-            let _ = peer.machine.handle_probe(via, &packet, Instant::now());
+        let now = Instant::now();
+        if addresses::looks_like_address_list(&packet) {
+            let own = self.offered_addresses.borrow();
+            let usable = |address| self.rules.allow(address) && !own.contains(&address);
+            let _ = peer.machine.handle_addresses(via, &packet, usable, now);
+        } else if probe::looks_like_probe(&packet) {
+            let _ = peer.machine.handle_probe(via, &packet, now);
         } else {
-            let _ = self.deliver.try_send(Received {
+            let received = Received {
                 peer: sender,
                 payload: packet,
                 via,
-            });
+            };
+            let membership = Arc::downgrade(&peer.membership);
+            let _ = self.deliver.try_send((membership, received));
         }
     }
 }

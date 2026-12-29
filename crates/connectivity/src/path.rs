@@ -19,12 +19,20 @@ use std::{
 };
 
 use crate::{
+    addresses::AddressList,
     identity::PeerId,
     probe::{Kind, Probe, ProbeKey, Rejected, ReplayWindow, TransactionId},
 };
 
-/// Upper bound on addresses tried per peer.
+/// Upper bound on addresses tried per peer, not counting those that are only on
+/// the peer's list. The list is bounded by itself.
 const MAX_CANDIDATES: usize = 16;
+/// Limits how much probing a peer can aim at others by listing ever new
+/// addresses: this many at once, then one more per interval.
+const NEW_ADDRESS_BURST: u32 = 16;
+const NEW_ADDRESS_INTERVAL: Duration = Duration::from_secs(5);
+/// However often the peer's list changes, ours is not repeated faster.
+const LIST_REPLY_GAP: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Route {
@@ -92,6 +100,8 @@ pub struct PathConfig {
     pub promote_after: u32,
     /// A direct period at least this long clears that doubling.
     pub stable_after: Duration,
+    /// Repeat our address list this often, in case one was lost.
+    pub list_interval: Duration,
 }
 
 impl Default for PathConfig {
@@ -104,6 +114,7 @@ impl Default for PathConfig {
             direct_timeout: Duration::from_secs(2),
             promote_after: 5,
             stable_after: Duration::from_secs(60),
+            list_interval: Duration::from_secs(10),
         }
     }
 }
@@ -121,6 +132,8 @@ struct Candidate {
     fast_until: Instant,
     /// The peer proved, by a valid probe, that it uses this address.
     proven: bool,
+    /// Only known from the peer's list so far. Dropped when it leaves the list.
+    only_listed: bool,
     last_useful: Instant,
 }
 
@@ -135,6 +148,7 @@ impl Candidate {
             next_ping: now,
             fast_until: now + config.fast_window,
             proven: false,
+            only_listed: false,
             last_useful: now,
         }
     }
@@ -171,6 +185,15 @@ pub struct PathMachine {
     relay_connected: bool,
     next_sequence: u64,
     replay: ReplayWindow,
+    /// Where the peer can try us; `None` until the driver says.
+    own_addresses: Option<Vec<SocketAddr>>,
+    next_list: Instant,
+    last_list_sent: Option<Instant>,
+    /// The newest list from the peer, and its sequence number.
+    peer_addresses: Vec<SocketAddr>,
+    peer_list_sequence: u64,
+    /// The new-address allowance is used up to this moment.
+    new_addresses_paid_until: Instant,
     outgoing: VecDeque<(Route, Vec<u8>)>,
 }
 
@@ -198,6 +221,12 @@ impl PathMachine {
             relay_connected: false,
             next_sequence: first_sequence,
             replay: ReplayWindow::default(),
+            own_addresses: None,
+            next_list: now,
+            last_list_sent: None,
+            peer_addresses: Vec::new(),
+            peer_list_sequence: 0,
+            new_addresses_paid_until: now,
             outgoing: VecDeque::new(),
         }
     }
@@ -205,23 +234,36 @@ impl PathMachine {
     /// Adds an address worth trying. When full, the least recently useful one goes.
     pub fn add_candidate(&mut self, address: SocketAddr, now: Instant) {
         let route = Route::Direct(address);
-        if self.candidates.iter().any(|c| c.route == route) {
+        let known = self.candidates.iter().position(|c| c.route == route);
+        if known.is_some_and(|i| !self.candidates[i].only_listed) {
             return;
         }
-        if self.candidates.len() > MAX_CANDIDATES {
+        let known = known.map(|i| self.candidates.remove(i));
+        if self.candidates.iter().filter(|c| !c.only_listed).count() > MAX_CANDIDATES {
             let current = self.current;
             let evict = (1..self.candidates.len())
-                .filter(|&i| self.candidates[i].route != current)
+                .filter(|&i| !self.candidates[i].only_listed && self.candidates[i].route != current)
                 .min_by_key(|&i| self.candidates[i].last_useful)
                 .expect("at most one of many candidates is current");
             self.candidates.swap_remove(evict);
         }
-        self.candidates
-            .push(Candidate::new(route, now, &self.config));
+        let mut candidate = known.unwrap_or_else(|| Candidate::new(route, now, &self.config));
+        candidate.only_listed = false;
+        self.candidates.push(candidate);
+    }
+
+    /// Where the peer can try to reach us. Sent over the relay at once if it
+    /// changed, again whenever the relay connects, and at intervals.
+    pub fn set_own_addresses(&mut self, addresses: &[SocketAddr], now: Instant) {
+        if self.own_addresses.as_deref() != Some(addresses) {
+            self.own_addresses = Some(addresses.to_vec());
+            self.next_list = now;
+        }
     }
 
     pub fn set_relay_connected(&mut self, connected: bool, now: Instant) {
         self.relay_connected = connected;
+        self.next_list = now;
         let relay = &mut self.candidates[0];
         relay.rtt = None;
         relay.in_flight.clear();
@@ -275,6 +317,7 @@ impl PathMachine {
             })
             .flatten()
             .chain(self.direct_deadline())
+            .chain(self.list_deadline())
             .min()
             .expect("the relay candidate always exists")
     }
@@ -311,6 +354,73 @@ impl PathMachine {
             self.outgoing
                 .push_back((candidate.route, ping.seal(&self.key, &self.peer)));
         }
+        if self.list_deadline().is_some_and(|deadline| now >= deadline) {
+            self.next_list = now + self.config.list_interval;
+            self.last_list_sent = Some(now);
+            let list = AddressList {
+                sender: self.local,
+                sequence: self.next_sequence,
+                addresses: self.own_addresses.clone().unwrap_or_default(),
+            };
+            self.next_sequence += 1;
+            self.outgoing
+                .push_back((Route::Relay, list.seal(&self.key, &self.peer)));
+        }
+    }
+
+    fn list_deadline(&self) -> Option<Instant> {
+        (self.relay_connected && self.own_addresses.is_some()).then_some(self.next_list)
+    }
+
+    /// Takes the peer's address list. Listed addresses are only tried: the path
+    /// moves to one when it answers our pings, like any other. Those refused by
+    /// `usable` are skipped. A rejected list changes nothing.
+    pub fn handle_addresses(
+        &mut self,
+        from: Route,
+        packet: &[u8],
+        usable: impl Fn(SocketAddr) -> bool,
+        now: Instant,
+    ) -> Result<(), Rejected> {
+        if from != Route::Relay {
+            return Err(Rejected::WrongRoute);
+        }
+        let list = AddressList::open(packet, &self.key, &self.local, &self.peer)?;
+        // Unlike pings, only the newest list means anything.
+        if list.sequence <= self.peer_list_sequence {
+            return Err(Rejected::Replayed);
+        }
+        self.peer_list_sequence = list.sequence;
+        if list.addresses != self.peer_addresses {
+            // The peer started or moved, and may have missed our last list.
+            if let Some(sent) = self.last_list_sent {
+                self.next_list = min(self.next_list, sent + LIST_REPLY_GAP);
+            }
+            self.peer_addresses = list.addresses;
+        }
+
+        let addresses = &self.peer_addresses;
+        self.candidates.retain(|c| match c.route {
+            Route::Direct(address) if c.only_listed => addresses.contains(&address),
+            _ => true,
+        });
+        for &address in addresses {
+            let route = Route::Direct(address);
+            if !usable(address) || self.candidates.iter().any(|c| c.route == route) {
+                continue;
+            }
+            // Over the limit: a later repetition of the list tries again.
+            let paid_until = self.new_addresses_paid_until.max(now) + NEW_ADDRESS_INTERVAL;
+            if paid_until > now + NEW_ADDRESS_INTERVAL * NEW_ADDRESS_BURST {
+                break;
+            }
+            self.new_addresses_paid_until = paid_until;
+            self.candidates.push(Candidate {
+                only_listed: true,
+                ..Candidate::new(route, now, &self.config)
+            });
+        }
+        Ok(())
     }
 
     /// Takes a probe that arrived over `from`. Anything rejected leaves the
@@ -390,6 +500,10 @@ impl PathMachine {
                 self.reason = Reason::DirectProven { probes: streak };
                 self.direct_since = now;
             }
+        }
+        if let Route::Direct(address) = from {
+            // It answered, so keep it even if it leaves the peer's list.
+            self.add_candidate(address, now);
         }
         Ok(())
     }

@@ -1,12 +1,14 @@
 //! Finds a working path between two peers: direct UDP first, relay as fallback.
 //!
 //! Reading order: [`stun`] (what is my public address?), [`probe`] (is that
-//! really my peer answering?), [`path`] (which way should packets go?), then
-//! [`endpoint`], which connects those three to a real socket and a relay.
+//! really my peer answering?), [`addresses`] (where can my peer try me?),
+//! [`path`] (which way should packets go?), then [`endpoint`], which connects
+//! those four to a real socket and a relay.
 //!
 //! Payload is opaque: this crate neither encrypts nor authenticates it. The
 //! tunnel above must do both.
 
+pub mod addresses;
 pub mod endpoint;
 pub mod identity;
 pub mod path;
