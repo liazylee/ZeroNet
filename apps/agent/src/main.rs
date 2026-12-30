@@ -1,8 +1,7 @@
 //! `meshnet-agent keygen <folder> | check <config> | run <config> [--socket <place>]`
 
 use std::{
-    fs,
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -20,7 +19,7 @@ use meshnet_agent::{
 };
 use meshnet_connectivity::{ClientTls, Endpoint, EndpointConfig, PathConfig, RelayConfig};
 use meshnet_engine::{Config, Engine, Keys, PeerChanges};
-use meshnet_telemetry::{Listener, Location, printable, serve};
+use meshnet_telemetry::{Lines, Listener, Location, printable, serve};
 use tokio::sync::mpsc;
 
 const USAGE: &str = "usage:
@@ -48,7 +47,10 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error}");
+            // `eprintln!` would wait for whoever has stopped reading.
+            let errors = Lines::new(io::stderr());
+            errors.say(format!("error: {error}"));
+            errors.flush();
             ExitCode::FAILURE
         }
     }
@@ -156,13 +158,17 @@ fn summary(config: &Config) -> String {
     text
 }
 
+fn run(file: &Path, place: &Location) -> Result<(), String> {
+    let log = Lines::new(io::stdout());
+    let result = join(file, place, log.clone());
+    log.flush();
+    result
+}
+
 #[tokio::main]
-async fn run(file: &Path, place: &Location) -> Result<(), String> {
+async fn join(file: &Path, place: &Location, log: Lines) -> Result<(), String> {
     let started = Instant::now();
-    // Nobody may be reading what we print. That is no reason to stop.
-    let say = move |line: String| {
-        let _ = writeln!(io::stdout(), "{}", log_line(started.elapsed(), &line));
-    };
+    let say = move |line: String| log.say(log_line(started.elapsed(), &line));
     let Loaded {
         file,
         text,
@@ -193,10 +199,10 @@ async fn run(file: &Path, place: &Location) -> Result<(), String> {
     .map_err(|error| format!("cannot use udp {}: {error}", connection.listen))?;
     let listening = endpoint.local_address();
     // We keep it until everything is put back, so that the next agent waits for that.
-    let card = Arc::new(card::create(config.device(), say).await?);
-    let computer = ThisComputer::new(&config, endpoint.excluder(), say)
+    let card = Arc::new(card::create(config.device(), &say).await?);
+    let computer = ThisComputer::new(&config, endpoint.excluder(), &say)
         .map_err(|error| format!("cannot put back what a killed run left behind: {error}"))?;
-    let lans = lans::start(computer, config.clone(), lans::LOOK_EVERY, say).await?;
+    let lans = lans::start(computer, config.clone(), lans::LOOK_EVERY, say.clone()).await?;
     say(format!(
         "ready: {}; card {}, udp {listening}",
         summary(&config),
@@ -228,7 +234,7 @@ async fn run(file: &Path, place: &Location) -> Result<(), String> {
         config_changed: Box::new(lans.config_changed()),
         status,
     };
-    let (totals, result) = agent::run(parts, say, stop).await;
+    let (totals, result) = agent::run(parts, &say, stop).await;
     watcher.abort();
     if let Some(server) = server {
         server.abort();

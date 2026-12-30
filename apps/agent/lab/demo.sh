@@ -7,7 +7,8 @@
 #
 #   virtual network 10.77.0.0/24: laptop .2, server .3, guest .4
 #
-# usage: demo.sh          the main story, a cut and packet loss, side by side (about a minute)
+# usage: demo.sh          the main story, a cut, packet loss, and a log that nobody reads,
+#                         side by side (about a minute)
 #        demo.sh outage   everything unreachable for two minutes (three to five minutes)
 #        demo.sh speed    throughput of a release build, with and without TLS to the relay
 #                         (about a minute)
@@ -416,6 +417,39 @@ loss() {
     stop_agents laptop server
 }
 
+# Whoever reads its log may not be able to hold up an agent.
+held_up() {
+    make_internet held
+    both_allow ping
+    start_relay
+    start_agents server
+    # As after Ctrl-S in its terminal.
+    mkfifo "$dir/pipe"
+    exec 8<>"$dir/pipe" # so that it has a reader, who never reads
+    dd if=/dev/zero of="$dir/pipe" oflag=nonblock bs=4096 2>/dev/null || true
+    in_ns laptop "$agent" run "$dir/laptop/agent.toml" --socket "$dir/laptop/agent.sock" >"$dir/pipe" 2>&1 &
+    local job=$! begun
+    begun=$(uptime_ms)
+    until in_ns laptop ping -c 1 -W 0.2 10.77.0.3 >/dev/null 2>&1; do
+        at_most $(($(uptime_ms) - begun)) 10000 'ms without an answer to ping'
+    done
+    in_ns laptop ping -c 10 -i 0.2 -W 2 10.77.0.3 >"$dir/ping" || true
+    grep 'packets transmitted' "$dir/ping" | sed 's/^/ping: /'
+    grep -q ' 0% packet loss' "$dir/ping" || fail 'ping was disturbed'
+    signal TERM meshnet-agent laptop
+    ends_soon "$job"
+    stop_agents server
+}
+ends_soon() { # ends_soon JOB: an agent that was asked to stop
+    local begun
+    begun=$(uptime_ms)
+    while kill -0 "$1" 2>/dev/null; do
+        at_most $(($(uptime_ms) - begun)) 4000 'ms, and it still runs'
+        sleep 0.05
+    done
+    echo "asked to stop, it was gone within $(($(uptime_ms) - begun)) ms"
+}
+
 # -------------------------------------------------------------- the slow extras
 
 # outage NAME: with "busy", ping and a download keep trying all the while.
@@ -509,7 +543,7 @@ speed() {
 # ------------------------------------------------------------------------ main
 
 case "$mode" in
-    story) jobs_to_run=(story cut_direct loss) profile=debug ;;
+    story) jobs_to_run=(story cut_direct loss held_up) profile=debug ;;
     outage) jobs_to_run=('outage busy' 'outage idle') profile=debug ;;
     speed) jobs_to_run=(speed) profile=release ;;
     *) echo "usage: demo.sh [outage|speed]"; exit 2 ;;
@@ -524,6 +558,7 @@ declare -A titles=(
     [story]='Relay, direct, a greedy guest, and taking access away'
     [cut_direct]='Direct path cut for 8 seconds during a download'
     [loss]='5% packet loss during a download'
+    [held_up]='Nobody reads the log of the laptop'
     ['outage busy']='Nothing works for two minutes, while programs keep trying'
     ['outage idle']='Nothing works for two minutes, and nobody tries'
     [speed]='Throughput'
