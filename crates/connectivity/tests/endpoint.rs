@@ -2,7 +2,7 @@
 //! waits, the clock jumps to the next moment at which one has something to do.
 
 use std::{
-    net::SocketAddr,
+    net::{Ipv4Addr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -70,6 +70,8 @@ async fn the_public_address_is_forgotten_when_nobody_confirms_it_any_more() {
     let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = server.local_addr().unwrap();
     let outside = SocketAddr::from(([127, 0, 0, 9], 4000));
+    // As our own server on [::] once said it to everybody.
+    let old_form = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 9).to_ipv6_mapped(), 4000));
     let answers = Arc::new(AtomicBool::new(true));
     let answering = Arc::clone(&answers);
     tokio::spawn(async move {
@@ -81,7 +83,7 @@ async fn the_public_address_is_forgotten_when_nobody_confirms_it_any_more() {
             {
                 let answer = Message::BindingSuccess {
                     transaction,
-                    mapped: outside,
+                    mapped: old_form,
                 };
                 server.send_to(&answer.encode(), from).await.unwrap();
             }
