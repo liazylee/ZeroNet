@@ -7,7 +7,7 @@
 #
 #   virtual network 10.77.0.0/24: laptop .2, server .3, guest .4
 #
-# usage: demo.sh          the main story, a cut, packet loss, and a log that nobody reads,
+# usage: demo.sh          the main story, a cut, packet loss, and others that hold it up,
 #                         side by side (about a minute)
 #        demo.sh outage   everything unreachable for two minutes (three to five minutes)
 #        demo.sh speed    throughput of a release build, with and without TLS to the relay
@@ -417,13 +417,14 @@ loss() {
     stop_agents laptop server
 }
 
-# Whoever reads its log may not be able to hold up an agent.
+# Nobody else may be able to hold up an agent: not whoever reads its log, nor a name server.
 held_up() {
     make_internet held
     both_allow ping
     start_relay
     start_agents server
-    # As after Ctrl-S in its terminal.
+
+    echo '--- 1. Nobody reads the log of the laptop, as after Ctrl-S in its terminal'
     mkfifo "$dir/pipe"
     exec 8<>"$dir/pipe" # so that it has a reader, who never reads
     dd if=/dev/zero of="$dir/pipe" oflag=nonblock bs=4096 2>/dev/null || true
@@ -438,6 +439,26 @@ held_up() {
     grep -q ' 0% packet loss' "$dir/ping" || fail 'ping was disturbed'
     signal TERM meshnet-agent laptop
     ends_soon "$job"
+
+    echo '--- 2. The relay has a name, and the only name server does not answer'
+    sed -i 's/203.0.113.1:8080/relay.example:8080/' "$dir/guest/agent.toml"
+    echo 'nameserver 192.0.2.99' >"$dir/resolv.conf"
+    ip -n "$net-guest" neigh add 192.0.2.99 lladdr 02:00:00:00:00:99 dev ag5eth # nobody has this one
+    guest() { # guest LOG. What `ip netns exec` mounts is seen by nobody else.
+        in_ns guest sh -c 'mount --bind "$1" /etc/resolv.conf && exec "$2" run "$3"' - \
+            "$dir/resolv.conf" "$agent" "$dir/guest/agent.toml" >"$1" 2>&1
+    }
+    guest "$dir/guest.log" &
+    job=$!
+    wait_for 5 'ready:' "$dir/guest.log"
+    sleep 1 # so that it is certainly asking
+    signal TERM meshnet-agent guest
+    wait_for 5 'stopped' "$dir/guest.log"
+    guest "$dir/guest-2.log" & # the next one gets the card at once
+    wait_for 3 'ready:' "$dir/guest-2.log"
+    ends_soon "$job"
+    signal TERM meshnet-agent guest
+    wait_for 5 'stopped' "$dir/guest-2.log"
     stop_agents server
 }
 ends_soon() { # ends_soon JOB: an agent that was asked to stop
@@ -558,7 +579,7 @@ declare -A titles=(
     [story]='Relay, direct, a greedy guest, and taking access away'
     [cut_direct]='Direct path cut for 8 seconds during a download'
     [loss]='5% packet loss during a download'
-    [held_up]='Nobody reads the log of the laptop'
+    [held_up]='Nobody reads the log, and no name server answers'
     ['outage busy']='Nothing works for two minutes, while programs keep trying'
     ['outage idle']='Nothing works for two minutes, and nobody tries'
     [speed]='Throughput'

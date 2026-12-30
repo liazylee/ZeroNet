@@ -20,7 +20,7 @@ use meshnet_agent::{
 use meshnet_connectivity::{ClientTls, Endpoint, EndpointConfig, PathConfig, RelayConfig};
 use meshnet_engine::{Config, Engine, Keys, PeerChanges};
 use meshnet_telemetry::{Lines, Listener, Location, printable, serve};
-use tokio::sync::mpsc;
+use tokio::{runtime::Runtime, sync::mpsc};
 
 const USAGE: &str = "usage:
   meshnet-agent keygen <folder>    create this device's two secret keys
@@ -160,12 +160,16 @@ fn summary(config: &Config) -> String {
 
 fn run(file: &Path, place: &Location) -> Result<(), String> {
     let log = Lines::new(io::stdout());
-    let result = join(file, place, log.clone());
+    let runtime = Runtime::new().map_err(|error| format!("cannot start: {error}"))?;
+    let result = runtime.block_on(join(file, place, log.clone()));
+    // Everything is put back. Just dropping the runtime would wait for the name of the relay
+    // to be looked up, which takes long if no name server answers.
+    runtime.shutdown_background();
     log.flush();
     result
 }
 
-#[tokio::main]
+/// Whatever must be put back is put back when this returns, also after an error.
 async fn join(file: &Path, place: &Location, log: Lines) -> Result<(), String> {
     let started = Instant::now();
     let say = move |line: String| log.say(log_line(started.elapsed(), &line));
