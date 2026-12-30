@@ -174,7 +174,7 @@ impl Excluder {
 impl Endpoint {
     /// Must be called inside a Tokio runtime.
     pub async fn bind(config: EndpointConfig) -> io::Result<Self> {
-        let socket = UdpSocket::bind(config.bind).await?;
+        let socket = open_socket(config.bind).await?;
         let local_address = socket.local_addr()?;
         let (commands, command_queue) = mpsc::channel(QUEUE);
         let (deliver, received) = mpsc::channel(QUEUE);
@@ -337,6 +337,20 @@ impl Endpoint {
             .await
             .map_err(|_| SendError::Closed)
     }
+}
+
+async fn open_socket(address: SocketAddr) -> io::Result<UdpSocket> {
+    let socket = UdpSocket::bind(address).await?;
+    // Linux marks every packet "do not split", and counts on being told when one was too
+    // large. Many firewalls drop that message. Then the small probes prove a path on which
+    // every full packet is lost. Other systems, and WireGuard in Linux, let routers split.
+    // An IPv6 socket may carry IPv4 too. Packets of IPv6 itself are never split on the way.
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::net::sockopt::{Ipv4PathMtuDiscovery, set_ip_mtu_discover};
+        set_ip_mtu_discover(&socket, Ipv4PathMtuDiscovery::DONT)?;
+    }
+    Ok(socket)
 }
 
 /// By the runtime's clock, which a test can turn forward.
@@ -629,6 +643,22 @@ impl Driver {
             if self.deliver.try_send((membership, received)).is_err() {
                 self.drops.incoming.fetch_add(1, Relaxed);
             }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use rustix::net::sockopt::{Ipv4PathMtuDiscovery, ip_mtu_discover};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn packets_may_be_split_on_the_way() {
+        for bind in ["127.0.0.1:0", "[::1]:0", "[::]:0"] {
+            let socket = open_socket(bind.parse().unwrap()).await.unwrap();
+            let setting = ip_mtu_discover(&socket).unwrap();
+            assert_eq!(setting, Ipv4PathMtuDiscovery::DONT, "{bind}");
         }
     }
 }

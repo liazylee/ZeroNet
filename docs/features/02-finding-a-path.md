@@ -247,6 +247,7 @@ Expect 64 passes: 16 for formats and signatures, 26 for path logic, 10 for the r
 | No flapping: a path going 4 s up, 4 s down for 10 minutes caused 2 switches; 5% random loss for 10 minutes caused none after the first | Simulated network and clock, Windows and Linux |
 | A public address that the STUN server no longer confirms is forgotten after 60 to 90 seconds, and comes back with the next answer | Real sockets and a simulated clock, Linux |
 | A STUN server or a device that listens on `[::]` serves IPv4 too and calls those addresses by their plain names | Real sockets and a simulated clock, Linux |
+| Full packets pass a link of 1,300 bytes, also when a firewall drops the message "packet too big" | Linux lab, IPv4; before, all of them were lost there while small ones arrived |
 | STUN reads the official samples (RFC 5769) and survives damaged input | Tests, Windows and Linux |
 | Relay refuses unknown devices, false identities, forbidden pairs and oversized frames; a stalled device does not delay others | Tests over local connections, Windows and Linux |
 | A device that sends and never reads costs the relay little memory (125 MB of pings, less than 40 MB), and holds one connection, not several | Tests over local connections, Linux; before the repair it cost as much memory as it sent |
@@ -275,7 +276,8 @@ Expect 64 passes: 16 for formats and signatures, 26 for path logic, 10 for the r
 - The relay limits connections and frame size, but not bandwidth. Its list of pairs is fixed at start.
 - If the relay connection dies silently, we may need up to 30 seconds to notice.
 - Probing costs each side roughly 470 bytes per second per direct peer, about 40 MB a day. Too much for phones or large networks.
-- IPv6 paths are untested. A device that listens on `[::]` can be reached by IPv4 on Linux, but it does not offer its IPv4 addresses to its peers, nor try those on their lists. Use `0.0.0.0` for IPv4.
+- **An IPv6 path with a link smaller than 1,360 bytes loses every full packet if a firewall drops the message "packet too big".** The small probes still get through, so the path counts as good. IPv6 routers never split a packet. For IPv4 we let them do that.
+- IPv6 paths are otherwise untested. A device that listens on `[::]` can be reached by IPv4 on Linux, but it does not offer its IPv4 addresses to its peers, nor try those on their lists. Use `0.0.0.0` for IPv4.
 - After a device restarted with its clock set back, someone who recorded its earlier pings can play them once more. That can push the path back to the relay for some seconds, not move it anywhere else. If the clocks of *both* devices were set back, the [tunnel](04-engine.md#a-clock-that-was-set-back) has a harder time.
 
 ## Where is the code?
