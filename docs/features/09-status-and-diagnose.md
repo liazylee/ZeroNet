@@ -316,7 +316,7 @@ cargo test -p meshnet-telemetry -p meshnet-cli -p meshnet-agent
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-local-status /root/.cargo/bin/cargo test -p meshnet-telemetry -p meshnet-cli -p meshnet-agent
 ```
 
-Expect 58 passes on Windows and 59 on Linux. Two are only about what Windows lacks, three only about socket files on Linux. On a Mac nobody has run them yet; we expect 60, as it has the socket files but cannot be a gateway.
+Expect 60 passes on Windows and 61 on Linux. Two are only about what Windows lacks, three only about socket files on Linux. On a Mac nobody has run them yet; we expect 62, as it has the socket files but cannot be a gateway.
 
 ## 5. What works, what doesn't, what is unproven
 
@@ -334,7 +334,7 @@ Expect 58 passes on Windows and 59 on Linux. Two are only about what Windows lac
 | A clash is reported within five seconds, once, and so is its end | Linux lab, confirmed by the kernel's routing table; also in memory on both systems |
 | `diagnose` says why there is no relay, and never shows a stranger's fingerprint | Linux lab: a relay that stopped, and one with another certificate |
 | `status` says whether the way to a network behind a gateway is open, on both sides, and if not, why | Linux lab: own network first, another firewall, a pulled cable; more cases in memory on both systems |
-| No name or message can control the terminal or add a line | Tests on both systems, for `meshnet` with the real program |
+| No name, message or senseless answer can control the terminal or add a line | Tests on both systems, for `meshnet` with the real program |
 | No key is in the document | In memory on both systems, all keys of two devices searched |
 | No false alarm on an idle connection | Linux lab, five minutes |
 
@@ -345,6 +345,9 @@ Expect 58 passes on Windows and 59 on Linux. Two are only about what Windows lac
 - **It does not say who was refused**, or which rule was missing. The numbers are for all peers together.
 - **Only IPv4 networks are compared**, and only what is in this computer's routing tables. A clash on the server's side is seen only by the server.
 - **On Windows, a crowd that never stops asking can delay you.** Pipes have no waiting line. Traffic is not affected.
+- **With very many devices, one hostile user of this computer can keep others from asking.** With 700 devices the document is too large for the system's buffers, so clients that never read hold all 32 places. Then `meshnet` gives up after five seconds. Traffic is not affected.
+- **A deleted socket is not noticed.** Only root can delete it at the usual place. If that happens, `meshnet` says that the agent is not running although it is. Restart the agent.
+- **`--socket` belongs in a folder that nobody else can change.** Otherwise its owner could swap the new socket for a link, and the agent would open the file behind it to all users. The usual place is safe.
 
 **Unproven:**
 

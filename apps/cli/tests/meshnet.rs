@@ -149,3 +149,19 @@ async fn no_name_can_control_the_terminal_or_add_a_line() {
         status
     );
 }
+
+/// Whoever answers at a place that the user names could answer anything.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_makes_no_sense_cannot_control_the_terminal_either() {
+    let nonsense = r#""not_connected\u001b[2J\n""#;
+    let document = healthy().to_json().replacen(r#""connected""#, nonsense, 1);
+    assert!(document.contains(nonsense));
+    let (place, server) = answer(document);
+    let (output, text) = meshnet(&["status"], &place);
+    server.abort();
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert_eq!((output.status.code(), text.as_str()), (Some(1), ""));
+    assert!(error.contains(r"\u{1b}[2J"), "{error:?}");
+    let line = error.trim_end();
+    assert!(!line.contains(char::is_control), "{error:?}");
+}
