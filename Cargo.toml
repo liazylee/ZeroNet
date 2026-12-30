@@ -9,6 +9,7 @@ members = [
     "crates/telemetry",
     "apps/relay",
     "apps/agent",
+    "apps/cli",
 ]
 
 [workspace.package]
