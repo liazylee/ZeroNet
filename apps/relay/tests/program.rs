@@ -8,11 +8,13 @@ use std::{
     net::{SocketAddr, TcpStream},
     path::Path,
     process::{Child, ChildStdout, Command, Stdio},
+    sync::mpsc,
     thread::sleep,
     time::{Duration, Instant},
 };
 
-use common::{Folder, people};
+use common::{Folder, NAME, login, people, send};
+use meshnet_connectivity::Identity;
 use meshnet_tls::{CERTIFICATE_FILE, Certificate, ClientTls, Connector, KEY_FILE};
 
 /// What a device says first. A relay without TLS answers it.
@@ -132,25 +134,98 @@ async fn it_follows_certificate_changes_after_its_output_is_closed() {
     assert!(program.0.try_wait().unwrap().is_none(), "it stopped");
 }
 
+/// Reads what the relay prints, so that a test can wait for a line, or for none.
+fn lines_of(output: BufReader<ChildStdout>) -> mpsc::Receiver<String> {
+    let (line, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut output = output.lines().map_while(Result::ok);
+        output.try_for_each(|text| line.send(text))
+    });
+    lines
+}
+
+/// Everything up to the first line with `text` in it.
+fn read_until(lines: &mpsc::Receiver<String>, text: &str) -> Vec<String> {
+    let mut read = Vec::new();
+    while !read.last().is_some_and(|line: &String| line.contains(text)) {
+        let line = lines.recv_timeout(Duration::from_secs(20));
+        read.push(line.unwrap_or_else(|_| panic!("no {text:?} after {read:#?}")));
+    }
+    read
+}
+
+#[tokio::test]
+async fn its_report_names_only_what_changed() {
+    let [alice, bob, carol, dave] = people();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_meshnet-relay"));
+    for (one, other) in [(&alice, &bob), (&carol, &dave)] {
+        command.args(["--allow", &format!("{}:{}", one.id(), other.id())]);
+    }
+    let mut program = start_with(&mut command, &["--no-tls", "--name", NAME]);
+    let (address, output) = running(&mut program);
+    let lines = lines_of(output);
+    let way = |from: &Identity, to: &Identity| format!("{:?} -> {:?}: ", from.id(), to.id());
+
+    let mut a = login(address, &alice, NAME).await.unwrap();
+    let _b = login(address, &bob, NAME).await.unwrap();
+    let mut c = login(address, &carol, NAME).await.unwrap();
+    send(&mut a, &bob, b"hello").await;
+    let mut read = read_until(
+        &lines,
+        &(way(&alice, &bob) + "1 frames, 5 bytes, 0 dropped"),
+    );
+    send(&mut a, &bob, b"again").await;
+    // The number is a total, so this one line says everything about its pair.
+    read.extend(read_until(
+        &lines,
+        &(way(&alice, &bob) + "2 frames, 10 bytes, 0 dropped"),
+    ));
+    send(&mut c, &dave, b"anybody?").await;
+    let last = read_until(
+        &lines,
+        &(way(&carol, &dave) + "0 frames, 0 bytes, 1 dropped"),
+    );
+    assert!(
+        last.len() == 2 && last[0].starts_with("3 connected, "),
+        "one line about the relay, one about Carol: {last:#?}"
+    );
+    read.extend(last);
+    for (from, to, times) in [(&alice, &bob, 2), (&bob, &alice, 0), (&dave, &carol, 0)] {
+        let named = read.iter().filter(|line| line.contains(&way(from, to)));
+        assert_eq!(named.count(), times, "{}{read:#?}", way(from, to));
+    }
+
+    // Now nothing happens any more.
+    let more = lines.recv_timeout(Duration::from_secs(5));
+    assert!(more.is_err(), "{more:?}");
+}
+
 /// Ctrl-S in a terminal, or a stalled program at the other end of a pipe. A small server may
 /// have one processor, and then a single task that waits holds up all others.
-#[test]
-fn it_serves_everybody_while_nobody_reads_its_output() {
-    // Its report on so many pairs is more than a pipe holds. On Windows a pipe holds less,
+#[tokio::test]
+async fn it_serves_everybody_while_nobody_reads_its_output() {
+    // A report on so many devices is more than a pipe holds. On Windows a pipe holds less,
     // and so does a command line.
-    const PAIRS: usize = if cfg!(windows) { 100 } else { 1500 };
+    const OTHERS: usize = if cfg!(windows) { 100 } else { 1500 };
+    let [hub] = people();
+    let others: [_; OTHERS] = people();
     let mut command = Command::new(env!("CARGO_BIN_EXE_meshnet-relay"));
     command.env("TOKIO_WORKER_THREADS", "1");
-    for _ in 0..PAIRS {
-        let [one, other] = people().map(|identity| identity.id());
-        command.args(["--allow", &format!("{one}:{other}")]);
+    for other in &others {
+        command.args(["--allow", &format!("{}:{}", hub.id(), other.id())]);
     }
-    let mut program = start_with(&mut command, &["--no-tls"]);
+    let mut program = start_with(&mut command, &["--no-tls", "--name", NAME]);
     let (address, output) = running(&mut program);
 
-    // The report comes after two seconds.
+    // Time for four reports, and each has something to say about everybody.
+    let mut client = login(address, &hub, NAME).await.unwrap();
     let begin = Instant::now();
-    while begin.elapsed() < Duration::from_secs(4) {
+    let mut rounds = 0;
+    while begin.elapsed() < Duration::from_millis(8_500) {
+        for other in &others {
+            send(&mut client, other, b"are you there?").await;
+        }
+        rounds += 1;
         let mut tcp = TcpStream::connect(address).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         tcp.write_all(REQUEST).unwrap();
@@ -160,12 +235,18 @@ fn it_serves_everybody_while_nobody_reads_its_output() {
         sleep(Duration::from_millis(100));
     }
 
-    // Whoever reads again has missed nothing.
-    let lines = output.lines().map(Result::unwrap);
-    let counted = lines
-        .filter(|line| line.contains(" frames, "))
-        .take(2 * PAIRS);
-    assert_eq!(counted.count(), 2 * PAIRS);
+    // Whoever reads again learns the present totals. The reports of the meantime did not wait
+    // for that in the memory: one was on its way, one follows, and one more may lie between.
+    let last = others.last().unwrap().id();
+    let read = read_until(
+        &lines_of(output),
+        &format!("{last:?}: 0 frames, 0 bytes, {rounds} "),
+    );
+    let reports = read.iter().filter(|line| line.contains(" connected, "));
+    assert!(reports.count() <= 3, "they were all kept");
+    let present = format!(" 0 frames, 0 bytes, {rounds} dropped");
+    let complete = read.iter().filter(|line| line.ends_with(&present));
+    assert_eq!(complete.count(), OTHERS);
 }
 
 /// Linux lets a program have 1,024 files and connections open, unless told otherwise. If the

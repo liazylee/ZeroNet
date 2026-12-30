@@ -107,6 +107,15 @@ The relay may be given by name, and a name may have several addresses. A device 
 
 A device has one connection. If it logs in again, for example because it lost its network, the older connection ends at once. The relay takes 1,000 connections at a time and hangs up on the next one, so that it does not wait in vain. For that, **the system's limit of open files must be higher than the limit of connections**. On Linux it is usually 1,024, which is enough. (`ulimit -n` shows it.) With a lower one, newcomers get no answer until others leave.
 
+Every two seconds the relay prints what has changed: how many devices are connected, and a line for each direction in which something was sent. The numbers are totals since the start, so the last line about a direction says everything about it:
+
+```text
+2 connected, 0 logins refused, 0 frames refused
+  7b7932b8 -> 55afa5bb: 158 frames, 1918 bytes, 0 dropped
+```
+
+If nothing changed, it prints nothing. If nobody reads, the next report waits, and then covers the whole time.
+
 ## What did we choose, and what did we reject?
 
 Our own small STUN client, path logic and relay, instead of a complete ICE library, TURN or iroh. See [decision 0002](../../records/decisions/0002-path-finding-and-relay.md). Choices made while building:
@@ -221,7 +230,7 @@ The tests, on Linux or Windows:
 cargo test -p meshnet-connectivity -p meshnet-relay
 ```
 
-Expect 78 passes on Linux: 21 for formats, signatures and the real socket, 31 for path logic, 12 for the relay and the whole thing together, 14 for its [TLS](08-relay-tls.md) and its program. Six of them are only for Linux, so on Windows we expect 72.
+Expect 79 passes on Linux: 21 for formats, signatures and the real socket, 31 for path logic, 12 for the relay and the whole thing together, 15 for its [TLS](08-relay-tls.md) and its program. Six of them are only for Linux, so on Windows we expect 73.
 
 ### Two traps we fell into
 
@@ -273,6 +282,7 @@ Expect 78 passes on Linux: 21 for formats, signatures and the real socket, 31 fo
 - **The limit on new addresses covers lists, not pings.** A bad peer that can fake its sending address can make us send up to 55 small packets to that address, over three minutes, for one packet of its own. We keep at most 16 such addresses, so it cannot have many at the same time.
 - After a device restarts, someone in the middle can replay an old genuine list to it, until the next real one arrives. That costs a few pings.
 - Strangers can use up the relay's 1,000 connection slots for up to 5 seconds at a time, because a slot is taken before login. A public relay also needs a limit per address.
+- **The relay's log grows with every pair that is connected**, even when nobody uses the network, because the probes count as well: about 100 MB a day for 40 such pairs. Pairs that are not connected cost next to nothing. If you keep the log, let something such as `logrotate` limit it.
 - The relay limits connections and frame size, but not bandwidth. Its list of pairs is fixed at start.
 - If the relay connection dies silently, we may need up to 30 seconds to notice.
 - Probing costs each side roughly 470 bytes per second per direct peer, about 40 MB a day. Too much for phones or large networks.

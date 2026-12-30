@@ -136,11 +136,11 @@ direct() { # direct works | is cut | loses PERCENT
     in_ns net nft "table inet ag5cut { chain forward { type filter hook forward priority filter; $rule; }; }"
 }
 # Bytes of UDP that crossed the internet from router to router, and of data the relay
-# says it carried. The relay reports every two seconds.
+# says it carried. Every two seconds the relay reports the new totals of what has changed.
 direct_bytes() { in_ns net nft list counter inet ag5count direct | awk '/bytes/ {print $4}'; }
 relay_bytes() {
     sleep 2.2
-    awk '/ connected, / {sum = 0} / -> / {sum += $6} END {print sum + 0}' "$dir/relay.log"
+    awk '/ -> / {sum += $6 - last[$1 $3]; last[$1 $3] = $6} END {print sum + 0}' "$dir/relay.log"
 }
 
 make_internet() { # make_internet NAME

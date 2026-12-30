@@ -1,15 +1,20 @@
 //! `meshnet-relay --tls FOLDER --listen ADDR --stun ADDR --name NAME --allow ID:ID ...`
 //!
 //! Runs the relay and a STUN server, the two services a device needs on the
-//! public internet. Prints traffic totals whenever they change.
+//! public internet. Prints the traffic totals of each pair whose totals have changed.
 
 use std::{
-    error::Error, io, net::SocketAddr, path::Path, process::ExitCode, sync::LazyLock,
+    error::Error,
+    io::{self, Write},
+    net::SocketAddr,
+    path::Path,
+    process::ExitCode,
+    sync::LazyLock,
     time::Duration,
 };
 
 use meshnet_connectivity::{PeerId, stun};
-use meshnet_relay::{Config, Relay};
+use meshnet_relay::{Config, Relay, Traffic};
 use meshnet_telemetry::Lines;
 use meshnet_tls::{Acceptor, Certificate, Fingerprint, LOOK_EVERY};
 use tokio::net::{TcpListener, UdpSocket};
@@ -114,8 +119,9 @@ async fn run(arguments: Vec<String>) -> Result<(), Box<dyn Error>> {
     relay.serve(listener, acceptor).await
 }
 
-/// Once the relay runs, everything goes this way. Whoever reads it may stop reading, or be
-/// gone. `println!` would wait or panic then, and the relay would stop for everybody.
+/// Once the relay runs, everything but [`report`] goes this way. Whoever reads it may stop
+/// reading, or be gone. `println!` would wait or panic then, and the relay would stop for
+/// everybody.
 fn say(line: String) {
     static OUTPUT: LazyLock<Lines> = LazyLock::new(|| Lines::new(io::stdout()));
     OUTPUT.say(line);
@@ -158,26 +164,41 @@ fn announce(
     }
 }
 
+/// Every two seconds, says what has changed since it last did. The numbers are totals, so the
+/// last line about a pair says everything about it.
 async fn report(relay: Relay, pairs: Vec<(PeerId, PeerId)>) {
-    let mut last = String::new();
+    let ways = pairs.iter().flat_map(|&(a, b)| [(a, b), (b, a)]);
+    let mut said: Vec<_> = ways.map(|way| (way, Traffic::default())).collect();
+    let mut said_of_all = (0, 0, 0);
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let mut report = format!(
-            "{} connected, {} logins refused, {} frames refused",
+        let of_all = (
             relay.connected(),
             relay.refused_logins(),
-            relay.refused_frames()
+            relay.refused_frames(),
         );
-        for (from, to) in pairs.iter().flat_map(|&(a, b)| [(a, b), (b, a)]) {
-            let traffic = relay.traffic(from, to).unwrap_or_default();
-            report += &format!(
-                "\n  {from:?} -> {to:?}: {} frames, {} bytes, {} dropped",
-                traffic.frames, traffic.bytes, traffic.dropped
-            );
+        let mut news = String::new();
+        for ((from, to), said) in &mut said {
+            let traffic = relay.traffic(*from, *to).unwrap_or_default();
+            if traffic != *said {
+                *said = traffic;
+                news += &format!(
+                    "  {from:?} -> {to:?}: {} frames, {} bytes, {} dropped\n",
+                    traffic.frames, traffic.bytes, traffic.dropped
+                );
+            }
         }
-        if report != last {
-            say(report.clone());
-            last = report;
+        if news.is_empty() && of_all == said_of_all {
+            continue;
         }
+        said_of_all = of_all;
+        let (connected, logins, frames) = of_all;
+        let report = format!(
+            "{connected} connected, {logins} logins refused, {frames} frames refused\n{news}"
+        );
+        // A report can be long, so there is never more than one. Until somebody reads it, the
+        // next has to wait, on a thread that is there for waiting.
+        let write = move || io::stdout().write_all(report.as_bytes());
+        let _ = tokio::task::spawn_blocking(write).await;
     }
 }
