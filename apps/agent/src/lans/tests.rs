@@ -126,6 +126,7 @@ fn lookout(fake: &Fake, config: Config) -> Lookout<Fake, impl Fn(String) + use<>
         routes: BTreeSet::new(),
         excluded: BTreeSet::new(),
         said: BTreeMap::new(),
+        found: watch::channel(Found::default()).0,
     }
 }
 
@@ -334,6 +335,99 @@ fn problems_are_said_once_and_tried_again() {
             "no other firewall stops what we forward any more",
         ]
     );
+}
+
+/// Even if nobody publishes anything.
+#[test]
+fn a_clash_with_the_virtual_network_is_said_once_and_so_is_its_end() {
+    let fake = Fake::default();
+    fake.is_in(&[HOME]);
+    let mut lookout = lookout(&fake, config(&[], &[]));
+    let found = lookout.found.subscribe();
+    let clashes = || found.borrow().clashes.clone();
+    assert_eq!(clashes(), None, "nobody has looked yet");
+    lookout.look().unwrap();
+    assert_eq!(clashes(), Some(Vec::new()));
+
+    fake.is_in(&[HOME, ("10.77.0.0/24", "wlan1", true)]);
+    for _ in 0..2 {
+        lookout.look().unwrap();
+        assert_eq!(clashes().unwrap().len(), 1);
+    }
+    let said = fake.said();
+    let [line] = &said[..] else {
+        panic!("{said:?}")
+    };
+    let start = "address clash: 10.77.0.0/24 on card wlan1 has the same addresses";
+    assert!(line.starts_with(start), "{line}");
+
+    // Not knowing is not the same as "no clash", and not the same as "over".
+    fake.with(|state| state.fails = Some("networks"));
+    lookout.look().unwrap();
+    assert_eq!(clashes(), None);
+    fake.with(|state| state.fails = None);
+    fake.is_in(&[HOME]);
+    lookout.look().unwrap();
+    assert_eq!(clashes(), Some(Vec::new()));
+    assert_eq!(
+        fake.said(),
+        [
+            "cannot find out which networks this computer is in: no",
+            "address clash with 10.77.0.0/24 on card wlan1 is over",
+        ]
+    );
+}
+
+#[test]
+fn whoever_asks_learns_which_way_is_open_and_why_another_is_not() {
+    let fake = Fake::default();
+    let (theirs, hidden) = ("192.168.10.0/24", "192.168.1.128/25");
+    let (own, elsewhere) = ("172.16.5.0/24", "172.16.9.0/24");
+    let config = config(&[own, elsewhere], &[theirs, hidden]);
+    let mut lookout = lookout(&fake, config);
+    let found = lookout.found.subscribe();
+    let lans = || {
+        let lans = found.borrow().lans.clone();
+        let line = |lan: &telemetry::Lan| format!("{}: {lan}", lan.network);
+        lans.iter().map(line).collect::<Vec<_>>()
+    };
+    fake.is_in(&[HOME, (own, "eth0", true)]);
+    lookout.look().unwrap();
+    let mut expected = [
+        "192.168.1.128/25: not reached through gate, because this computer is itself in 192.168.1.0/24",
+        "192.168.10.0/24: reached through gate",
+        "172.16.5.0/24: published by this device",
+        "172.16.9.0/24: NOT published by this device: this computer is not in that network right now",
+    ];
+    assert_eq!(lans(), expected);
+
+    // The kernel would forward, but the packets do not get past somebody else's firewall.
+    fake.with(|state| {
+        state.blockers = vec![Blocker {
+            family: "ip".into(),
+            table: "filter".into(),
+            chain: "FORWARD".into(),
+            owner: Owner::Ufw,
+        }];
+    });
+    lookout.look().unwrap();
+    expected[2] = "172.16.5.0/24: NOT published by this device: ufw (table ip filter, chain FORWARD) drops everything we forward. The agent's log has the commands that let it through";
+    assert_eq!(lans(), expected);
+
+    fake.with(|state| state.fails = Some("forward"));
+    lookout.look().unwrap_err();
+    expected[2] = "172.16.5.0/24: NOT published by this device: cannot forward into the published networks: no";
+    assert_eq!(lans(), expected);
+
+    fake.with(|state| {
+        state.fails = Some("add");
+        state.blockers.clear();
+        state.routes.clear();
+    });
+    lookout.look().unwrap();
+    expected[1] = "192.168.10.0/24: NOT reached through gate: cannot add the route: no";
+    expected[2] = "172.16.5.0/24: published by this device";
+    assert_eq!(lans(), expected);
 }
 
 #[tokio::test]

@@ -17,12 +17,15 @@ use meshnet_agent::{
     agent::{Failure, Parts, run},
     card::Card,
     config_file::{Reload, watch},
+    lans::Found,
     report::Totals,
+    status::{Publisher, Sources},
 };
 use meshnet_connectivity::{Endpoint, EndpointConfig, PathConfig};
 use meshnet_engine::{Config, Engine};
+use meshnet_telemetry::{Clash, Document, Overlap, Path, Session, Status};
 use tokio::{
-    sync::{Mutex, mpsc, oneshot},
+    sync::{Mutex, mpsc, oneshot, watch as latest},
     task::JoinHandle,
     time::timeout,
 };
@@ -105,6 +108,13 @@ impl Ready {
             incoming,
         });
         let card_in_use = Arc::downgrade(&card);
+        let (networks, found) = latest::channel(Found::default());
+        let (publisher, status) = Publisher::new(Sources {
+            started: Instant::now(),
+            listening: address,
+            public_address: endpoint.public_address(),
+            networks: found,
+        });
         let parts = Parts {
             card,
             engine,
@@ -112,6 +122,7 @@ impl Ready {
             endpoint,
             reloads: reload_queue,
             config_changed: Box::new(move |config| drop(tell.send(config.clone()))),
+            status: publisher,
         };
         let task = tokio::spawn(run(parts, move |line| drop(say.send(line)), async move {
             drop(stopped.await)
@@ -127,6 +138,8 @@ impl Ready {
             stop,
             task,
             card_in_use,
+            networks,
+            status,
         }
     }
 }
@@ -143,6 +156,8 @@ struct Running {
     stop: oneshot::Sender<()>,
     task: JoinHandle<(Totals, Result<(), Failure>)>,
     card_in_use: Weak<FakeCard>,
+    networks: latest::Sender<Found>,
+    status: latest::Receiver<Option<Document>>,
 }
 
 impl Running {
@@ -170,6 +185,20 @@ impl Running {
         };
         let found = timeout(PATIENCE, search).await;
         assert!(found.is_ok(), "never said {text:?}, only {heard:?}");
+    }
+
+    /// Waits until the agent says something about itself that fits.
+    async fn status(&mut self, fits: impl Fn(&Status) -> bool) -> Status {
+        let read =
+            |document: &Option<Document>| Status::from_json(document.as_ref()?).ok().filter(&fits);
+        let search = async {
+            let document = self.status.wait_for(|text| read(text).is_some()).await;
+            read(&document.unwrap()).unwrap()
+        };
+        match timeout(PATIENCE, search).await {
+            Ok(status) => status,
+            Err(_) => panic!("never fitted: {}", self.status.borrow().as_ref().unwrap()),
+        }
     }
 
     async fn stop(self) -> Totals {
@@ -447,4 +476,76 @@ async fn stopping_lets_go_of_the_card_and_the_port() {
     let error = result.unwrap_err().to_string();
     assert_eq!(error, "the virtual card stopped working: unplugged");
     assert_eq!(card.strong_count(), 0);
+}
+
+#[tokio::test]
+async fn the_status_says_what_the_agent_does() {
+    let (mut a, mut b) = pair(&[("a", "b", "ping")], RULES).await;
+    let (ad, bd) = (a.device.clone(), b.device.clone());
+    a.send(&ping(&ad, &bd, 1)).await;
+    b.next().await;
+    a.send(&tcp(&ad, &bd, 80)).await;
+
+    let status = a
+        .status(|status| status.packets.outgoing.refused == 1 && status.peers[0].path.is_some())
+        .await;
+    assert_eq!(status.device.name, ad.name.into());
+    assert_eq!(
+        (status.device.address, status.device.listen),
+        (ad.ip, a.address)
+    );
+    assert_eq!(status.packets.outgoing.passed, 1);
+    assert_eq!((status.relay, status.clashes), (None, None));
+    let [peer] = &status.peers[..] else {
+        panic!("{:?}", status.peers)
+    };
+    assert_eq!((&peer.name, peer.address), (&bd.name.into(), bd.ip));
+    assert_eq!(peer.path, Some(Path::Direct { address: b.address }));
+    assert!(peer.is_answering() && peer.round_trip_ms.is_some());
+    assert!(matches!(peer.session, Session::Ready { .. }));
+    assert_eq!((peer.sent.packets, peer.sent.bytes), (1, 28));
+
+    // Trouble from outside the loop shows up as well.
+    let clash = Clash {
+        network: "10.77.0.0/24".into(),
+        interface: None,
+        overlap: Overlap::Same,
+    };
+    a.networks.send_replace(Found {
+        clashes: Some(vec![clash.clone()]),
+        lans: Vec::new(),
+    });
+    a.reloads.send(Err("secret detail".into())).await.unwrap();
+    let status = a.status(|status| status.agent.config_refused).await;
+    assert_eq!(status.clashes, Some(vec![clash]));
+    assert!(
+        !status.to_json().contains("secret detail"),
+        "only in the log"
+    );
+
+    let good = config(&ad, &[], &[]).parse().unwrap();
+    a.reloads.send(Ok(good)).await.unwrap();
+    let status = a.status(|status| status.peers.is_empty()).await;
+    assert!(!status.agent.config_refused);
+    a.stop().await;
+    b.stop().await;
+}
+
+/// The document is readable by every user of the computer.
+#[tokio::test]
+async fn the_status_holds_no_keys() {
+    let (mut a, b) = pair(RULES, RULES).await;
+    let document = a.status(|status| !status.peers.is_empty()).await.to_json();
+    for device in [&a.device, &b.device] {
+        for key in [
+            device.tunnel.expose_base64().to_string(),
+            device.tunnel.public_key().to_string(),
+            meshnet_engine::PeerId(device.path.to_bytes()).to_string(),
+            device.path_id().to_string(),
+        ] {
+            assert!(!document.contains(&key), "{document}");
+        }
+    }
+    a.stop().await;
+    b.stop().await;
 }

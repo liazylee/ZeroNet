@@ -908,9 +908,18 @@ dependencies = [
  "meshnet-engine",
  "meshnet-gateway",
  "meshnet-ipam",
+ "meshnet-telemetry",
  "route_manager",
  "tokio",
  "tun-rs",
+]
+
+[[package]]
+name = "meshnet-cli"
+version = "0.1.0"
+dependencies = [
+ "meshnet-telemetry",
+ "tokio",
 ]
 
 [[package]]
@@ -973,6 +982,15 @@ dependencies = [
  "meshnet-tls",
  "tokio",
  "tokio-tungstenite",
+]
+
+[[package]]
+name = "meshnet-telemetry"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

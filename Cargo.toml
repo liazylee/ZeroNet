@@ -7,9 +7,11 @@ members = [
     "crates/ipam",
     "crates/policy",
     "crates/engine",
+    "crates/telemetry",
     "crates/gateway",
     "apps/relay",
     "apps/agent",
+    "apps/cli",
 ]
 
 [workspace.package]

@@ -258,7 +258,7 @@ cargo test -p meshnet-agent
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-gateway /root/.cargo/bin/cargo test -p meshnet-gateway -p meshnet-engine -p meshnet-agent
 ```
 
-On Windows expect 20 passes (6 and 14), then 13 (12 and 1), then 25 (18, 6 and 1). The last line runs the same in the lab, together with all other tests of the engine. The agent has 23 there: two are only about Windows.
+On Windows expect 20 passes (6 and 14), then 13 (12 and 1), then 33 (24, 8 and 1). The last line runs the same in the lab, together with all other tests of the engine. The agent has 31 there: two are only about Windows.
 
 ## 5. Your own gateway
 
@@ -296,6 +296,8 @@ service = "tcp/443"
 ```
 
 Publish as little as you need: `publishes = ["192.168.10.50/32"]` is allowed, and clashes with fewer networks elsewhere.
+
+While the agent runs, `meshnet status` shows for each network whether [the way is open](09-status-and-diagnose.md), on the gateway and on the visitor. The table below is about the log.
 
 `meshnet-agent check` finds mistakes. Run on a computer that is not in that network, it says:
 

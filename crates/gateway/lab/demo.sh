@@ -233,7 +233,7 @@ start_relay() {
 start_agents() {
     local device
     for device in "$@"; do
-        in_ns "$device" "$agent" run "$dir/$device/agent.toml" >"$dir/$device.log" 2>&1 &
+        in_ns "$device" "$agent" run "$dir/$device/agent.toml" --socket "$dir/$device/agent.sock" >"$dir/$device.log" 2>&1 &
     done
     for device in "$@"; do hears 5 "$device" 'ready:'; done
 }
@@ -525,7 +525,7 @@ killed() {
     within 5 gone gateway
     as_before gateway || fail 'not as before'
     echo 'it stopped, and everything is as before'
-    in_ns gateway nohup "$agent" run "$dir/gateway/agent.toml" >"$dir/gateway.log" 2>&1 &
+    in_ns gateway nohup "$agent" run "$dir/gateway/agent.toml" --socket "$dir/gateway/agent.sock" >"$dir/gateway.log" 2>&1 &
     hears 5 gateway 'ready:'
     signal HUP meshnet-agent gateway
     within 30 ask laptop 192.168.10.50 8000 hello
@@ -593,11 +593,17 @@ guard_is_gone() {
 # begin NAME: an agent on the gateway. Its process id is in $pid.
 begin() {
     : >"$dir/$1.log"
-    (exec ip netns exec "$net-gateway" setsid "$agent" run "$dir/gateway/agent.toml") >"$dir/$1.log" 2>&1 &
+    (exec ip netns exec "$net-gateway" setsid "$agent" run "$dir/gateway/agent.toml" \
+        --socket "$dir/gateway/agent.sock") >"$dir/$1.log" 2>&1 &
     pid=$!
 }
 end() { kill "-$1" "$pid"; wait "$pid" 2>/dev/null || true; }
 alive() { kill -0 "$1" 2>/dev/null; }
+# The socket for `meshnet status` goes with the card from one agent to the next.
+had_its_socket() {
+    ! said gateway 'will not work' 1 || fail "$(grep 'will not work' "$dir/gateway.log")"
+    [ ! -e "$dir/gateway/agent.sock" ] || fail 'the agent left its socket behind'
+}
 random_pause() { sleep "0.0$((RANDOM % 10))$((RANDOM % 10))"; }
 one_internet() { # one_internet NAME [everywhere]
     make_internet "$1"
@@ -617,6 +623,7 @@ kills() { # kills NUMBER [everywhere]: at any moment of the start, and then a cl
         hears 6 gateway 'ready:'
         end TERM
         as_before gateway || fail "not as before after kill $i"
+        had_its_socket
     done
     echo "$1 kills; $left of them left changes behind; after the next start and stop everything was as before"
     [ "$left" -gt 0 ] || fail 'no kill came at a bad moment'
@@ -646,6 +653,7 @@ restarts() { # restarts NUMBER: the next one starts while the last one is still 
         fi
         end TERM
         as_before gateway || fail "not as before after restart $i"
+        had_its_socket
     done
     echo "$1 restarts, each new agent complete; $waited of them had to wait for the old one"
 }

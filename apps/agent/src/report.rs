@@ -3,7 +3,7 @@
 use std::fmt;
 
 use meshnet_connectivity::Dropped;
-use meshnet_engine::{Counters, Direction};
+use meshnet_engine::{Counters, Direction, Drops};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Totals {
@@ -39,7 +39,7 @@ impl Totals {
     }
 }
 
-fn refused(direction: &Direction) -> u64 {
+pub(crate) fn refused(direction: &Direction) -> u64 {
     let denied = &direction.denied;
     denied.not_a_member
         + denied.wrong_source_address
@@ -47,6 +47,19 @@ fn refused(direction: &Direction) -> u64 {
         + denied.service_not_allowed
         + denied.ports_unknown
         + denied.flow_table_full
+}
+
+/// Datagrams that arrived but never became a packet.
+pub(crate) fn not_decrypted(tunnel: &Drops) -> u64 {
+    tunnel.malformed
+        + tunnel.unknown_peer
+        + tunnel.no_session
+        + tunnel.authentication
+        + tunnel.replay
+        + tunnel.under_load
+        + tunnel.invalid_inner
+        + tunnel.source_not_allowed
+        + tunnel.internal
 }
 
 impl fmt::Display for Totals {
@@ -65,15 +78,6 @@ impl fmt::Display for Totals {
             incoming.passed,
             refused(incoming)
         )?;
-        let not_decrypted = tunnel.malformed
-            + tunnel.unknown_peer
-            + tunnel.no_session
-            + tunnel.authentication
-            + tunnel.replay
-            + tunnel.under_load
-            + tunnel.invalid_inner
-            + tunnel.source_not_allowed
-            + tunnel.internal;
         let unusual = [
             (outgoing.ipv6 + incoming.ipv6, "IPv6, not supported"),
             (
@@ -85,7 +89,7 @@ impl fmt::Display for Totals {
                 "to an address that no device has",
             ),
             (incoming.wrong_destination, "arrived but not meant for us"),
-            (not_decrypted, "arrived but not decryptable"),
+            (not_decrypted(tunnel), "arrived but not decryptable"),
             (self.agent.card_queue_full, "queue from the card full"),
             (self.agent.path_queue_full, "queue to the network full"),
             (self.path.outgoing, "no path, or the path was full"),
