@@ -257,18 +257,18 @@ fn the_computers_own_network_goes_first_whenever_it_appears() {
 #[test]
 fn a_route_that_throws_the_same_addresses_away_goes_first_too() {
     let fake = Fake::default();
-    let throws_away = |prefix: &str| {
+    let throws_away = |prefix: &str, metric| {
         fake.with(|state| {
             state.networks = vec![LocalNetwork {
                 prefix: prefix.parse().unwrap(),
                 interface: None,
-                reach: Reach::Nowhere,
+                reach: Reach::Nowhere { metric },
             }];
         });
     };
     let mut lookout = lookout(&fake, config(&[], &[LAN]));
     for prefix in [LAN, "192.168.10.128/25"] {
-        throws_away(prefix);
+        throws_away(prefix, 0);
         lookout.look().unwrap();
         assert_eq!(fake.asked(), ["forward "], "no route");
         let why = format!(
@@ -276,13 +276,18 @@ fn a_route_that_throws_the_same_addresses_away_goes_first_too() {
         );
         assert_eq!(fake.said(), [why]);
     }
-    // Ours is the smaller one, and wins.
-    throws_away("192.168.0.0/16");
-    lookout.look().unwrap();
-    assert_eq!(
-        fake.said(),
-        ["192.168.10.0/24: the way there is through gate"]
-    );
+    // Ours is the smaller one, and wins. Or it has the better number.
+    for (prefix, metric) in [("192.168.0.0/16", 0), (LAN, 4_278_198_272)] {
+        throws_away(prefix, metric);
+        lookout.look().unwrap();
+        assert_eq!(
+            fake.said(),
+            ["192.168.10.0/24: the way there is through gate"]
+        );
+        throws_away(LAN, 0);
+        lookout.look().unwrap();
+        assert_eq!(fake.said().len(), 1);
+    }
 }
 
 #[test]

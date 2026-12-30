@@ -11,7 +11,7 @@ use std::{
 };
 
 use meshnet_agent::{
-    lans::{self, System, range},
+    lans::{self, METRIC, System, range},
     local_networks::{LocalNetwork, Reach},
 };
 use meshnet_engine::{Config, Prefix};
@@ -207,7 +207,9 @@ async fn run(seed: u64) {
                 interface: Some("eth0".into()),
                 reach: match random.below(5) {
                     0 => Reach::Router,
-                    1 => Reach::Nowhere,
+                    1 => Reach::Nowhere {
+                        metric: [0, METRIC, u32::MAX][random.below(3)],
+                    },
                     _ => Reach::Attached,
                 },
             })
@@ -243,7 +245,7 @@ async fn run(seed: u64) {
         assert_eq!(state.way_in, (true, true), "seed {seed}");
         let theirs = last.peers()[0].publishes.iter().copied();
         let wanted: BTreeSet<_> = theirs
-            .filter(|p| !state.networks.iter().any(|n| n.competes_with(*p)))
+            .filter(|p| !state.networks.iter().any(|n| n.competes_with(*p, METRIC)))
             .collect();
         assert_eq!(state.routes, wanted, "seed {seed}");
         assert_eq!(

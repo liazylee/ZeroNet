@@ -304,7 +304,7 @@ impl<S: System, F: Fn(String)> Lookout<S, F> {
                                 "this computer is itself in {}. Its own network goes first",
                                 own.prefix
                             ),
-                            Reach::Nowhere => format!(
+                            Reach::Nowhere { .. } => format!(
                                 "a route of this computer throws away what goes to {}. Its own routes go first",
                                 own.prefix
                             ),
@@ -462,6 +462,11 @@ impl<S: System, F: Fn(String)> Lookout<S, F> {
 
 const NETWORK: NetworkId = NetworkId(1);
 
+/// Of our routes to networks behind a gateway. If this computer joins a network with the same
+/// addresses, the system prefers the one with the lower number at once, and we take ours away
+/// at the next look. macOS has no such number.
+pub const METRIC: u32 = 5000;
+
 /// The own network that a route to `prefix` behind `gateway` would hide, or be hidden by.
 fn clash(
     prefix: Prefix,
@@ -478,7 +483,8 @@ fn clash(
             prefix: network.prefix,
             user: User::LocalLan(me),
         };
-        network.competes_with(prefix) && !conflicts(&Claim { prefix, user }, &[own]).is_empty()
+        network.competes_with(prefix, METRIC)
+            && !conflicts(&Claim { prefix, user }, &[own]).is_empty()
     })
 }
 
@@ -630,11 +636,8 @@ fn into_card(to: Prefix) -> Route {
 
 fn route(to: Prefix) -> Route {
     let route = into_card(to);
-    // If this computer joins a network with the same addresses, the system prefers the one
-    // with the lower number at once, and we take ours away at the next look. macOS has no
-    // such number.
     #[cfg(any(target_os = "linux", windows))]
-    let route = route.with_metric(5000);
+    let route = route.with_metric(METRIC);
     route
 }
 
