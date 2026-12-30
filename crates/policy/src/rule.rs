@@ -198,6 +198,24 @@ impl Ports {
     }
 }
 
+/// The shortest text that reads back as the same service.
+impl fmt::Display for Service {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (protocol, ports) = match self {
+            Self::Tcp(ports) => ("tcp", *ports),
+            Self::Udp(ports) => ("udp", *ports),
+            Self::Ping => ("ping", Ports::Any),
+        };
+        match ports {
+            Ports::Any => f.write_str(protocol),
+            Ports::Range(PortRange { first, last }) if first == last => {
+                write!(f, "{protocol}/{first}")
+            }
+            Ports::Range(PortRange { first, last }) => write!(f, "{protocol}/{first}-{last}"),
+        }
+    }
+}
+
 impl fmt::Display for RuleId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "rule {}", self.0)

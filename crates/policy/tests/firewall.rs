@@ -110,6 +110,23 @@ fn invalid_services_cannot_be_built() {
     assert_eq!(inside, (10..=20).collect::<Vec<_>>());
 }
 
+/// Two texts for one service must not count as two rules.
+#[test]
+fn a_service_has_one_shortest_text() {
+    for (written, shortest) in [
+        ("tcp", "tcp"),
+        ("ping", "ping"),
+        ("udp/53", "udp/53"),
+        ("tcp/0443", "tcp/443"),
+        ("tcp/80-80", "tcp/80"),
+        ("udp/5000-5010", "udp/5000-5010"),
+    ] {
+        let service: Service = written.parse().unwrap();
+        assert_eq!(service.to_string(), shortest);
+        assert_eq!(shortest.parse(), Ok(service));
+    }
+}
+
 #[test]
 fn invalid_rules_are_refused() {
     let to_self = |destination| Rule::new(RuleId(1), NET, A, destination, Service::Ping);

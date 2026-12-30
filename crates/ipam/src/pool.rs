@@ -55,6 +55,24 @@ impl Pool {
         }
     }
 
+    /// The pool as it was saved. The caller vouches for the lists: every address lies in
+    /// `prefix` and has one owner. An address in both lists counts as assigned.
+    pub fn restore(
+        prefix: Prefix,
+        assigned: impl IntoIterator<Item = (DeviceId, Ipv4Addr)>,
+        quarantined: impl IntoIterator<Item = (Ipv4Addr, SystemTime)>,
+    ) -> Result<Self, PoolTooSmall> {
+        let mut pool = Self::new(prefix)?;
+        for (address, until) in quarantined {
+            pool.by_address.insert(address, Slot::Quarantined { until });
+        }
+        for (device, address) in assigned {
+            pool.by_device.insert(device, address);
+            pool.by_address.insert(address, Slot::Assigned);
+        }
+        Ok(pool)
+    }
+
     pub fn prefix(&self) -> Prefix {
         self.prefix
     }

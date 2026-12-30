@@ -164,3 +164,29 @@ fn random_use_never_duplicates_or_breaks_quarantine() {
     }
     assert!(full > 100, "the test must reach exhaustion, got {full}");
 }
+
+/// The control server keeps the pool in a database and rebuilds it for every decision.
+#[test]
+fn a_restored_pool_decides_like_the_one_that_was_saved() {
+    let mut original = pool("10.0.0.0/29"); // .1 is the gateway, .2 to .6 are for devices
+    for id in 1..=5 {
+        original.allocate(DeviceId(id), at(0)).unwrap();
+    }
+    original.release(DeviceId(2), at(200));
+    original.release(DeviceId(4), at(100));
+
+    let mut restored = Pool::restore(
+        "10.0.0.0/29".parse().unwrap(),
+        [1, 3, 5].map(|id| (DeviceId(id), original.address_of(DeviceId(id)).unwrap())),
+        [(ip("10.0.0.3"), at(200)), (ip("10.0.0.5"), at(100))],
+    )
+    .unwrap();
+    for (device, now) in [(3, 0), (6, 99), (6, 100), (7, 199), (7, 200), (8, 999)] {
+        assert_eq!(
+            restored.allocate(DeviceId(device), at(now)),
+            original.allocate(DeviceId(device), at(now)),
+            "device {device} at {now}"
+        );
+    }
+    assert!(Pool::restore("10.0.0.0/32".parse().unwrap(), [], []).is_err());
+}
