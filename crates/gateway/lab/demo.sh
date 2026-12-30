@@ -360,6 +360,13 @@ story() {
     ! grep -q 'the laptop' "$dir/heard" || fail 'the gateway believed the camera'
     in_ns camera ip route del 10.77.0.0/24
     in_ns camera ip route del 172.30.0.0/24
+    echo 'only out by the same card it may pass something on, as a bridge does between its ports:'
+    # Or the camera would soon be told the direct way.
+    in_ns camera sysctl -qw net.ipv4.conf.all.accept_redirects=0 net.ipv4.conf.gw7eth.accept_redirects=0
+    in_ns camera ip route add 192.168.10.51 via 192.168.10.10
+    ask camera 192.168.10.51 8000 'by a detour' >"$dir/detour" || fail 'the detour is closed'
+    quote <"$dir/detour"
+    in_ns camera ip route del 192.168.10.51
     echo 'dropped by the rules of the gateway:'
     in_ns gateway nft list table ip meshnet | grep 'drop' | sed 's/^\s*/    /'
     [ "$(in_ns gateway nft list table ip meshnet | grep -c 'packets [1-9].* drop')" = 3 ] || fail 'three of these should have counted'
@@ -544,6 +551,10 @@ gone() { ! in_ns "$1" ss -Hulpn 'sport = :41000' | grep -q . && ! in_ns "$1" ip 
 
 neighbours() {
     make_internet others
+    # Port 8080 of the gateway is a program in a container, see below.
+    { rule laptop gateway tcp/8080; rule laptop 192.168.10.10 tcp/8080; rule gateway laptop tcp/8000; } |
+        tee -a "$dir/laptop/agent.toml" >>"$dir/gateway/agent.toml"
+    serve laptop 0.0.0.0 8000
     start_agents gateway laptop
     within 15 ask laptop 192.168.10.50 8000 hello
 
@@ -560,6 +571,18 @@ neighbours() {
     in_ns gateway bash -e "$dir/advice"
     ask laptop 192.168.10.50 8000 'and now' | quote
     hears 10 gateway 'no other firewall stops'
+    echo 'Docker also gives port 8080 to a container. (Here that is the machine in the second network.)'
+    in_ns gateway sysctl -qw net.ipv4.conf.gw7two.forwarding=1
+    in_ns gateway iptables -A FORWARD -i gw7two -j ACCEPT
+    in_ns gateway iptables -t nat -A PREROUTING ! -i gw7two -p tcp --dport 8080 -j DNAT --to-destination 172.30.0.2:8000
+    in_ns gateway iptables -t nat -A POSTROUTING -s 172.30.0.0/24 ! -o gw7two -j MASQUERADE
+    ask laptop 10.77.0.10 8080 'to the virtual address' >"$dir/container" || fail 'the container cannot be reached'
+    quote <"$dir/container"
+    echo 'but not at the address in the published network, and the container begins nothing in the mesh:'
+    local jobs=() job
+    no_answer laptop 192.168.10.10 8080 & jobs+=($!)
+    no_answer other 10.77.0.2 8000 & jobs+=($!)
+    for job in "${jobs[@]}"; do wait "$job" || exit 1; done
 
     echo '--- 2. Somebody deletes all rules of the computer (nft flush ruleset)'
     in_ns gateway nft flush ruleset
@@ -589,7 +612,7 @@ neighbours() {
 guard_is_gone() {
     local rules
     rules=$(in_ns gateway nft list chain ip meshnet forward) || return 1
-    ! grep -q 'iifname "gw7eth" counter' <<<"$rules"
+    ! grep -q '^\s*iifname "gw7eth"' <<<"$rules"
 }
 
 # --------------------------------------------- many restarts and kills at bad moments

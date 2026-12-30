@@ -476,6 +476,7 @@ impl ThisComputer {
             let mesh = Mesh {
                 card: card::NAME.parse().expect("an ordinary name"),
                 network: config.device().network,
+                address: config.device().address,
             };
             let (opened, leftovers) = Gateway::open(SystemNft, Settings::system(), mesh)?;
             if leftovers {

@@ -161,6 +161,7 @@ impl Computer {
         let mesh = Mesh {
             card: "meshnet0".parse().unwrap(),
             network: "10.77.0.0/24".parse().unwrap(),
+            address: "10.77.0.10".parse().unwrap(),
         };
         Gateway::open(nft, settings, mesh)
     }
@@ -191,7 +192,7 @@ fn lan(card: &str) -> Lan {
     }
 }
 
-const GUARD: &str = r#"iifname "eth0" counter drop"#;
+const GUARD: &str = r#"iifname "eth0" oifname != "eth0" counter drop"#;
 
 #[test]
 fn only_the_two_cards_forward_and_never_without_the_rules() {
