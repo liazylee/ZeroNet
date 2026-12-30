@@ -23,7 +23,7 @@ use tokio::time::{Instant, timeout_at};
 
 use crate::{
     guard::Stale,
-    server::{Failure, Params, Shared, milliseconds, parse, read_body},
+    server::{Failure, Params, Shared, parse, read_body},
 };
 
 /// The server's signature over the exact bytes of the body.
@@ -74,10 +74,10 @@ impl FromRequest<Shared> for Signed {
 }
 
 fn admit(server: &Shared, proof: &Proof, is_known: bool) -> Result<(), Failure> {
-    let now = milliseconds(SystemTime::now());
-    server
-        .guard()
-        .admit(proof, is_known, now)
+    let mut guard = server.guard();
+    guard
+        // Read only now: while we waited for the guard, others may have made it forget.
+        .admit(proof, is_known, std::time::Instant::now())
         .map_err(|stale| match stale {
             Stale::Clock { use_time } => Failure::clock(use_time),
             Stale::Repeated => Failure::new(

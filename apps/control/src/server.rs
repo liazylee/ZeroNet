@@ -4,7 +4,7 @@ use std::{
     error::Error,
     fmt::Display,
     sync::{Arc, Mutex, PoisonError},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime},
 };
 
 use axum::{
@@ -48,7 +48,7 @@ impl Server {
     pub fn new(store: Store, longest_wait: Duration) -> Result<Shared, storage::Error> {
         Ok(Arc::new(Self {
             version: watch::Sender::new(store.version()?),
-            guard: Mutex::new(Guard::new(milliseconds(SystemTime::now()))),
+            guard: Mutex::new(Guard::new(Instant::now(), SystemTime::now())),
             key: store.server_key()?,
             store: Arc::new(AsyncMutex::new(store)),
             longest_wait,
@@ -104,11 +104,6 @@ impl Server {
         // Every update is a single map operation, so the memory is always intact.
         self.guard.lock().unwrap_or_else(PoisonError::into_inner)
     }
-}
-
-pub(crate) fn milliseconds(time: SystemTime) -> u64 {
-    let since = time.duration_since(UNIX_EPOCH).unwrap_or_default();
-    u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Any answer that is not a success. Always JSON, always with a word for programs and a

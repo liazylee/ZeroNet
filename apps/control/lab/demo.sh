@@ -54,7 +54,7 @@ control=$CARGO_TARGET_DIR/debug/meshnet-control device=$CARGO_TARGET_DIR/debug/e
 in_ns() { ip netns exec "$ns" "$@"; }
 fail() {
     echo "FAILED: $*"
-    tail -n 5 "$work"/*.log
+    tail -n 5 "$work"/*.log | cut -c1-200
     echo "RESULT: FAIL"
     exit 1
 }
@@ -76,10 +76,11 @@ admin() {
 }
 expect() { [ "$status" = "$1" ] || fail "expected status $1, got $status: $answer"; }
 of() { python3 -c "import json, sys; d = json.load(sys.stdin); print($1)"; } # of PYTHON <JSON
+false_clock=()
 start_server() {
     : >"$work/server.log"
     # Not through in_ns: $! would be a shell around the server, and killing that is no test.
-    ip netns exec "$ns" "$control" run "$work/control" >"$work/server.log" 2>&1 9>&- &
+    ip netns exec "$ns" env "${false_clock[@]}" "$control" run "$work/control" >"$work/server.log" 2>&1 9>&- &
     server=$!
     wait_for 5 'devices join with' "$work/server.log"
 }
@@ -96,7 +97,8 @@ token=$("$control" init "$work/control" home 10.77.0.0/24 2>"$work/init.txt")
 echo "authorization: Bearer $token" >"$work/admin.header"
 echo "the admin token: ${token:0:22}... (${#token} characters, shown once)"
 grep -q "$token" -r "$work/control" && fail 'the token is stored somewhere'
-sed -i 's/^listen = .*/listen = "0.0.0.0:8070"/' "$work/control/control.toml"
+# The examples in the file it made: a STUN server, and a relay with its fingerprint.
+sed -i -e 's/^# \(stun_server\|relay\) =/\1 =/' -e 's/^listen = .*/listen = "0.0.0.0:8070"/' "$work/control/control.toml"
 "$control" run "$work/control" 2>"$work/refused.txt" && fail 'it should refuse'
 sed -i 's/^listen = .*/listen = "127.0.0.1:8070"/' "$work/control/control.toml"
 echo "asked to listen for everybody, it says:"
@@ -138,18 +140,20 @@ expect 200
 watch_as guest
 
 echo '--- 4. One rule. Both devices are already waiting for news'
-wait_for 5 'version 4' "$work/laptop.log"
-wait_for 5 'version 4' "$work/desk.log"
+wait_for 5 'version 5' "$work/laptop.log"
+wait_for 5 'version 5' "$work/desk.log"
 began=$(uptime_ms)
 admin POST rules '{"source": 1, "destination": 2, "service": "tcp/443"}'
 expect 201
 echo "the admin gets: $answer"
-wait_for 5 'version 5' "$work/laptop.log"
-wait_for 5 'version 5' "$work/desk.log"
+wait_for 5 'version 6' "$work/laptop.log"
+wait_for 5 'version 6' "$work/desk.log"
 echo "both know after $(($(uptime_ms) - began)) ms:"
-wait_for 5 'version 5' "$work/guest.log"
+wait_for 5 'version 6' "$work/guest.log"
 for name in laptop desk guest; do newest "$name"; done
 grep -q 'peers: \[\]; rules: \[\]' <(newest guest) || fail 'the guest should know nobody'
+echo "everybody is also told how to find and recognise the relay:"
+of '"  {address}, tls: {tls}".format(**d["relay"])' <"$work/desk/snapshot.json"
 
 echo '--- 5. Requests that are not genuine'
 # curl sends what somebody recorded. ask HEADER PAGE
@@ -248,14 +252,61 @@ expect 200
 echo "the next device gets $(of 'd["address"]' <<<"$answer"), not 10.77.0.2, which rests for a day"
 [ "$(of 'd["address"]' <<<"$answer")" = 10.77.0.5 ] || fail 'the address was given out again'
 
-echo '--- 9. The log'
+echo '--- 9. A recorded request, and a clock that goes wrong for a while'
+# Only the server sees the false clock, through a small library that adds some seconds.
+cat >"$work/clock.c" <<'C'
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+int clock_gettime(clockid_t id, struct timespec *time) {
+    int result = syscall(SYS_clock_gettime, id, time);
+    FILE *file = id == CLOCK_REALTIME ? fopen(getenv("CT6_WRONG_BY"), "r") : NULL;
+    long seconds = 0;
+    if (file && fscanf(file, "%ld", &seconds) == 1) time->tv_sec += seconds;
+    if (file) fclose(file);
+    return result;
+}
+C
+gcc -shared -fPIC -o "$work/clock.so" "$work/clock.c"
+wrong_by() { echo "$1" >"$work/wrong-by.new"; mv "$work/wrong-by.new" "$work/wrong-by"; }
+clock_error() { # What the server writes into a snapshot, against the right clock.
+    in_ns "$device" "$work/desk" header "$join" >"$work/header"
+    ask "$(cat "$work/header")" /v1/device/snapshot >/dev/null
+    echo $(($(of 'd["issued_at"]' <"$work/answer") - $(date +%s)))
+}
+wrong_by 0
+kill "$server"
+wait "$server" || true
+false_clock=(CT6_WRONG_BY="$work/wrong-by" LD_PRELOAD="$work/clock.so")
+start_server
+recorded=$(in_ns "$device" "$work/desk" header "$join")
+code=$(ask "$recorded" /v1/device/snapshot)
+echo "a request is recorded on the way:             $code $(word)"
+[ "$code" = 200 ] || fail 'a genuine request was refused'
+wrong_by 300
+ahead=$(clock_error)
+code=$(ask "$recorded" /v1/device/snapshot)
+echo "the clock is $ahead s ahead, the same again:     $code $(word)"
+[ "$ahead" -gt 290 ] || fail 'the false clock has no effect'
+[ "$code" = 401 ] || fail 'a repeated request was accepted'
+wrong_by 0
+ahead=$(clock_error)
+code=$(ask "$recorded" /v1/device/snapshot)
+echo "somebody sets it back, the same again:        $code $(word)"
+[ "$ahead" -lt 10 ] || fail 'the clock was not set back'
+[ "$code" = 401 ] || fail 'a repeated request was accepted'
+
+echo '--- 10. The log'
 admin GET audit
 of '"\n".join("  {version:4}  {actor:8}  {action}: {detail}".format(**x) for x in d["entries"][:4])' <<<"$answer"
 echo '  ...'
 python3 - "$work/control/control.db" <<'PYTHON'
 import sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
-for row in db.execute("SELECT version, actor, action, detail FROM audit ORDER BY id LIMIT 6"):
+for row in db.execute("SELECT version, actor, action, detail FROM audit ORDER BY id LIMIT 7"):
     print("  {:4}  {:8}  {}: {}".format(*row))
 for attempt in "DELETE FROM audit", "UPDATE audit SET actor = 'nobody'":
     try:
@@ -265,7 +316,7 @@ for attempt in "DELETE FROM audit", "UPDATE audit SET actor = 'nobody'":
         print(f"  {attempt}: {error}")
 PYTHON
 
-echo '--- 10. What could somebody on the way read?'
+echo '--- 11. What could somebody on the way read?'
 kill -INT "$capture"
 wait "$capture" || true
 wait_for 5 'dropped by kernel' "$work/tcpdump.txt"

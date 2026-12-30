@@ -1,7 +1,10 @@
 //! A small HTTP client, and a device that uses it the way the contract asks for. Shared by
 //! the tests and `examples/device.rs`.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    sync::LazyLock,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, body::Bytes, client::conn::http1, header::AUTHORIZATION};
@@ -69,12 +72,16 @@ pub async fn send(
     })
 }
 
-/// Milliseconds since 1970, by this computer's clock.
+/// Milliseconds since 1970. The clock is read once, and after that only the passing of time
+/// is measured, as the server does it. A device may simply ask again when its clock was
+/// corrected. But a test that prepares a request must be able to rely on its time, and the
+/// clock of our lab is set back by half a second every few seconds.
 pub fn now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("after 1970")
-        .as_millis() as u64
+    static START: LazyLock<(Instant, Duration)> = LazyLock::new(|| {
+        let clock = SystemTime::now().duration_since(UNIX_EPOCH);
+        (Instant::now(), clock.expect("after 1970"))
+    });
+    (START.1 + START.0.elapsed()).as_millis() as u64
 }
 
 /// The device's side of the contract.
