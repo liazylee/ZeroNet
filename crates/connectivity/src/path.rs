@@ -198,8 +198,9 @@ pub struct PathMachine {
 }
 
 impl PathMachine {
-    /// `first_sequence` must be higher than any this device used with this peer
-    /// before, including before a restart. See [`first_sequence`].
+    /// `first_sequence` should be higher than any this device used with this peer before,
+    /// including before a restart. Otherwise the peer listens only after its next own ping
+    /// was answered. See [`first_sequence`].
     pub fn new(
         config: PathConfig,
         local: PeerId,
@@ -462,7 +463,8 @@ impl PathMachine {
         let pong = Probe {
             kind: Kind::Pong,
             sender: self.local,
-            ..ping
+            transaction: ping.transaction,
+            sequence: self.next_sequence,
         };
         self.outgoing
             .push_back((from, pong.seal(&self.key, &self.peer)));
@@ -484,6 +486,11 @@ impl PathMachine {
             })
             .ok_or(Rejected::UnknownTransaction)?;
         let (_, sent) = candidate.in_flight.remove(index);
+        catch_up(
+            &mut self.replay,
+            &mut self.peer_list_sequence,
+            pong.sequence,
+        );
 
         let sample = now - sent;
         candidate.rtt = Some(candidate.rtt.map_or(sample, |rtt| (rtt * 7 + sample) / 8));
@@ -538,8 +545,25 @@ impl PathMachine {
     }
 }
 
-/// A starting sequence that is higher after every restart, as long as the
-/// system clock does not go backwards. Two devices' clocks are never compared.
+/// A peer that restarted with an earlier clock counts from a lower number than before, so
+/// everything it sends looks like a recording. A pong to our own random question cannot be
+/// one. So if it says that the peer is far behind what we remember, we forget that. A
+/// little behind is normal: pings can overtake a pong.
+///
+/// Numbers from before are then accepted once more. That is harmless and does not last: a
+/// ping never moves the path, and the next pong puts the number right again.
+fn catch_up(pings: &mut ReplayWindow, list: &mut u64, next: u64) {
+    let far_behind = |highest: u64| highest.saturating_sub(next) >= ReplayWindow::WIDTH;
+    if far_behind(pings.highest()) {
+        *pings = ReplayWindow::starting_at(next);
+    }
+    if far_behind(*list) {
+        *list = next.saturating_sub(1);
+    }
+}
+
+/// A starting sequence that is higher after every restart, unless the system clock was set
+/// back; see [`catch_up`] for that. Two devices' clocks are never compared.
 pub fn first_sequence() -> u64 {
     let since_epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)

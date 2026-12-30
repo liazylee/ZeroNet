@@ -716,15 +716,18 @@ fn a_peer_given_up_on_is_found_again() {
     let begin = Instant::now();
     let stats = |net: &mut Net| net.engine(&a).peer_stats(b.path_id()).unwrap();
     // B is unreachable: everything A sends is lost.
+    // That takes 90 seconds. Now and then the engine's own next attempt falls into the very
+    // same tick. Then we do not see that the library gave up, and it takes a second round.
     while !stats(&mut net).gave_up {
-        assert!(begin.elapsed() < Duration::from_secs(100));
+        assert!(begin.elapsed() < Duration::from_secs(200));
         sleep(TICK_INTERVAL);
         let _ = net.engine(&a).tick(Instant::now());
     }
     println!("gave up after {:?}", begin.elapsed());
     // B is back, and nobody tells A.
+    let back = Instant::now();
     while stats(&mut net).handshake_age.is_none() {
-        assert!(begin.elapsed() < Duration::from_secs(160));
+        assert!(back.elapsed() < Duration::from_secs(65));
         sleep(TICK_INTERVAL);
         net.now = Instant::now();
         let now = net.now;
@@ -733,6 +736,51 @@ fn a_peer_given_up_on_is_found_again() {
     }
     println!("connected after {:?}", begin.elapsed());
     net.delivers(&a, ping(&a, &b));
+}
+
+/// The tunnel refuses a handshake with an earlier time than the last one. So a device that
+/// restarted with an earlier clock cannot call, and must be called.
+#[test]
+fn a_device_that_restarts_with_an_earlier_clock_gets_a_session_again() {
+    let [a, b, c] = devices();
+    let rules = [("a", "b", "ping")];
+    let mut net = Net::new(&[&a, &b], &rules);
+    let first_call = |net: &mut Net| {
+        net.now += Duration::from_secs(3);
+        let now = net.now;
+        net.engine(&a).tick(now)
+    };
+    // What the restarted A will say: made before the first A calls, so its time is earlier.
+    let mut restarted = Net::new(&[&a, &b], &rules);
+    let early = first_call(&mut restarted);
+    assert_eq!(early.len(), 1);
+    sleep(Duration::from_millis(20));
+    net.delivers(&a, ping(&a, &b));
+
+    // B still has its half of the session with the first A, and nobody asks B to send.
+    let place = net.nodes.iter().position(|(d, _)| d.id == a.id).unwrap();
+    net.nodes[place] = restarted.nodes.remove(place);
+    net.now += Duration::from_secs(10);
+    let old = DropReason::Decrypt(ReceiveError::OldHandshake(a.tunnel.public_key()));
+    assert_eq!(net.carry(&a, early.clone()), [Err(old.clone())]);
+    net.delivers(&a, ping(&a, &b));
+
+    // Somebody who plays the recording again and again gets one call in five seconds, and
+    // what is said in the session goes on.
+    let mut calls = 0;
+    for _ in 0..8 {
+        net.now += Duration::from_millis(2_500);
+        let (now, somewhere_else) = (net.now, c.path_id());
+        let output = net
+            .engine(&b)
+            .from_network(now, somewhere_else, &early[0].1);
+        assert_eq!(output.dropped, Some(old.clone()));
+        assert!(output.to_network.iter().all(|(to, _)| *to == a.path_id()));
+        calls += output.to_network.len();
+        net.carry(&b, output.to_network);
+        net.delivers(&a, ping(&a, &b));
+    }
+    assert_eq!(calls, 4);
 }
 
 /// Damaged, repeated and misdirected bytes, and random packets, against a simple model:

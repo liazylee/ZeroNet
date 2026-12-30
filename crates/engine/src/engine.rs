@@ -38,6 +38,9 @@ const RECHECK_SPREAD: Duration = Duration::from_secs(30);
 /// sides send two at the same moment, both forget everything, refuse each other's answers
 /// and have no session, without noticing.
 const HANDSHAKE_GAP: Duration = Duration::from_secs(1);
+/// A peer whose handshakes we refuse as too old tries again about this often. More calls
+/// back than that would only help somebody who plays us a recording.
+const CALL_BACK_GAP: Duration = Duration::from_secs(5);
 /// The first byte of a WireGuard message that starts a handshake.
 const HANDSHAKE_START: u8 = 1;
 
@@ -167,7 +170,12 @@ impl Engine {
         {
             Ok(received) => received,
             Err(error) => {
+                let call = match &error {
+                    ReceiveError::OldHandshake(key) => self.call_back(now, *key),
+                    _ => None,
+                };
                 return Output {
+                    to_network: call.into_iter().collect(),
                     dropped: Some(DropReason::Decrypt(error)),
                     ..Output::default()
                 };
@@ -276,6 +284,17 @@ impl Engine {
         }
         state.next_check = now + RECHECK_AFTER + random_part_of(RECHECK_SPREAD);
         let datagram = self.tunnel.connect(&key)?;
+        self.address(now, datagram)
+    }
+
+    /// A device that restarted with an earlier clock cannot start a session with us, but we
+    /// can start one with it.
+    fn call_back(&mut self, now: Instant, key: PublicKey) -> Option<(PeerId, Vec<u8>)> {
+        let last = self.peers.get(&key)?.last_handshake;
+        if last.is_some_and(|last| now < last + CALL_BACK_GAP) {
+            return None;
+        }
+        let datagram = self.tunnel.call_back(&key)?;
         self.address(now, datagram)
     }
 

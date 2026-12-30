@@ -82,7 +82,8 @@ pub struct Probe {
     pub sender: PeerId,
     /// Random. A pong repeats it to show which ping it answers.
     pub transaction: TransactionId,
-    /// Only ever grows for a given sender. A pong repeats it.
+    /// A ping's own number, which only ever grows for a given sender. A pong carries the
+    /// number that its sender will use next.
     pub sequence: u64,
 }
 
@@ -167,6 +168,22 @@ pub struct ReplayWindow {
 }
 
 impl ReplayWindow {
+    /// How far a packet may be overtaken by later ones.
+    pub const WIDTH: u64 = u64::BITS as u64;
+
+    /// Everything below `next` counts as used.
+    pub fn starting_at(next: u64) -> Self {
+        Self {
+            highest: next.saturating_sub(1),
+            seen: u64::MAX,
+        }
+    }
+
+    /// The highest number used so far.
+    pub fn highest(&self) -> u64 {
+        self.highest
+    }
+
     /// Marks `sequence` as used. Returns false if it was used before or is too old.
     pub fn accept(&mut self, sequence: u64) -> bool {
         if sequence > self.highest {
@@ -176,7 +193,7 @@ impl ReplayWindow {
             return true;
         }
         let age = self.highest - sequence;
-        if age >= 64 || self.seen & (1 << age) != 0 {
+        if age >= Self::WIDTH || self.seen & (1 << age) != 0 {
             return false;
         }
         self.seen |= 1 << age;
