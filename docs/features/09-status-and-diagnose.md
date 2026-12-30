@@ -319,7 +319,7 @@ On Linux or Windows:
 cargo test -p meshnet-telemetry -p meshnet-cli -p meshnet-agent
 ```
 
-Expect 70 passes on Linux and 67 on Windows, where the newest seven have not run yet. Two are only about what Windows lacks. Five are not for Windows, three of them about socket files. On a Mac nobody has run them yet; we expect 69, as it has the socket files but cannot be a gateway.
+Expect 79 passes on Linux. On Windows we expect 73, but the newest have not run there. Two are only about what Windows lacks. Eight are not for Windows, five of them about socket files. On a Mac nobody has run them yet; we expect 77, as it has the socket files but cannot be a gateway.
 
 ## 5. What works, what doesn't, what is unproven
 

@@ -51,8 +51,8 @@ A download from `server` is running, allowed by a rule. You open the **server's*
 
 1. **Noticed.** Twice a second the agent reads the file and compares. It acts only when two looks in a row see the same new text, because an editor may still be busy writing.
 2. **Checked, completely.** A typing mistake? Then nothing changes at all, and the log says what is wrong: `config not used, the old one stays in force: rule 2: no device is named "sever"`.
-3. **Taken away first.** The rule is removed together with every conversation that depended on it, including your download. From this moment the server drops its packets, in both directions.
-4. **Then the rest.** Peers that left are forgotten by the path finder, and only then are new ones added. So at no moment is something allowed that neither the old nor the new file allows.
+3. **The rules change in one step.** The old rule goes, together with every conversation that no rule of the new file allows, including your download. A conversation that both files allow does not notice. From this moment the server drops its packets, in both directions.
+4. **Then the rest.** Peers that left are forgotten by the path finder, and only then are new ones added. No packet is judged before all of this is done, so at no moment is something allowed that neither the old nor the new file allows.
 5. **What you see.** The log says `config reloaded: 1 rule removed`. The download gets no "connection closed". It simply hears nothing any more, and gives up after a while. A ping under another rule continues.
 
 It takes up to about a second. `laptop` was not told, and need not be: **the lock is on the server's door.**
