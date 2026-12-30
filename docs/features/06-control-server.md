@@ -90,7 +90,7 @@ SQLite instead of a database server, signed requests instead of logins, one open
 
 - **Only members compete for names and keys.** The first plan was that no two registrations could have the same tunnel key. But public keys are public: a stranger could register yours before you, and lock you out.
 - **An approval works from every state.** You can take back a mistake. A device that returns gets a new address and none of its old rules.
-- **Unknown fields are errors.** A later version may say "only this one machine behind the gateway". An older program that skips what it does not know would allow more than you meant.
+- **Unknown fields are errors.** A later version will say "only this one machine behind the [gateway](07-subnet-gateway.md)". An older program that skips what it does not know would allow more than you meant.
 - **Asking twice is harmless.** If an answer gets lost, repeat the request. It changes nothing and returns what there is.
 
 ### A trap we fell into
@@ -103,7 +103,7 @@ Our code took care of that with the right order and a comment. When we turned th
 
 ### The demo
 
-From PowerShell, in the repository folder. After the first build it takes about five seconds.
+From PowerShell, in the repository folder. After the first build it takes about six seconds.
 
 ```powershell
 wsl -d MeshNetLab -u root -- bash apps/control/lab/demo.sh
@@ -113,31 +113,31 @@ It runs the real server, uses `curl` as the admin, and a [small example program]
 
 ```text
 --- 1. A new network
-the admin token: meshnet-admin-a70194ae... (78 characters, shown once)
+the admin token: meshnet-admin-12098de3... (78 characters, shown once)
 asked to listen for everybody, it says:
   error: 0.0.0.0:8070 can be reached from other computers, and this server has no encryption yet.
   Anyone on the way could read the admin token and take over the network. Listen on
   127.0.0.1, or add --listen-without-encryption if you know that nobody can listen.
 settings changed: every device will be told
 ready: network home with 10.77.0.0/24, version 2, on http://127.0.0.1:8070
-devices join with http://127.0.0.1:8070#5a78b7ffd21deac5350dc2e6c3426c3a8875546d9240bbc3c0b741cb1e05320e
+devices join with http://127.0.0.1:8070#be5b908b398b047705827ff5af7204283dcff9a98a4f8e357933134b570d2bc9
 --- 2. Two devices ask to join
 device 1 is pending
-  laptop shows on its own screen: 6d97-99be-b83a-5205-52c5
+  laptop shows on its own screen: e6c1-98d0-cd5e-4806-f975
   laptop heard: refused, pending: this device is pending, not approved
 device 2 is pending
-  desk shows on its own screen: 4507-6d9c-a45c-7368-c493
+  desk shows on its own screen: 369e-9eb2-84f9-d935-bcad
   desk heard: refused, pending: this device is pending, not approved
 the admin sees:
-  1  laptop  pending  6d97-99be-b83a-5205-52c5
-  2  desk    pending  4507-6d9c-a45c-7368-c493
+  1  laptop  pending  e6c1-98d0-cd5e-4806-f975
+  2  desk    pending  369e-9eb2-84f9-d935-bcad
 --- 3. The admin compares the fingerprints and approves
 a wrong fingerprint: 409 wrong_fingerprint
 laptop: 200, address 10.77.0.2
 desk: 200, address 10.77.0.3
 --- 4. One rule. Both devices are already waiting for news
 the admin gets: {"id":1,"source":1,"destination":2,"service":"tcp/443"}
-both know after 30 ms:
+both know after 540 ms:
   laptop heard: version 6: I am laptop 10.77.0.2; peers: [desk 10.77.0.3]; rules: [laptop -> desk tcp/443]
   desk heard: version 6: I am desk 10.77.0.3; peers: [laptop 10.77.0.2]; rules: [laptop -> desk tcp/443]
   guest heard: version 6: I am guest 10.77.0.4; peers: []; rules: []
@@ -154,35 +154,35 @@ the admin's page, wrong token:  401 not_admin
   one digit of 443 changed: Signature Verification Failure
 --- 7. kill -9 in the middle of many changes, three times
   round 1: 151 rules confirmed, 0 of them lost; 1 written but not confirmed in time; file check: ok
-  round 2: 303 rules confirmed, 0 of them lost; 2 written but not confirmed in time; file check: ok
-  round 3: 450 rules confirmed, 0 of them lost; 3 written but not confirmed in time; file check: ok
-  both devices found the server again and have version 459
+  round 2: 302 rules confirmed, 0 of them lost; 2 written but not confirmed in time; file check: ok
+  round 3: 451 rules confirmed, 0 of them lost; 3 written but not confirmed in time; file check: ok
+  both devices found the server again and have version 460
 --- 8. The laptop is stolen. The admin removes it while both devices wait for news
-both know after 30 ms:
+both know after 530 ms:
   laptop heard: refused, removed: this device is removed, not approved
-  desk heard: version 460: I am desk 10.77.0.3; peers: []; rules: []
+  desk heard: version 461: I am desk 10.77.0.3; peers: []; rules: []
 the next device gets 10.77.0.5, not 10.77.0.2, which rests for a day
 --- 9. A recorded request, and a clock that goes wrong for a while
 a request is recorded on the way:             200 a snapshot
-the clock is 300 s ahead, the same again:     401 repeated
+the clock is 299 s ahead, the same again:     401 repeated
 somebody sets it back, the same again:        401 repeated
 --- 10. The log
-   461  admin     device approved: new-laptop (device 4), fingerprint 99af-113d-2992-ff67-fbec, address 10.77.0.5
-   460  device 4  asked to join: new-laptop (device 4), fingerprint 99af-113d-2992-ff67-fbec
-   460  admin     device removed: laptop (device 1), address 10.77.0.2, rules: 454
-   459  admin     rule added: rule 454: laptop -> desk udp/36024
+   462  admin     device approved: new-laptop (device 4), fingerprint 7802-89c0-7b20-4bbc-6474, address 10.77.0.5
+   461  device 4  asked to join: new-laptop (device 4), fingerprint 7802-89c0-7b20-4bbc-6474
+   461  admin     device removed: laptop (device 1), address 10.77.0.2, rules: 455
+   460  admin     rule added: rule 455: laptop -> desk udp/35024
   ...
      1  console   network created: home with 10.77.0.0/24
      2  console   settings changed: lease 86400 s, STUN 203.0.113.1:3478, relay 203.0.113.1:8080
-     2  device 1  asked to join: laptop (device 1), fingerprint 6d97-99be-b83a-5205-52c5
-     2  device 2  asked to join: desk (device 2), fingerprint 4507-6d9c-a45c-7368-c493
-     3  admin     device approved: laptop (device 1), fingerprint 6d97-99be-b83a-5205-52c5, address 10.77.0.2
-     4  admin     device approved: desk (device 2), fingerprint 4507-6d9c-a45c-7368-c493, address 10.77.0.3
-     4  device 3  asked to join: guest (device 3), fingerprint 502e-8d17-7f17-9c13-e4d4
+     2  device 1  asked to join: laptop (device 1), fingerprint e6c1-98d0-cd5e-4806-f975
+     2  device 2  asked to join: desk (device 2), fingerprint 369e-9eb2-84f9-d935-bcad
+     3  admin     device approved: laptop (device 1), fingerprint e6c1-98d0-cd5e-4806-f975, address 10.77.0.2
+     4  admin     device approved: desk (device 2), fingerprint 369e-9eb2-84f9-d935-bcad, address 10.77.0.3
+     4  device 3  asked to join: guest (device 3), fingerprint 3bd3-a6c0-cb0f-0449-a310
   DELETE FROM audit: the audit log is append-only
   UPDATE audit SET actor = 'nobody': the audit log is append-only
 --- 11. What could somebody on the way read?
-  in 1737450 recorded bytes: secret keys 0 times, the admin token 473 times
+  in 728019 recorded bytes: secret keys 0 times, the admin token 474 times
   The token is the reason why this server must stay on 127.0.0.1 until it has TLS.
 RESULT: PASS
 ```
@@ -198,14 +198,33 @@ What to look for:
 - **9: the clock.** The server alone is shown a clock that runs five minutes ahead and is then set back.
 - **11: the admin token can be read** on the way. No secret key can.
 
-A second run takes a little less than a minute. There a [device written in Python](../../apps/control/lab/stranger.py), from the contract alone, meets the server; the disk gets full; and four admins and twelve devices do everything at once while the server is killed again and again:
+A second run takes about half a minute. There a [device written in Python](../../apps/control/lab/stranger.py), from the contract alone, meets the server; the disk gets full; and four admins and twelve devices do everything at once while the server is killed again and again:
 
 ```powershell
 wsl -d MeshNetLab -u root -- bash apps/control/lab/demo.sh stress
 ```
 
 ```text
-STRESS_OUTPUT
+--- Does a device that knows only the contract get along with the server?
+  ok  a stranger gets no snapshot
+  ok  a rule is added
+  ok  laptop and desk know each other, the guest nobody: [1, 1, 0]
+--- The disk is full
+  ok  after 20 rules the server says that it cannot save more
+  ok  devices still get their snapshot
+  ok  with space again it goes on, without a restart
+  ok  0 confirmed rules lost, 0 too many
+  ok  the file is sound
+--- Four admins, twelve devices, and kill -9 now and then, for half a minute
+  the admins got: {200: 7075, 409: 840, 201: 3853, 204: 1174, 'no answer': 181, 404: 15}
+  ok  the server never failed
+  ok  complaints of the devices: []
+  ok  12 members, all inside the network
+  ok  none of the 111 resting addresses is in use
+  ok  5776 log entries, no version missing
+  ok  of 111 addresses given back, 0 were given out again before the lease ended
+  ok  the file is sound
+RESULT: PASS
 ```
 
 ### By hand, on Windows
@@ -312,7 +331,8 @@ Settings are in `control.toml` in the server's folder: address, lease, STUN serv
 ```text
 error: ...\mn-control\control.toml: the relay needs a `tls` entry. Copy it from the line that the relay prints when it starts: tls = ["sha256:..."]. Or write tls = "public-ca" if it has a certificate from a public authority, or tls = "none" to go without protection
 ```
- Everything the admin and the devices can ask is described in [the admin contract](../../contracts/admin-api/README.md) and [the device contract](../../contracts/device-sync/README.md).
+
+Everything the admin and the devices can ask is described in [the admin contract](../../contracts/admin-api/README.md) and [the device contract](../../contracts/device-sync/README.md).
 
 **Backup:** stop the server and copy the whole folder. The copy contains the server's secret key, so protect it. If you ever put it back, whoever you removed since then **is a member again**. The devices notice that the version went back and refuse it, until you run `restored`. That command does three things:
 
@@ -323,7 +343,10 @@ error: ...\mn-control\control.toml: the relay needs a `tls` entry. Copy it from 
 If you forget it, the first device that names its newer version gives it away. The server then says so loudly, once for each device, and lists the device under `devices_ahead` in the status:
 
 ```text
-WARNING_TEXT
+WARNING: desk (device 2) has version 9 of this network, but this database is only at 4.
+Somebody has probably put an older backup back. Then devices that were removed since are
+members again, and the others refuse to go back. Stop the server now, and run:
+  meshnet-control restored <folder>
 ```
 
 (A member that lies can cause this warning too, but nothing more.) One case stays unseen: no device asks while the server is behind, and then you make exactly as many new changes as were lost. The numbers are equal again, although the content is not. A device that has the old version of that number notices nothing until the next change, or until it renews its lease.
@@ -337,7 +360,7 @@ cargo test -p meshnet-control-domain -p meshnet-storage -p meshnet-control
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-control /root/.cargo/bin/cargo test -p meshnet-control-domain -p meshnet-storage -p meshnet-control
 ```
 
-Expect 55 passes on each: 13 for what travels, 17 for the database, 25 for the server. One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 34 to 82 milliseconds later, in five rounds. Server and devices ran on the same computer, so this says nothing about a real network.
+Expect 59 passes on each: 13 for what travels, 17 for the database, 29 for the server. One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 526 to 532 milliseconds later, in five rounds. Of that, 500 are the pause in which the server gathers changes. Server and devices ran on the same computer, so this says nothing about a real network.
 
 ## 5. What works, what doesn't, what is unproven
 
@@ -379,7 +402,8 @@ We also removed or changed 41 single checks in the code, one at a time, and ran 
 
 - **The agent does not use the server.** Only the example program does. Whether the lease is kept is up to the device, so nothing enforces it yet.
 - **The relay still has its own list** of who may talk to whom, given on its command line.
-- **No networks behind a gateway.** One server serves one network, and its addresses cannot be changed later.
+- **It does not know networks behind a [gateway](07-subnet-gateway.md).** Agents can use them, but only through their own config files. The server refuses a rule about such a network and says so, and a snapshot has no place for one.
+- **One server serves one network**, and its addresses cannot be changed later.
 - **You cannot see who is online**, or whether a device has applied its snapshot.
 - **After a restored backup**, addresses given out since then are unknown to the server, and it may give them to somebody else within the lease.
 - **No web page.**

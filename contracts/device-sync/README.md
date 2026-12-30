@@ -126,4 +126,4 @@ A snapshot stored on the device can be checked again with `SignedSnapshot::open_
 
 ## Reserved for later
 
-Published networks behind a gateway (feature 07) will add which networks a device publishes, and rules that name one of them. Both change what a rule means, so `format` becomes 2.
+Networks behind a [gateway](../../docs/features/07-subnet-gateway.md). An agent's own config file can already say which networks a device publishes, and name an address in a rule. A snapshot cannot say either yet. Both change what a rule means, so with them `format` becomes 2.

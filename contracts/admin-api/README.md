@@ -72,4 +72,4 @@ An audit entry. `version` is the version of the network after this:
 
 ## Reserved for later
 
-Several networks, several admins with different rights, and the approval of published networks (feature 07).
+Several networks, several admins with different rights, and the approval of networks behind a [gateway](../../docs/features/07-subnet-gateway.md).
