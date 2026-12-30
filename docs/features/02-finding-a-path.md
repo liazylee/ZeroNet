@@ -221,7 +221,7 @@ The tests, on Linux or Windows:
 cargo test -p meshnet-connectivity -p meshnet-relay
 ```
 
-Expect 64 passes: 16 for formats and signatures, 26 for path logic, 10 for the relay and the whole thing together, 12 for its [TLS](08-relay-tls.md).
+Expect 78 passes on Linux: 21 for formats, signatures and the real socket, 31 for path logic, 12 for the relay and the whole thing together, 14 for its [TLS](08-relay-tls.md) and its program. Six of them are only for Linux, so on Windows we expect 72.
 
 ### Two traps we fell into
 

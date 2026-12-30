@@ -168,7 +168,7 @@ On Linux or Windows:
 cargo test -p meshnet-tls -p meshnet-relay
 ```
 
-Expect 33 passes: 11 for certificates and fingerprints, 10 for the relay, 9 for both together, 3 for the program `meshnet-relay` itself. One more is skipped because it is slow. It sends almost 18 million small messages over one connection, since a TLS key may only be used for about 17 million, and must then be replaced on the way:
+Expect 37 passes on Linux: 11 for certificates and fingerprints, 12 for the relay, 9 for both together, 5 for the program `meshnet-relay` itself. Two are only for Linux, so on Windows we expect 35. One more is skipped because it is slow. It sends almost 18 million small messages over one connection, since a TLS key may only be used for about 17 million, and must then be replaced on the way:
 
 ```sh
 cargo test --release -p meshnet-tls --test tls -- --ignored --nocapture
@@ -265,6 +265,7 @@ relay = { address = "PUBLIC-ADDRESS-OF-THIS-COMPUTER:8080", name = "my-relay", t
 | No silent fallback: a device that expects TLS tells a plain relay nothing, one without TLS gets nowhere at a relay with TLS, and a config without `tls` is refused | Tests on both systems |
 | Two fingerprints: either is accepted. An expired pinned certificate too | Tests on both systems |
 | A changed certificate drops nobody and is used for new connections; a broken or mixed pair changes nothing. Also when nobody reads the relay's output any more | Tests on both systems, one with 16 clients that connect without pause; Linux lab, seen by `openssl` |
+| The relay goes on while nobody reads its output, for example after Ctrl-S in its terminal. Up to 1,000 messages wait then; of later ones only the number is written | Test that starts the program with one worker thread, Linux. By hand on Linux: a stopped terminal, and a pipe on one processor. Before the repair, relay and STUN stood still for everybody |
 | Someone who connects and says nothing delays nobody, and is thrown out after 5 seconds. The same if they stop in the middle of TLS or after it, or send one byte now and then. A device gives up on a silent relay just as fast, and tries again | Tests on both systems |
 | A connection outlives its first TLS key | Slow test, both systems |
 | `"public-ca"` refuses a wrong name, an expired and a self-made certificate | Tests with an authority of our own. Once by hand against two public websites: accepted, and refused under a wrong name |

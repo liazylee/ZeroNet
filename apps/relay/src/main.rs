@@ -4,16 +4,13 @@
 //! public internet. Prints traffic totals whenever they change.
 
 use std::{
-    error::Error,
-    io::{self, Write},
-    net::SocketAddr,
-    path::Path,
-    process::ExitCode,
+    error::Error, io, net::SocketAddr, path::Path, process::ExitCode, sync::LazyLock,
     time::Duration,
 };
 
 use meshnet_connectivity::{PeerId, stun};
 use meshnet_relay::{Config, Relay};
+use meshnet_telemetry::Lines;
 use meshnet_tls::{Acceptor, Certificate, Fingerprint, LOOK_EVERY};
 use tokio::net::{TcpListener, UdpSocket};
 
@@ -117,10 +114,11 @@ async fn run(arguments: Vec<String>) -> Result<(), Box<dyn Error>> {
     relay.serve(listener, acceptor).await
 }
 
-/// Nobody may be reading what we print any more. That is no reason to stop, and with
-/// `println!` it would be one: it panics.
+/// Once the relay runs, everything goes this way. Whoever reads it may stop reading, or be
+/// gone. `println!` would wait or panic then, and the relay would stop for everybody.
 fn say(line: String) {
-    let _ = writeln!(io::stdout(), "{line}");
+    static OUTPUT: LazyLock<Lines> = LazyLock::new(|| Lines::new(io::stdout()));
+    OUTPUT.say(line);
 }
 
 /// Says what is running, and the line that every device needs in its config.

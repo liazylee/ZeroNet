@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::Folder;
+use common::{Folder, people};
 use meshnet_tls::{CERTIFICATE_FILE, Certificate, ClientTls, Connector, KEY_FILE};
 
 /// What a device says first. A relay without TLS answers it.
@@ -130,6 +130,42 @@ async fn it_follows_certificate_changes_after_its_output_is_closed() {
         }
     }
     assert!(program.0.try_wait().unwrap().is_none(), "it stopped");
+}
+
+/// Ctrl-S in a terminal, or a stalled program at the other end of a pipe. A small server may
+/// have one processor, and then a single task that waits holds up all others.
+#[test]
+fn it_serves_everybody_while_nobody_reads_its_output() {
+    // Its report on so many pairs is more than a pipe holds. On Windows a pipe holds less,
+    // and so does a command line.
+    const PAIRS: usize = if cfg!(windows) { 100 } else { 1500 };
+    let mut command = Command::new(env!("CARGO_BIN_EXE_meshnet-relay"));
+    command.env("TOKIO_WORKER_THREADS", "1");
+    for _ in 0..PAIRS {
+        let [one, other] = people().map(|identity| identity.id());
+        command.args(["--allow", &format!("{one}:{other}")]);
+    }
+    let mut program = start_with(&mut command, &["--no-tls"]);
+    let (address, output) = running(&mut program);
+
+    // The report comes after two seconds.
+    let begin = Instant::now();
+    while begin.elapsed() < Duration::from_secs(4) {
+        let mut tcp = TcpStream::connect(address).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        tcp.write_all(REQUEST).unwrap();
+        let mut answer = [0; 4];
+        tcp.read_exact(&mut answer).expect("no answer");
+        assert_eq!(&answer, b"HTTP");
+        sleep(Duration::from_millis(100));
+    }
+
+    // Whoever reads again has missed nothing.
+    let lines = output.lines().map(Result::unwrap);
+    let counted = lines
+        .filter(|line| line.contains(" frames, "))
+        .take(2 * PAIRS);
+    assert_eq!(counted.count(), 2 * PAIRS);
 }
 
 /// Linux lets a program have 1,024 files and connections open, unless told otherwise. If the
