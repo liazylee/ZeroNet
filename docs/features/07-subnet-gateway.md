@@ -93,7 +93,7 @@ From PowerShell, in the repository folder. After the first build it takes less t
 wsl -d MeshNetLab -u root -- bash crates/gateway/lab/demo.sh
 ```
 
-It builds four small internets side by side and removes them afterwards. In each, the gateway stands behind the router of a site, together with a camera and a printer that have no MeshNet and only know their own network. Every machine has a network of its own; the programs are ordinary `ping` and small Python programs.
+It builds four small internets side by side and removes them afterwards. In each, the gateway stands behind the router of a site, together with a camera and a printer that have no MeshNet and only know their own network. Every machine has its own cards, routes and rules, as if it were a separate computer. The programs that talk are the ordinary `ping` and small Python programs.
 
 Real output of the first situation, without the gateway's log at the end:
 
