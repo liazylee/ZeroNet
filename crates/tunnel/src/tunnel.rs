@@ -226,10 +226,18 @@ impl Tunnel {
     ///
     /// Returns `None` if there is nothing to do: a session exists, or no such peer.
     pub fn connect(&mut self, key: &PublicKey) -> Option<Datagram> {
-        let session = &mut self.peers.get_mut(key)?.session;
+        let session = &self.peers.get(key)?.session;
         if session.time_since_last_handshake().is_some() {
             return None;
         }
+        self.call_back(key)
+    }
+
+    /// Starts a handshake although there may be a session, because the peer seems to have
+    /// lost its half: see [`ReceiveError::OldHandshake`]. A peer that is really there
+    /// answers, and a recording cannot. The old session stays until then.
+    pub fn call_back(&mut self, key: &PublicKey) -> Option<Datagram> {
+        let session = &mut self.peers.get_mut(key)?.session;
         match session.format_handshake_initiation(&mut self.buffer, true) {
             TunnResult::WriteToNetwork(bytes) => Some(Datagram {
                 peer: *key,
@@ -287,7 +295,7 @@ impl Tunnel {
                 ReceiveError::UnknownPeer(_) => &mut self.drops.unknown_peer,
                 ReceiveError::NoSession => &mut self.drops.no_session,
                 ReceiveError::Authentication => &mut self.drops.authentication,
-                ReceiveError::Replay => &mut self.drops.replay,
+                ReceiveError::Replay | ReceiveError::OldHandshake(_) => &mut self.drops.replay,
                 ReceiveError::UnderLoad => &mut self.drops.under_load,
                 ReceiveError::InvalidInner(_) => &mut self.drops.invalid_inner,
                 ReceiveError::SourceNotAllowed { .. } => &mut self.drops.source_not_allowed,
@@ -363,6 +371,9 @@ impl Tunnel {
             // The outer message parsed in step 1, so this is about the decrypted contents.
             TunnResult::Err(WireGuardError::InvalidPacket) => {
                 return Err(ReceiveError::InvalidInner(key));
+            }
+            TunnResult::Err(WireGuardError::WrongTai64nTimestamp) => {
+                return Err(ReceiveError::OldHandshake(key));
             }
             TunnResult::Err(error) => return Err(error.into()),
         }

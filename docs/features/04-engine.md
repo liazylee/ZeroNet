@@ -82,6 +82,14 @@ Changing *this* device's own id, address, keys or connection settings is refused
 
 The tunnel library stops calling a silent device after 90 seconds. A laptop that slept for an hour would stay unreachable until someone sent it a packet. So every 30 to 60 seconds the engine looks at each device without a working session and calls it again. The random part keeps a whole network from calling at the same moment. When the path finder reports that a path is back, the agent can call `path_restored` and skip the wait. Two attempts are always at least a second apart, because attempts that cross on the way can cancel each other out.
 
+### A clock that was set back
+
+Each handshake carries the time, and a device refuses one that is older than the last: it could be a recording. But a computer whose clock was corrected backwards, and which then restarts, sends honest handshakes that look just like that. It would be refused until its clock has caught up, which can be hours.
+
+We cannot tell the two apart by looking. So we **call back**: the engine starts a handshake of its own with that device. If the device is really there, it answers, and the session exists. A recording cannot answer. There is at most one such call in five seconds, so playing us a recording again and again achieves next to nothing.
+
+One case is left. If the clocks of **both** devices were set back, for example after a power cut at a place where no computer has a clock with a battery, and somebody plays each of them a handshake recorded earlier, then both refuse each other's calls. They stay apart until one of them restarts with the right clock, or has caught up. Without such an attacker, two wrong clocks do no harm.
+
 ### The secret for path probes
 
 The path finder's test messages need a secret shared by two devices. Both can compute it from their own private tunnel key and the other's public one (Diffie-Hellman), so it is never sent. All four public keys are mixed in. If one side has a wrong key for the other, the secrets differ and nothing is accepted, instead of half working.
@@ -221,7 +229,7 @@ cargo test -p meshnet-engine
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-engine /root/.cargo/bin/cargo test -p meshnet-engine
 ```
 
-Expect 38 passes on each: 1 for the probe secret, 8 for the config, 16 for the engine, 13 for networks behind a gateway. One more is skipped because it waits for the real 90 seconds. To run it, which takes about two and a half minutes at most:
+Expect 39 passes on each: 1 for the probe secret, 8 for the config, 17 for the engine, 13 for networks behind a gateway. One more is skipped because it waits for the real 90 seconds. To run it, which takes about two and a half minutes, and rarely four:
 
 ```powershell
 cargo test -p meshnet-engine --test engine -- --ignored
@@ -241,6 +249,7 @@ cargo test -p meshnet-engine --test engine -- --ignored
 | A refused config changes nothing | Seven different refusals, with traffic after each |
 | Random and damaged input never crashes it or gets past the rules | 20,000 rounds |
 | A device given up on is found again | Real clock, the slow test above |
+| A device that restarts with an earlier clock gets a session again; a recording causes at most one call in five seconds, and never to where it came from | Two versions of one device, the later one with the earlier time |
 | The probe secret is computed correctly | Compared with a [Python calculation](../../crates/engine/tests/probe_key_vector.py) that shares no code with ours |
 
 **Does not work yet:**

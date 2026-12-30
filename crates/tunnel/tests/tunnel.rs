@@ -190,7 +190,8 @@ fn replays_are_rejected() {
     let (mut a, mut b) = pair();
     let start = sealed(&mut a, &packet(A_IP, B_IP, b"x"));
     exchange(vec![start.clone()], &mut b, &mut a);
-    assert_eq!(b.receive(&start, None), Err(ReceiveError::Replay));
+    let old = ReceiveError::OldHandshake(a.public_key());
+    assert_eq!(b.receive(&start, None), Err(old));
 
     let datagram = sealed(&mut a, &packet(A_IP, B_IP, b"pay 100"));
     assert!(b.receive(&datagram, None).unwrap().packet.is_some());

@@ -33,6 +33,8 @@ const NEW_ADDRESS_BURST: u32 = 16;
 const NEW_ADDRESS_INTERVAL: Duration = Duration::from_secs(5);
 /// However often the peer's list changes, ours is not repeated faster.
 const LIST_REPLY_GAP: Duration = Duration::from_secs(1);
+/// Pings that look recorded are answered at most this often, for each address.
+const DOUBTFUL_PONG_GAP: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Route {
@@ -140,6 +142,8 @@ struct Candidate {
     /// Only known from the peer's list so far. Dropped when it leaves the list.
     only_listed: bool,
     last_useful: Instant,
+    /// Until then, pings from here that look recorded get no answer.
+    next_doubtful_pong: Instant,
 }
 
 impl Candidate {
@@ -155,6 +159,7 @@ impl Candidate {
             proven: false,
             only_listed: false,
             last_useful: now,
+            next_doubtful_pong: now,
         }
     }
 
@@ -203,8 +208,9 @@ pub struct PathMachine {
 }
 
 impl PathMachine {
-    /// `first_sequence` must be higher than any this device used with this peer
-    /// before, including before a restart. See [`first_sequence`].
+    /// `first_sequence` should be higher than any this device used with this peer before,
+    /// including before a restart. Otherwise the peer listens only after its next own ping
+    /// was answered. See [`first_sequence`].
     pub fn new(
         config: PathConfig,
         local: PeerId,
@@ -444,7 +450,7 @@ impl PathMachine {
     }
 
     /// Takes a probe that arrived over `from`. Anything rejected leaves the
-    /// machine exactly as it was.
+    /// machine exactly as it was, but a ping that looks recorded may get an answer.
     pub fn handle_probe(
         &mut self,
         from: Route,
@@ -464,6 +470,14 @@ impl PathMachine {
     /// the path: that takes answers to our own pings.
     fn handle_ping(&mut self, from: Route, ping: Probe, now: Instant) -> Result<(), Rejected> {
         if !self.replay.accept(ping.sequence) {
+            // Perhaps the peer restarted with an earlier clock and does not listen to us
+            // either: only a pong can tell it our number. If two devices refused each other
+            // without a word, neither would ever hear a pong again.
+            let known = self.candidates.iter_mut().find(|c| c.route == from);
+            if let Some(candidate) = known.filter(|c| now >= c.next_doubtful_pong) {
+                candidate.next_doubtful_pong = now + DOUBTFUL_PONG_GAP;
+                self.answer(from, &ping);
+            }
             return Err(Rejected::Replayed);
         }
         if let Route::Direct(address) = from {
@@ -479,14 +493,19 @@ impl PathMachine {
                 candidate.next_ping = min(candidate.next_ping, now + self.config.fast_interval);
             }
         }
+        self.answer(from, &ping);
+        Ok(())
+    }
+
+    fn answer(&mut self, from: Route, ping: &Probe) {
         let pong = Probe {
             kind: Kind::Pong,
             sender: self.local,
-            ..ping
+            transaction: ping.transaction,
+            sequence: self.next_sequence,
         };
         self.outgoing
             .push_back((from, pong.seal(&self.key, &self.peer)));
-        Ok(())
     }
 
     fn handle_pong(&mut self, from: Route, pong: Probe, now: Instant) -> Result<(), Rejected> {
@@ -504,6 +523,11 @@ impl PathMachine {
             })
             .ok_or(Rejected::UnknownTransaction)?;
         let (_, sent) = candidate.in_flight.remove(index);
+        catch_up(
+            &mut self.replay,
+            &mut self.peer_list_sequence,
+            pong.sequence,
+        );
 
         let sample = now - sent;
         candidate.rtt = Some(candidate.rtt.map_or(sample, |rtt| (rtt * 7 + sample) / 8));
@@ -558,8 +582,25 @@ impl PathMachine {
     }
 }
 
-/// A starting sequence that is higher after every restart, as long as the
-/// system clock does not go backwards. Two devices' clocks are never compared.
+/// A peer that restarted with an earlier clock counts from a lower number than before, so
+/// everything it sends looks like a recording. A pong to our own random question cannot be
+/// one. So if it says that the peer is far behind what we remember, we forget that. A
+/// little behind is normal: pings can overtake a pong.
+///
+/// Numbers from before are then accepted once more. That is harmless and does not last: a
+/// ping never moves the path, and the next pong puts the number right again.
+fn catch_up(pings: &mut ReplayWindow, list: &mut u64, next: u64) {
+    let far_behind = |highest: u64| highest.saturating_sub(next) >= ReplayWindow::WIDTH;
+    if far_behind(pings.highest()) {
+        *pings = ReplayWindow::starting_at(next);
+    }
+    if far_behind(*list) {
+        *list = next.saturating_sub(1);
+    }
+}
+
+/// A starting sequence that is higher after every restart, unless the system clock was set
+/// back; see [`catch_up`] for that. Two devices' clocks are never compared.
 pub fn first_sequence() -> u64 {
     let since_epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
