@@ -127,7 +127,8 @@ async fn a_device_that_expects_tls_tells_a_plain_relay_nothing() {
     for tls in [pinned(&certificate), ClientTls::PublicCa] {
         let refused = relay.refused_logins();
         let (device, _) = device(address, &alice, tls).await;
-        problem_of(&device).await;
+        let problem = problem_of(&device).await;
+        assert!(problem.contains("runs without TLS"), "{problem}");
         eventually("refusal", || relay.refused_logins() > refused).await;
         assert_eq!(relay.connected(), 0);
     }
@@ -154,17 +155,6 @@ async fn a_device_without_tls_gets_nowhere_at_a_relay_with_tls() {
     let problem = problem_of(&device).await;
     assert!(problem.contains("without TLS"), "{problem}");
     assert_eq!(relay.connected(), 0);
-}
-
-/// Logs in through TLS with a connector that may have been used before.
-async fn login_tls(
-    relay: SocketAddr,
-    connector: &Connector,
-    identity: &Identity,
-) -> Result<Client, ConnectError> {
-    let tcp = TcpStream::connect(relay).await.unwrap();
-    let stream = connector.connect("127.0.0.1", tcp).await?;
-    Ok(login_over(stream, identity, NAME).await.expect("welcome"))
 }
 
 fn copy(from: &Path, to: &Path, file: &str) {

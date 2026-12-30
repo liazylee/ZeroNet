@@ -24,14 +24,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use meshnet_tls::ClientTls;
 use tokio::{
     net::UdpSocket,
     sync::{mpsc, oneshot, watch},
     time::{sleep, sleep_until},
 };
 use tokio_tungstenite::tungstenite::Bytes;
-
-use meshnet_tls::ClientTls;
 
 use crate::{
     addresses::{self, AddressRules},

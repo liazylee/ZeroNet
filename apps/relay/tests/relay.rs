@@ -14,7 +14,7 @@ use meshnet_connectivity::{
     stun,
 };
 use meshnet_relay::{Config, Traffic};
-use meshnet_tls::{Acceptor, Certificate};
+use meshnet_tls::{Acceptor, Certificate, Connector};
 use tokio::{
     net::{TcpSocket, TcpStream, UdpSocket},
     time::{sleep, timeout},
@@ -124,18 +124,23 @@ async fn an_oversized_frame_ends_that_connection_only() {
     assert_eq!(receive(&mut b).await, Some((alice.id(), b"back".to_vec())));
 }
 
+/// With TLS, which has buffers of its own between the relay and the sleeper.
 #[tokio::test]
 async fn a_client_that_stops_reading_does_not_slow_others() {
+    let folder = Folder::new("sleeper");
+    let certificate = Certificate::make(&folder).unwrap();
+    let connector = Connector::new(&ClientTls::Pinned(vec![certificate.fingerprint()]));
     let [alice, sleeper, bob] = people();
     let pairs = vec![(alice.id(), sleeper.id()), (alice.id(), bob.id())];
-    let (relay, address) = start(Config::new(NAME, pairs), Acceptor::plain()).await;
+    let (relay, address) = start(Config::new(NAME, pairs), Acceptor::tls(&certificate)).await;
     // A small receive buffer fills quickly.
     let socket = TcpSocket::new_v4().unwrap();
     socket.set_recv_buffer_size(4096).unwrap();
     let tcp = socket.connect(address).await.unwrap();
-    let _asleep = login_over(Box::new(tcp), &sleeper, NAME).await.unwrap();
-    let mut a = login(address, &alice, NAME).await.unwrap();
-    let mut b = login(address, &bob, NAME).await.unwrap();
+    let asleep = connector.connect("127.0.0.1", tcp).await.unwrap();
+    let _asleep = login_over(asleep, &sleeper, NAME).await.unwrap();
+    let mut a = login_tls(address, &connector, &alice).await.unwrap();
+    let mut b = login_tls(address, &connector, &bob).await.unwrap();
 
     let dropped = || relay.traffic(alice.id(), sleeper.id()).unwrap().dropped;
     timeout(Duration::from_secs(20), async {

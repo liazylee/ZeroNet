@@ -97,7 +97,7 @@ The router's note belongs to one port. If STUN used a different port from the da
 
 ### The relay
 
-A WebSocket connection: ordinary web traffic, which strict networks tend to let through. To log in, the relay sends a random number and the device signs it, together with the relay's name, with its **Ed25519** key. The public half of that key *is* the device's identity. After that, a device only says who a packet is *for*; the relay itself writes who it is *from*. It forwards only between pairs on its list. Each device has a queue of 128 packets, and when that is full new ones are thrown away, so one slow device cannot hold up the rest.
+A WebSocket connection inside [TLS](08-relay-tls.md), like any web page, which strict networks tend to let through. TLS keeps others from listening, and proves to the device that this is its own relay. To log in, the relay sends a random number and the device signs it, together with the relay's name, with its **Ed25519** key. The public half of that key *is* the device's identity. After that, a device only says who a packet is *for*; the relay itself writes who it is *from*. It forwards only between pairs on its list. Each device has a queue of 128 packets, and when that is full new ones are thrown away, so one slow device cannot hold up the rest.
 
 ## What did we choose, and what did we reject?
 
@@ -213,7 +213,7 @@ cargo test -p meshnet-connectivity -p meshnet-relay
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-connectivity /root/.cargo/bin/cargo test -p meshnet-connectivity -p meshnet-relay
 ```
 
-Expect 44 passes on each: 15 for formats and signatures, 19 for path logic, 10 for the relay and the whole thing together.
+Expect 49 passes on each: 15 for formats and signatures, 19 for path logic, 10 for the relay and the whole thing together, 5 for its [TLS](08-relay-tls.md).
 
 ### Two traps we fell into
 
@@ -246,7 +246,7 @@ Expect 44 passes on each: 15 for formats and signatures, 19 for path logic, 10 f
 
 **Known limits:**
 
-- **The relay has no TLS.** Data is protected by the tunnel, but an observer sees which devices talk, and someone in the middle could take over a connection after login. Do not put it on the internet like this.
+- **Probes carry the sender's id in readable form.** [TLS](08-relay-tls.md) hides who talks to whom on the way to the relay. The probes on the direct path do not.
 - **The probe key must be supplied by the caller**, one secret per pair. [Decision 0004](../../records/decisions/0004-device-identity.md) says how: derive it from both devices' tunnel keys.
 - **The relay can read address lists**, though not change them. Whoever runs it learns your local addresses as well as your public one.
 - **Only one local address is found**, that of the network card leading to the STUN server or relay. A second card, or a card used only for the local network, is missed. With another VPN active, the answer may be that VPN's address.

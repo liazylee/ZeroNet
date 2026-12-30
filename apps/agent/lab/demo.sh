@@ -219,7 +219,7 @@ start_relay() { # start_relay [--no-tls]
 start_agents() {
     local device
     for device in "$@"; do
-        "$agent" check "$dir/$device/agent.toml" >/dev/null
+        "$agent" check "$dir/$device/agent.toml" >"$dir/check.log" 2>&1 || fail "the config of $device"
         in_ns "$device" "$agent" run "$dir/$device/agent.toml" >"$dir/$device.log" 2>&1 &
     done
     for device in "$@"; do wait_for 5 'ready:' "$dir/$device.log"; done
@@ -467,7 +467,7 @@ measure() { # measure NAME: both ways, and how busy that kept the relay
     in_ns laptop iperf3 -c 10.77.0.3 -t 5 -O 1 -R >"$dir/down"
     cpu=$((($(relay_cpu_ms) - cpu) * 100 / ($(uptime_ms) - clock)))
     awk -v name="$1" -v cpu="$cpu" '/receiver/ {rate[FILENAME ~ /up$/] = $7 " " $8}
-        END {printf "%-16s laptop to server %s, server to laptop %s, relay busy %d%% of one core\n", name, rate[1], rate[0], cpu}' "$dir/up" "$dir/down"
+        END {printf "%-18s laptop to server %s, server to laptop %s, relay busy %d%% of one core\n", name, rate[1], rate[0], cpu}' "$dir/up" "$dir/down"
 }
 speed() {
     make_internet speed

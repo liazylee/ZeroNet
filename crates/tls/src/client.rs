@@ -46,6 +46,8 @@ pub enum ConnectError {
     NotConfirmed(CertificateError),
     #[error("it does not speak TLS")]
     NotTls,
+    #[error("it hung up when TLS began. Perhaps it runs without TLS, or is full")]
+    HungUp,
     #[error("the TLS handshake failed: {0}")]
     Failed(io::Error),
 }
@@ -96,6 +98,7 @@ fn explain(error: io::Error) -> ConnectError {
             why => ConnectError::NotConfirmed(why.clone()),
         },
         Some(rustls::Error::InvalidMessage(_)) => ConnectError::NotTls,
+        None if error.kind() == io::ErrorKind::UnexpectedEof => ConnectError::HungUp,
         _ => ConnectError::Failed(error),
     }
 }

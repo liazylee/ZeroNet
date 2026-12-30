@@ -36,7 +36,7 @@ You run the agent on `laptop`. `server` is already running, behind another route
 1. **Read everything first.** The config and the two secret keys are read and checked. A mistake ends the program before it has touched your system.
 2. **Open a UDP port**, for the encrypted traffic.
 3. **Create the virtual card** and give it the address `10.77.0.2`. The system also learns one new **route**: "packets for `10.77.0.0/24` go into this card". Only those. Your other traffic keeps its normal way out.
-4. **Look for the server.** The agent logs in to the relay. Both devices tell each other, through it, where they might be reached directly, and start testing those addresses. The log says `relay: connected`.
+4. **Look for the server.** The agent connects to the relay, checks that it is [the right one](08-relay-tls.md), and logs in. Both devices tell each other, through it, where they might be reached directly, and start testing those addresses. The log says `relay: connected`.
 5. **Shake hands.** Within two seconds, or as soon as there is a path, one side sends the first message of a **handshake**. Both prove who they are and agree on fresh keys: `server: encrypted session ready`.
 6. **You type `ping 10.77.0.3`.** The system looks at its routes and puts the packet into the virtual card. There is no cable behind that card. There is our reader task, which puts the packet in the queue.
 7. **The loop takes it.** The engine asks: whose address is this, and may we ping them? Yes, so it encrypts the packet for `server`, and the path finder sends it by the best way known at that moment. In the first seconds that is the relay.
@@ -225,12 +225,20 @@ path_id = "3315bb82710aeeb7c7a0161416070f3ab751446baf802716f5df5610a6940d9d"
 **2. On the relay machine**, with its own address on the network card in place of `203.0.113.1`, and the two `path_id`s:
 
 ```bash
-./target/release/meshnet-relay --listen 0.0.0.0:8080 --stun 203.0.113.1:3478 --name my-relay --allow LAPTOP_PATH_ID:SERVER_PATH_ID
+./target/release/meshnet-relay --tls ~/meshnet-relay --listen 0.0.0.0:8080 --stun 203.0.113.1:3478 --name my-relay --allow LAPTOP_PATH_ID:SERVER_PATH_ID
+```
+
+The first time, this makes a certificate in `~/meshnet-relay`. It then prints the line that every device needs:
+
+```text
+relay "my-relay" on tcp 0.0.0.0:8080 with TLS, STUN on udp 203.0.113.1:3478
+the line for every device's config, below [connection]:
+relay = { address = "PUBLIC-ADDRESS-OF-THIS-COMPUTER:8080", name = "my-relay", tls = ["sha256:fd441a2b168ebf806d8bafb8a41048f9d1ac4fc68fce9dd17117efbd0c1081c8"] }
 ```
 
 Its firewall must let in TCP 8080 and UDP 3478.
 
-**3. On `laptop`**, write `~/meshnet/agent.toml`. Every field is explained in [the engine's page](04-engine.md#3-the-config-file). Paste the two lines that **server** printed under `[[peers]]`.
+**3. On `laptop`**, write `~/meshnet/agent.toml`. Every field is explained in [the engine's page](04-engine.md#3-the-config-file). Paste the two lines that **server** printed under `[[peers]]`, and the line that the **relay** printed under `[connection]`, with the relay's address.
 
 ```toml
 [device]
@@ -244,7 +252,7 @@ path_key_file = "path.key"
 [connection]
 listen = "0.0.0.0:41000"
 stun_server = "203.0.113.1:3478"
-relay = { address = "203.0.113.1:8080", name = "my-relay" }
+relay = { address = "203.0.113.1:8080", name = "my-relay", tls = ["sha256:..."] }
 
 [[peers]]
 name = "server"
@@ -272,7 +280,7 @@ sudo ./target/release/meshnet-agent run ~/meshnet/agent.toml
 
 | If you see | Then |
 |---|---|
-| `relay: still not connected` | The relay is not running, its firewall blocks TCP 8080, or its `--name` or `--allow` does not match |
+| `relay: still not connected` | The rest of the line says why. [All reasons](08-relay-tls.md#by-hand) |
 | `relay: connected`, but no `path is` line | The other agent is not running, or a key or `path_id` was copied wrongly |
 | `path is`, but no answer to ping | A missing rule: look at "refused by the rules" on both sides. Or the server's own firewall |
 | `cannot create the virtual card` | Not root, or another agent is running |
@@ -298,7 +306,7 @@ sudo ./target/release/meshnet-agent run ~/meshnet/agent.toml
 
 **What is not safe:**
 
-- **The relay connection has no TLS.** Your data stays encrypted by the tunnel, but anyone on the way sees which devices talk, when and how much, and can disturb the connection.
+- **Not everything is hidden.** The relay connection is protected by [TLS](08-relay-tls.md), but whoever is on the way sees that you use the relay, when and how much. Attempts to connect directly show the device's id.
 - **Whoever can edit the config decides everything.** Protect the file like a key.
 - **Secret keys lie unencrypted on disk.** On Linux only your own user can read them, and `check` and `run` warn if others can. On **Windows they get whatever permissions the folder has**; the program neither sets nor checks them.
 - **The agent runs as root the whole time**, although it needs that only to create the card.

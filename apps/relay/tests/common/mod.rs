@@ -14,7 +14,7 @@ use meshnet_connectivity::{
     relay_protocol::{WELCOME, decode_datagram, encode_datagram, encode_login},
 };
 use meshnet_relay::{Config, Relay};
-use meshnet_tls::{Acceptor, Stream};
+use meshnet_tls::{Acceptor, ConnectError, Connector, Stream};
 use tokio::{
     net::{TcpListener, TcpStream},
     time::{sleep, timeout},
@@ -46,6 +46,17 @@ pub async fn login_over(stream: Stream, identity: &Identity, name: &str) -> Opti
     let login = encode_login(identity, name, challenge.as_ref().try_into().unwrap());
     client.send(Message::binary(login)).await.ok()?;
     (client.next().await?.ok()?.into_data() == WELCOME).then_some(client)
+}
+
+/// Logs in through TLS with a connector that may have been used before.
+pub async fn login_tls(
+    relay: SocketAddr,
+    connector: &Connector,
+    identity: &Identity,
+) -> Result<Client, ConnectError> {
+    let tcp = TcpStream::connect(relay).await.unwrap();
+    let stream = connector.connect("127.0.0.1", tcp).await?;
+    Ok(login_over(stream, identity, NAME).await.expect("welcome"))
 }
 
 pub async fn receive(client: &mut Client) -> Option<(PeerId, Vec<u8>)> {
