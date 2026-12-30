@@ -1,6 +1,6 @@
 # 03: Addresses, route conflicts and access rules
 
-> **This is decision logic only.** The code answers "may this packet pass?" and "do these networks clash?". The [engine](04-engine.md) asks the first question for every packet, but no running program uses the engine yet, so today it protects nothing.
+> **This is decision logic only.** The code answers "may this packet pass?" and "do these networks clash?". The [engine](04-engine.md) asks the first question for every packet, and the [agent](05-agent.md) runs that engine. Nothing asks the second question yet, so clashes are not detected in practice.
 
 ## First, what does `192.168.10.0/24` mean?
 

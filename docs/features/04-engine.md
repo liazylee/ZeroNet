@@ -1,6 +1,6 @@
 # 04: The engine, where identity, rules and tunnel meet
 
-> **This is not yet a program you can use.** It is a library that decides about packets, tested with several pretend devices inside one process. It has no virtual network card and no connection to a network. The program that adds those, `apps/agent`, comes next.
+> **This is a library, not a program.** It decides about packets, and was tested with several pretend devices inside one process. It has no virtual network card and no connection to a network. The program that adds those is the [agent](05-agent.md).
 
 ## 1. What problem does this solve?
 
@@ -80,7 +80,7 @@ Changing *this* device's own id, address, keys or connection settings is refused
 
 ### Not giving up
 
-The tunnel library stops calling a silent device after 90 seconds. A laptop that slept for an hour would stay unreachable until someone sent it a packet. So every 30 to 60 seconds the engine looks at each device without a working session and calls it again. The random part keeps a whole network from calling at the same moment. When the path finder reports that a path is back, the agent can call `path_restored` and skip the wait.
+The tunnel library stops calling a silent device after 90 seconds. A laptop that slept for an hour would stay unreachable until someone sent it a packet. So every 30 to 60 seconds the engine looks at each device without a working session and calls it again. The random part keeps a whole network from calling at the same moment. When the path finder reports that a path is back, the agent can call `path_restored` and skip the wait. Two attempts are always at least a second apart, because attempts that cross on the way can cancel each other out.
 
 ### The secret for path probes
 
@@ -101,7 +101,7 @@ network = "10.77.0.0/24"              # the whole virtual network
 tunnel_key_file = "tunnel.key"        # secret: proves who we are. Only the file's name goes here
 path_key_file = "path.key"            # secret: our postal address on the relay
 
-[connection]                          # for the future agent program; the engine ignores it
+[connection]                          # for the agent program; the engine ignores it
 listen = "0.0.0.0:41000"              # local UDP port
 stun_server = "203.0.113.1:3478"      # tells us what our public address is
 relay = { address = "203.0.113.1:8080", name = "relay.example" }
@@ -203,7 +203,7 @@ cargo test -p meshnet-engine
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-engine /root/.cargo/bin/cargo test -p meshnet-engine
 ```
 
-Expect 22 passes on each: 1 for the probe secret, 6 for the config, 15 for the engine. One more is skipped because it waits for the real 90 seconds. To run it, which takes about two and a half minutes at most:
+Expect 24 passes on each: 1 for the probe secret, 7 for the config, 16 for the engine. One more is skipped because it waits for the real 90 seconds. To run it, which takes about two and a half minutes at most:
 
 ```powershell
 cargo test -p meshnet-engine --test engine -- --ignored
@@ -227,12 +227,11 @@ cargo test -p meshnet-engine --test engine -- --ignored
 
 **Does not work yet:**
 
-- **There is nothing to run.** No virtual card, no sockets.
 - **IPv4 only**, and no networks behind a gateway. A config that asks for one is refused.
 - **Network error messages are dropped**, including "your packet is too big".
 - **A few drops are not counted.** The tunnel library keeps at most 256 packets per device while waiting for a handshake, and silently discards the rest.
 - **Replaced keys must be replaced everywhere.** Nothing distributes configs yet; you copy them by hand.
-- **Key files are not checked for safe permissions.**
+- **The engine does not check key files for safe permissions.** The [agent](05-agent.md) warns about them on Linux, not on Windows.
 
 **Unproven:** real programs, real networks, speed, and more than three devices.
 
@@ -251,7 +250,7 @@ In reading order:
 | Word | Meaning |
 |---|---|
 | **Engine** | The part that decides about every packet. It never touches the network itself |
-| **Agent** | The future program around it, with a virtual card and sockets |
+| **Agent** | The [program](05-agent.md) around it, with a virtual card and sockets |
 | **Tunnel key** | Proves who a device is. The only thing access rules trust |
 | **Path key, path id** | A device's postal address on the relay |
 | **Datagram** | One encrypted message on the outside. A *packet* is what is inside |

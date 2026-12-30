@@ -4,7 +4,7 @@ A self-hosted mesh VPN, written in Rust and built from the ground up to learn ho
 
 MeshNet aims to let remote computers reach each other as if they shared one private network. Devices connect directly when they can and fall back to a relay you run yourself when they cannot. Every packet is encrypted and checked against explicit access rules.
 
-> **Status: work in progress.** The core libraries and the relay work and are tested, but there is **no usable VPN program yet**. The code has not had a security audit. Do not use it to protect anything real.
+> **Status: work in progress.** There is a first program you can run, the [agent](docs/features/05-agent.md). It works between simulated routers in a Linux lab; it has not been tried on the real internet, and its network card has never been created on Windows. The relay has no TLS yet and the code has not had a security audit. Do not use it to protect anything real.
 
 ## What is built
 
@@ -14,7 +14,7 @@ MeshNet aims to let remote computers reach each other as if they shared one priv
 | [Finding a path](docs/features/02-finding-a-path.md) | STUN, UDP hole punching, and automatic fallback to a relay | Library and relay server; live demo on Linux with simulated routers |
 | [Addresses and access rules](docs/features/03-addresses-and-access.md) | Virtual address assignment, route conflict detection, default-deny firewall | Library |
 | [Engine](docs/features/04-engine.md) | Joins identity, access rules and tunnel, so no packet skips a check | Library, tested in memory |
-| Agent | The background program: virtual network card, engine and path finder together | In progress |
+| [Agent](docs/features/05-agent.md) | The program that runs on each device: virtual network card, engine and path finder together | Works in the Linux lab; on Windows only its in-memory tests have run |
 
 Planned: a control server, a web admin interface, subnet gateways for devices that cannot run a client, and installers. macOS is a target platform, but nothing has been run on it yet.
 
@@ -61,7 +61,7 @@ Follow a laptop reaching one machine on a factory network:
 cargo run -p meshnet-policy --example site_access
 ```
 
-These examples run in memory and change nothing on your system. The live tunnel and hole-punching demos need Linux and root; each [feature page](docs/features/) gives the commands and expected output.
+These examples run in memory and change nothing on your system. The live demos, including three complete devices behind simulated routers (`apps/agent/lab/demo.sh`), need Linux and root; each [feature page](docs/features/) gives the commands and expected output.
 
 ## Project layout
 
@@ -73,7 +73,7 @@ These examples run in memory and change nothing on your system. The live tunnel 
 | `crates/policy` | Access rules and stateful firewall |
 | `crates/engine` | Applies identity and rules to every packet |
 | `apps/relay` | Relay and STUN server |
-| `apps/agent` | Background program (in progress) |
+| `apps/agent` | The program that runs on each device |
 | `docs/` | Feature guides and the original design |
 | `records/decisions/` | Options compared before building, and why one was chosen |
 

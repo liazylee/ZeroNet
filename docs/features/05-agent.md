@@ -169,7 +169,7 @@ What to look for:
 - **3: the greedy guest.** Guest's config says it may use TCP on the server. Its own agent agreed ("0 refused", in the totals) and sent the packets. The *server* refused them.
 - **4: revoking.** The 41 packets that the server refused to send are the server's system trying again and again to continue the stopped download.
 - **5: the secret.** A recognisable text was in the pings and the files. The capture in the middle contains all traffic, by relay and direct, and the text is not in it. On the virtual card, before encryption, it is there hundreds of thousands of times, so the search does work.
-- **The cut.** The pause is two seconds at most until the path changes, plus the time until TCP tries again. TCP waits longer after each failure. In six runs we saw 1.6 to 3.4 seconds.
+- **The cut.** The pause is two seconds at most until the path changes, plus the time until TCP tries again. TCP waits longer after each failure. In eleven runs we saw 1.6 to 3.4 seconds.
 - **"IPv6, not supported"** is normal: Linux tries IPv6 on every new card, unasked.
 
 Two more situations take longer, so they are separate:
