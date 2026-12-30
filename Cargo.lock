@@ -815,6 +815,7 @@ version = "0.1.0"
 dependencies = [
  "meshnet-connectivity",
  "meshnet-engine",
+ "route_manager",
  "tokio",
  "tun-rs",
 ]

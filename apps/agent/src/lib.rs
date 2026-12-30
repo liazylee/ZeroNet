@@ -8,4 +8,5 @@ pub mod agent;
 pub mod card;
 pub mod config_file;
 pub mod keygen;
+pub mod local_networks;
 pub mod report;
