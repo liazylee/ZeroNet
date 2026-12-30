@@ -22,6 +22,8 @@ struct Kernel {
     broken: bool,
     /// The program is not installed.
     missing: bool,
+    /// It was built without JSON, so it cannot list the rules.
+    without_json: bool,
     changes: Vec<Change>,
 }
 
@@ -61,7 +63,14 @@ impl Nft for FakeNft {
     }
 
     fn list(&mut self) -> Result<String, Error> {
-        let table = match self.kernel.borrow().table {
+        let kernel = self.kernel.borrow();
+        if kernel.missing {
+            return Err(Error::NftMissing);
+        }
+        if kernel.without_json {
+            return Err(Error::Nft("JSON support not compiled-in".into()));
+        }
+        let table = match kernel.table {
             Some(_) => r#"{"table": {"family": "ip", "name": "meshnet", "handle": 7}}"#,
             None => r#"{"table": {"family": "ip6", "name": "meshnet", "handle": 7}}"#,
         };
@@ -297,6 +306,50 @@ fn what_others_remove_is_put_back() {
     assert!(!gateway.publish(&[lan("eth0")]).unwrap().restored);
 }
 
+/// As above, but nobody can see that the rules are gone.
+#[test]
+fn rules_that_nobody_can_list_are_sent_again_at_every_look() {
+    let computer = Computer::new();
+    computer.kernel.borrow_mut().without_json = true;
+    let mut gateway = computer.open();
+    gateway.publish(&[lan("eth0")]).unwrap();
+    let table = computer.table();
+    computer.kernel.borrow_mut().table = None;
+    let report = gateway.publish(&[lan("eth0")]).unwrap();
+    assert_eq!(computer.table(), table);
+    assert!(!report.restored, "nobody knows that");
+    assert!(report.blockers.is_err());
+    assert_eq!(computer.forwarding(), ["eth0", "meshnet0"]);
+    drop(gateway);
+    computer.assert_untouched();
+}
+
+#[test]
+fn when_the_rules_may_be_gone_and_cannot_be_sent_nothing_is_forwarded() {
+    let computer = Computer::new();
+    let mut gateway = computer.open();
+    gateway.publish(&[lan("eth0")]).unwrap();
+    // The old rules are certainly there, and still guard what is open.
+    computer.kernel.borrow_mut().broken = true;
+    gateway.publish(&[lan("eth0"), lan("eth1")]).unwrap_err();
+    assert_eq!(computer.forwarding(), ["eth0", "meshnet0"]);
+
+    // Somebody removes the program, and maybe the rules with it.
+    computer.kernel.borrow_mut().missing = true;
+    let error = gateway.publish(&[lan("eth0")]).unwrap_err();
+    assert!(matches!(error, Error::NftMissing));
+    assert_eq!(computer.forwarding(), [""; 0]);
+
+    let mut kernel = computer.kernel.borrow_mut();
+    (kernel.missing, kernel.broken, kernel.table) = (false, false, None);
+    drop(kernel);
+    gateway.publish(&[lan("eth0")]).unwrap();
+    assert!(computer.table().contains(GUARD));
+    assert_eq!(computer.forwarding(), ["eth0", "meshnet0"]);
+    drop(gateway);
+    computer.assert_untouched();
+}
+
 #[test]
 fn a_lan_can_move_to_another_card_or_vanish() {
     let computer = Computer::new();
@@ -365,6 +418,48 @@ fn rules_that_cannot_be_removed_are_not_forgotten() {
     assert!(matches!(error, Error::NftMissing));
     assert_eq!(computer.forwarding(), [""; 0]);
     computer.kernel.borrow_mut().missing = false;
+    assert!(computer.try_open().unwrap().1);
+    computer.assert_untouched();
+}
+
+/// The kernel copies the settings for all cards into each new network namespace, with the
+/// note of a gateway that runs in the first one. There is nothing to put back here, so this
+/// is not a reason to demand `nft` from an ordinary device.
+#[test]
+fn a_note_that_was_copied_from_another_place_is_no_leftover() {
+    for (missing, without_json) in [(false, false), (true, false), (false, true)] {
+        let computer = Computer::new();
+        computer.set("all", "tag", "1296975617"); // rules are in force
+        computer.kernel.borrow_mut().missing = missing;
+        computer.kernel.borrow_mut().without_json = without_json;
+        let (mut gateway, leftovers) = computer.try_open().unwrap();
+        assert!(!leftovers, "missing: {missing}, no JSON: {without_json}");
+        gateway.publish(&[]).unwrap();
+        drop(gateway);
+        // Without nft nobody has looked for the rules, so the next start should.
+        assert_eq!(computer.tag("all") == "0", !missing);
+
+        // It can become a gateway all the same.
+        computer.kernel.borrow_mut().missing = false;
+        let mut gateway = computer.open();
+        gateway.publish(&[lan("eth0")]).unwrap();
+        drop(gateway);
+        computer.assert_untouched();
+    }
+}
+
+/// The same note, but it is ours, and the cards with the other ones are gone.
+#[test]
+fn rules_that_are_left_without_any_card_are_found_too() {
+    let computer = Computer::new();
+    let mut gateway = computer.open();
+    gateway.publish(&[lan("eth0")]).unwrap();
+    std::mem::forget(gateway);
+    computer.unplug("eth0");
+    computer.unplug("meshnet0");
+    computer.kernel.borrow_mut().broken = true;
+    assert!(matches!(computer.try_open(), Err(Error::Nft(_))));
+    computer.kernel.borrow_mut().broken = false;
     assert!(computer.try_open().unwrap().1);
     computer.assert_untouched();
 }
