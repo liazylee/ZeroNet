@@ -201,7 +201,7 @@ fn lan(card: &str) -> Lan {
     }
 }
 
-const GUARD: &str = r#"iifname "eth0" oifname != "eth0" counter drop"#;
+const GUARD: &str = r#"iifname "eth0" counter drop"#;
 
 #[test]
 fn only_the_two_cards_forward_and_never_without_the_rules() {

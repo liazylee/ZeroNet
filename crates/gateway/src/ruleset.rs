@@ -63,9 +63,13 @@ pub fn removal() -> &'static str {
 /// The whole table, replacing an older one in a single step.
 ///
 /// `guarded` are cards that forward only because we switched it on. Machines there could
-/// now use this computer as a router to its other networks, which they could not before.
-/// So whatever comes from there goes into the mesh as an answer, or nowhere else. Out by the
-/// same card it may go: a bridge passes on like that what its own ports say to each other.
+/// now use this computer as a router, which they could not before: into its other networks,
+/// but also out by the same card, under its name and past whatever stops them there.
+/// So whatever comes from there goes into the mesh as an answer, or nowhere.
+///
+/// The exception is a bridge. The kernel may show us what its own ports say to each other,
+/// which is nothing that we have made possible. The rule must name what is allowed:
+/// `iifkind != "bridge"` is never true for a real network card, as that has no kind at all.
 pub fn render(mesh: &Mesh, lans: &[Lan], guarded: &[&CardName]) -> String {
     let Mesh {
         card,
@@ -83,7 +87,8 @@ pub fn render(mesh: &Mesh, lans: &[Lan], guarded: &[&CardName]) -> String {
     for lan in guarded {
         let _ = writeln!(
             guard,
-            r#"        iifname "{lan}" oifname != "{lan}" counter drop"#
+            r#"        iifname "{lan}" meta iifkind "bridge" oifname "{lan}" counter accept
+        iifname "{lan}" counter drop"#
         );
     }
     // Virtual addresses come out of the mesh card, where the engine has checked them, or from
@@ -152,7 +157,8 @@ table ip meshnet {
         oifname "meshnet0" ct state established,related counter accept
         iifname "meshnet0" counter drop
         oifname "meshnet0" counter drop
-        iifname "eth0" oifname != "eth0" counter drop
+        iifname "eth0" meta iifkind "bridge" oifname "eth0" counter accept
+        iifname "eth0" counter drop
     }
     chain postrouting {
         type nat hook postrouting priority srcnat; policy accept;
