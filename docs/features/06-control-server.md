@@ -385,7 +385,7 @@ Expect 59 passes on each: 13 for what travels, 17 for the database, 29 for the s
 | A snapshot is enough to run a device | Two [engines](04-engine.md) built from two snapshots pass a packet, and stop when the rule is gone |
 | What the admin writes about the relay reaches the device unchanged | Each of the three ways to write `tls`: the config made from a snapshot equals the one from a file |
 
-We also removed or changed 41 single checks in the code, one at a time, and ran the tests again. Each time at least one test failed.
+We also removed or changed 54 single checks in the code, one at a time, and ran the tests again. Each time at least one test failed.
 
 **What is not safe:**
 
