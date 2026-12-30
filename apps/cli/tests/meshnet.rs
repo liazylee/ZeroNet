@@ -2,7 +2,8 @@
 
 use std::{
     ffi::OsString,
-    process::{Command, Output},
+    io,
+    process::{Command, Output, Stdio},
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering::Relaxed},
@@ -51,12 +52,29 @@ fn answer(document: String) -> (OsString, AbortHandle) {
     (place, server.abort_handle())
 }
 
-fn meshnet(words: &[&str], place: &OsString) -> (Output, String) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_meshnet"));
+const PROGRAM: &str = env!("CARGO_BIN_EXE_meshnet");
+
+fn command(words: &[&str], place: &OsString) -> Command {
+    let mut command = Command::new(PROGRAM);
     command.args(words).arg("--socket").arg(place);
+    command
+}
+
+/// Runs it and returns what it wrote, too.
+fn run(mut command: Command) -> (Output, String) {
     let output = block_in_place(|| command.output()).unwrap();
     let text = String::from_utf8(output.stdout.clone()).unwrap();
     (output, text)
+}
+
+fn meshnet(words: &[&str], place: &OsString) -> (Output, String) {
+    run(command(words, place))
+}
+
+/// A pipe whose other end is closed.
+fn nobody_reads() -> Stdio {
+    let (_, writer) = io::pipe().unwrap();
+    writer.into()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -164,4 +182,92 @@ async fn an_answer_that_makes_no_sense_cannot_control_the_terminal_either() {
     assert!(error.contains(r"\u{1b}[2J"), "{error:?}");
     let line = error.trim_end();
     assert!(!line.contains(char::is_control), "{error:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_exit_code_does_not_depend_on_who_reads() {
+    let mut gone = healthy();
+    gone.peers[0].last_answer_seconds = Some(60);
+    let (good, server) = answer(healthy().to_json());
+    let (bad, other_server) = answer(gone.to_json());
+    for (words, place, code) in [
+        (&["status"][..], &good, 0),
+        (&["diagnose"], &bad, 1),
+        (&["stop"], &good, 2),
+        (&["status"], &new_place(), 3),
+        (&["diagnose"], &new_place(), 3),
+    ] {
+        let mut command = command(words, place);
+        command.stdout(nobody_reads()).stderr(nobody_reads());
+        let status = block_in_place(|| command.status()).unwrap();
+        assert_eq!(status.code(), Some(code), "{words:?}");
+    }
+    server.abort();
+    other_server.abort();
+}
+
+/// Such as to a file on a full disk. A script must not take what is there for the answer.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_cannot_be_written_is_a_problem() {
+    let full = || {
+        let file = std::fs::File::options().write(true).open("/dev/full");
+        Stdio::from(file.unwrap())
+    };
+    let (place, server) = answer(healthy().to_json());
+    for words in [
+        &["status"][..],
+        &["peers"],
+        &["diagnose"],
+        &["status", "--json"],
+        &["--help"],
+    ] {
+        let mut told = command(words, &place);
+        told.stdout(full());
+        let (output, _) = run(told);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{words:?}");
+        assert!(error.contains("cannot write"), "{words:?}: {error}");
+
+        let mut untold = command(words, &place);
+        untold.stdout(full()).stderr(full());
+        let (output, _) = run(untold);
+        assert_eq!(output.status.code(), Some(1), "{words:?}");
+    }
+    server.abort();
+}
+
+/// They come from whoever answers at a place that the user names.
+#[tokio::test(flavor = "multi_thread")]
+async fn senseless_numbers_and_endless_names_are_no_reason_to_crash() {
+    let highest = u64::MAX.to_string();
+    let enlarge = |line: &str| {
+        let value = line.rsplit(' ').next().unwrap().trim_end_matches(',');
+        if value.parse::<u64>().is_ok() && !line.contains("version") {
+            line.replace(value, &highest)
+        } else {
+            line.into()
+        }
+    };
+    let document = healthy().to_json();
+    let huge: Vec<_> = document.lines().map(enlarge).collect();
+    let mut status = Status::from_json(&huge.concat()).unwrap();
+    assert_eq!(status.packets.dropped.arriving_too_fast, u64::MAX);
+    assert_eq!(status.peers[0].last_answer_seconds, Some(u64::MAX));
+    status.peers.push(healthy().peers.remove(0));
+    status.peers[1].name = "n".repeat(70_000).into();
+    let (place, server) = answer(status.to_json());
+    for (words, code, shown) in [
+        (&["status"][..], 0, "18446744073709551615 packets passed"),
+        (&["peers"], 0, "18446744.1 TB"),
+        (&["diagnose"], 1, "18446744073709551615 packets dropped"),
+    ] {
+        let (output, text) = meshnet(words, &place);
+        assert_eq!(output.status.code(), Some(code), "{words:?}");
+        assert!(text.contains(shown), "{words:?}");
+        // The long name does not make the other lines long.
+        let long = text.lines().filter(|line| line.len() > 1000).count();
+        assert!(long <= 1, "{words:?}: {long}");
+    }
+    server.abort();
 }

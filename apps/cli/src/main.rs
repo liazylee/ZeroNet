@@ -2,6 +2,9 @@
 //!
 //! All three show the same document. This program changes nothing and needs no special rights.
 
+// They panic if the text cannot be written, and the exit code is lost: see `print`, `complain`.
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 mod diagnose;
 mod view;
 
@@ -22,7 +25,7 @@ options:
   --json              print the agent's own answer, for programs
   --socket <place>    where the agent answers, if it was started with the same option
 
-exit code: 0 good, 1 a problem was found, 2 wrong usage, 3 the agent is not running";
+exit code: 0 good, 1 a problem, 2 wrong usage, 3 the agent is not running";
 
 /// Scripts rely on these numbers.
 mod exit {
@@ -53,13 +56,12 @@ async fn main() -> ExitCode {
         .iter()
         .any(|word| word == "--help" || word == "-h")
     {
-        print(USAGE);
-        return exit::GOOD.into();
+        return print(USAGE, exit::GOOD).into();
     }
     match parse(arguments) {
         Ok(request) => run(&request).await.into(),
         Err(mistake) => {
-            eprintln!("error: {mistake}\n\n{USAGE}");
+            complain(&format!("error: {mistake}\n\n{USAGE}"));
             exit::USAGE.into()
         }
     }
@@ -98,18 +100,18 @@ async fn run(request: &Request) -> u8 {
     let text = match fetch(&request.place).await {
         Ok(text) => text,
         Err(FetchError::NotRunning) => {
+            let place = &request.place;
             if request.command == Command::Diagnose && !request.json {
-                print(&diagnose::report(&[diagnose::not_running(&request.place)]));
-            } else {
-                let place = &request.place;
-                eprintln!(
-                    "the agent is not running (nobody answers at {place}). What to do: meshnet diagnose"
-                );
+                let report = diagnose::report(&[diagnose::not_running(place)]);
+                return print(&report, exit::NOT_RUNNING);
             }
+            complain(&format!(
+                "the agent is not running (nobody answers at {place}). What to do: meshnet diagnose"
+            ));
             return exit::NOT_RUNNING;
         }
         Err(error) => {
-            eprintln!("error: {error}");
+            complain(&format!("error: {error}"));
             return exit::PROBLEM;
         }
     };
@@ -119,7 +121,9 @@ async fn run(request: &Request) -> u8 {
             // It may quote what it could not understand.
             let error = error.to_string();
             let error = printable(&error);
-            eprintln!("error: cannot understand the agent's answer: {error}");
+            complain(&format!(
+                "error: cannot understand the agent's answer: {error}"
+            ));
             return exit::PROBLEM;
         }
     };
@@ -127,22 +131,35 @@ async fn run(request: &Request) -> u8 {
         Command::Diagnose => diagnose::findings(&status),
         _ => Vec::new(),
     };
-    match request.command {
-        _ if request.json => print(printable_json(&text).trim_end()),
-        Command::Status => print(&view::status(&status)),
-        Command::Peers => print(&view::peers(&status)),
-        Command::Diagnose => print(&diagnose::report(&findings)),
-    }
-    if diagnose::problems(&findings) > 0 {
+    let code = if diagnose::problems(&findings) > 0 {
         exit::PROBLEM
     } else {
         exit::GOOD
+    };
+    match request.command {
+        _ if request.json => print(printable_json(&text).trim_end(), code),
+        Command::Status => print(&view::status(&status), code),
+        Command::Peers => print(&view::peers(&status), code),
+        Command::Diagnose => print(&diagnose::report(&findings), code),
     }
 }
 
-/// Unlike `println!`, does not mind if the reader has gone, as in `meshnet peers | head -1`.
-fn print(text: &str) {
-    let _ = writeln!(io::stdout(), "{text}");
+/// Returns `code`, unless the text could not be written.
+fn print(text: &str, code: u8) -> u8 {
+    let mut output = io::stdout().lock();
+    match writeln!(output, "{text}").and_then(|()| output.flush()) {
+        // The reader has seen enough, as in `meshnet peers | head -1`.
+        Err(error) if error.kind() != io::ErrorKind::BrokenPipe => {
+            complain(&format!("error: cannot write the answer: {error}"));
+            exit::PROBLEM
+        }
+        _ => code,
+    }
+}
+
+/// If nobody can be told, the exit code still says it.
+fn complain(text: &str) {
+    let _ = writeln!(io::stderr(), "{text}");
 }
 
 #[cfg(test)]

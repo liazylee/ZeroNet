@@ -4,7 +4,7 @@ use meshnet_telemetry::{
     Lan, LanState, Location, Path, Peer, Relay, RelayProblemKind, RelayState, Session, Status,
 };
 
-use crate::view::duration;
+use crate::view::{duration, width};
 
 /// How long things may take after a start before their absence means something.
 const STARTING: u64 = 15;
@@ -338,7 +338,9 @@ fn losses(status: &Status) -> Vec<Finding> {
              and the relay",
         ),
         (
-            dropped.sending_too_fast + dropped.arriving_too_fast,
+            dropped
+                .sending_too_fast
+                .saturating_add(dropped.arriving_too_fast),
             "dropped, because they came faster than this computer could handle",
             "nothing: programs notice and slow down. If transfers are too slow, give this \
              computer less to do",
@@ -404,8 +406,7 @@ pub fn problem_count(problems: usize) -> String {
 }
 
 pub fn report(findings: &[Finding]) -> String {
-    let width = findings.iter().map(|f| f.about.chars().count()).max();
-    let width = width.unwrap_or(0);
+    let width = width(findings.iter().map(|finding| finding.about.as_str()));
     let mut text = String::new();
     for finding in findings {
         let level = match finding.level {

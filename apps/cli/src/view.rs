@@ -5,6 +5,10 @@ use meshnet_telemetry::{Path, Peer, RelayState, Session, Status};
 
 use crate::diagnose;
 
+/// More than any usual cell needs. A longer one sticks out, instead of making every line as
+/// long. `format!` would panic at 65,536.
+const WIDEST_COLUMN: usize = 100;
+
 pub fn status(status: &Status) -> String {
     let Status {
         agent,
@@ -112,8 +116,8 @@ pub fn peers(status: &Status) -> String {
     .map(String::from);
     let mut rows = vec![head];
     rows.extend(status.peers.iter().map(row));
-    let width = |column: usize| rows.iter().map(|row| row[column].chars().count()).max();
-    let widths: [usize; 8] = std::array::from_fn(|column| width(column).unwrap_or(0));
+    let widths: [usize; 8] =
+        std::array::from_fn(|column| width(rows.iter().map(|row| row[column].as_str())));
     let line = |row: &[String; 8]| {
         let cells = row
             .iter()
@@ -149,6 +153,12 @@ fn row(peer: &Peer) -> [String; 8] {
         bytes(peer.sent.bytes),
         bytes(peer.received.bytes),
     ]
+}
+
+/// Of a column with these cells.
+pub fn width<'a>(cells: impl Iterator<Item = &'a str>) -> usize {
+    let longest = cells.map(|cell| cell.chars().count()).max();
+    longest.unwrap_or(0).min(WIDEST_COLUMN)
 }
 
 /// The two largest units: more would only distract.
