@@ -20,7 +20,7 @@ The server key is an Ed25519 public key in 64 hexadecimal digits. The device tru
 
 Refuse every other form, also `http` with a fingerprint. Never go from one line of this table to a lower one by yourself. The part after `#` is never sent.
 
-Only TLS 1.3 is spoken. **Each connection carries one request.** The server ends a connection if the handshake, the head of the request or its body takes longer than 5 seconds each. It has 900 places, and hangs up at once if all are taken: ask again a little later.
+Only TLS 1.3 is spoken. **Each connection carries one request.** The server ends a connection if the handshake, the head of the request or its body takes longer than 5 seconds each. It has 900 places, and hangs up at once if all are taken: ask again a little later. Set `TCP_NODELAY`, or every request takes 40 milliseconds longer: the system would hold it back until the server has confirmed the end of the handshake.
 
 ## Every request is signed
 

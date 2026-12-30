@@ -46,6 +46,9 @@ impl Drop for Connection {
 /// Returns only once the server is known to be the right one.
 pub async fn connect(server: &Join) -> Result<Stream, Error> {
     let tcp = TcpStream::connect(&server.address).await?;
+    // Otherwise the system holds the request back until the server has confirmed the end of
+    // the TLS handshake, and that takes 40 ms.
+    tcp.set_nodelay(true)?;
     let connector = Connector::new(&server.tls);
     Ok(connector.connect(server.host(), tcp).await?)
 }

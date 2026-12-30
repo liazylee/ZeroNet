@@ -104,11 +104,13 @@ SQLite instead of a database server, signed requests instead of logins, one open
 - **Unknown fields are errors.** A later version will say "only this one machine behind the [gateway](07-subnet-gateway.md)". An older program that skips what it does not know would allow more than you meant.
 - **Asking twice is harmless.** If an answer gets lost, repeat the request. It changes nothing and returns what there is.
 
-### A trap we fell into
+### Two traps we fell into
 
 A waiting request does two things: it looks into the database, and then it sleeps until somebody says "something changed". What if the change comes exactly **between** looking and sleeping? Then nobody wakes it, and the device sleeps through the news.
 
 Our code took care of that with the right order and a comment. When we turned the order around, to see whether a test would notice, none did: the gap is a tiny part of a second wide. So we did not write a cleverer test. The server now sleeps "until the version is something else than the 4 that I saw". That is true at once if the change came already, whatever the order.
+
+The other one came with TLS. Suddenly every request of our example device took 44 milliseconds instead of 4. A device first sends the end of the TLS handshake and then its request, both very short. The system likes to collect short pieces: it held the request back until the server had confirmed the first piece. And the server's system waits 40 milliseconds before it confirms, in case there is something to send along. One setting, `TCP_NODELAY`, switches the collecting off. We noticed only because the measurement with 300 devices failed.
 
 ## 4. Try it yourself
 
@@ -404,7 +406,7 @@ On Linux or Windows:
 cargo test -p meshnet-control-domain -p meshnet-storage -p meshnet-control
 ```
 
-Expect 71 passes: 17 for what travels, 17 for the database, 37 for the server. One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 526 to 532 milliseconds later, in five rounds. Of that, 500 are the pause in which the server gathers changes. Server and devices ran on the same computer, so this says nothing about a real network.
+Expect 71 passes: 17 for what travels, 17 for the database, 37 for the server. One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 517 to 527 milliseconds later, through TLS, in five rounds. Of that, 500 are the pause in which the server gathers changes. Server and devices ran on the same computer, so this says nothing about a real network.
 
 ## 5. What works, what doesn't, what is unproven
 
