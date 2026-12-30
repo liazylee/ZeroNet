@@ -15,9 +15,10 @@ MeshNet aims to let remote computers reach each other as if they shared one priv
 | [Addresses and access rules](docs/features/03-addresses-and-access.md) | Virtual address assignment, route conflict detection, default-deny firewall | Library |
 | [Engine](docs/features/04-engine.md) | Joins identity, access rules and tunnel, so no packet skips a check | Library, tested in memory |
 | [Agent](docs/features/05-agent.md) | The program that runs on each device: virtual network card, engine and path finder together | Works in the Linux lab; on Windows only its in-memory tests have run |
+| [Control server](docs/features/06-control-server.md) | One place that knows who is in the network: approval, addresses, rules, signed snapshots, audit log | Works on Windows and Linux; the agent does not use it yet, and it has no TLS |
 | [TLS for the relay](docs/features/08-relay-tls.md) | Protects the connection to the relay; devices recognise their relay by its certificate's fingerprint | Works in tests on Windows and Linux, and in the Linux lab |
 
-Planned: a control server, a web admin interface, subnet gateways for devices that cannot run a client, and installers. macOS is a target platform, but nothing has been run on it yet.
+Planned: an agent that asks the control server instead of reading a file, a web admin interface, subnet gateways for devices that cannot run a client, and installers. macOS is a target platform, but nothing has been run on it yet.
 
 ## How it fits together
 
@@ -75,8 +76,13 @@ These examples run in memory and change nothing on your system. The live demos, 
 | `crates/ipam` | Address pool and route conflict detection |
 | `crates/policy` | Access rules and stateful firewall |
 | `crates/engine` | Applies identity and rules to every packet |
+| `crates/control-domain` | What the control server and a device say to each other, and how each checks it |
+| `crates/storage` | The control server's database |
 | `apps/relay` | Relay and STUN server |
 | `apps/agent` | The program that runs on each device |
+| `apps/control` | Control server |
+| `contracts/` | The control server's interfaces, for other programs |
+| `db/migrations/` | The form of its database, and the rules that always hold |
 | `docs/` | Feature guides and the original design |
 | `records/decisions/` | Options compared before building, and why one was chosen |
 

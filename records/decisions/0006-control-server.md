@@ -31,9 +31,9 @@ Every device's config is copied by hand. What should be the one place that knows
 | Password and session cookie | What a web page wants | Slow hash, attempts to limit, forged requests |
 
 ## Decision
-The options in bold, with axum 0.8. Each device gets a full **snapshot**, never a difference, signed by the server's own key, with a **lease**: after 24 hours (adjustable) without contact it must not be used any more. One server serves **one network**. The most important rules are constraints in the database itself. Migrations are ten lines of our own: the two usual crates do not support this rusqlite version yet.
+The options in bold, with axum 0.8. Each device gets a full **snapshot**, never a difference, signed by the server's own key, with a **lease**: after 24 hours (adjustable) without contact it must not be used any more. One server serves **one network**. The most important rules are constraints in the database itself. What devices are told about STUN and relay is read by the agent's own config reader when the server starts, so a mistake shows there and not on every device. Migrations are ten lines of our own: the two usual crates do not support this rusqlite version yet.
 
-Four additions to the plan: approving needs the fingerprint; a snapshot repeats the nonce of the request, or old answers could be collected and used later to stretch a lease; after a restart no time is accepted that the previous run could have accepted; tunnel keys are unique among members only, or a stranger could register yours first and lock you out.
+Four additions to the plan: approving needs the fingerprint; a snapshot repeats the nonce of the request, or old answers could be collected and used later to stretch a lease; after a restart no time is accepted that the previous run could have accepted, and a running server measures time in a way that nobody can set back; tunnel keys are unique among members only, or a stranger could register yours first and lock you out.
 
 ## What this does not solve
 The server is trusted completely: whoever controls it can invent a member. The lease is a compromise: short means a server failure soon stops the network, long means a removed device keeps reaching others that have lost the server.

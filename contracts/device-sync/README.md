@@ -33,7 +33,7 @@ The signed bytes, one after the other:
 
 So a proxy in front of the server must not change the path.
 
-The server accepts each request once, and only if its time is at most 60 seconds behind or 10 seconds ahead of its own. It also accepts no time that is earlier than 10 seconds after its own start, because the program that ran before may have accepted that request already. In each case the refusal `clock` contains `server_time`: sign again with a **new nonce** and that time. The device may remember the difference for later requests. It must never set its clock by it, because this answer is not signed.
+The server accepts each request once, and only if its time is at most 60 seconds behind or 10 seconds ahead of its own. (Its own time is what its clock said when it started, plus the time since then. Setting the clock of a running server changes nothing here.) It also accepts no time that is earlier than 10 seconds after its own start, because the program that ran before may have accepted that request already. In each case the refusal `clock` contains `server_time`: sign again with a **new nonce** and that time. The device may remember the difference for later requests. It must never set its clock by it, because this answer is not signed.
 
 ## POST /v1/device/register
 
@@ -72,7 +72,7 @@ With `?after=<generation>.<version>` of the snapshot in use, the answer comes wh
   "issued_at": 1798628400,
   "lease_seconds": 86400,
   "stun_server": "203.0.113.1:3478",
-  "relay": { "address": "203.0.113.1:8080", "name": "my-relay", "tls": [] },
+  "relay": { "address": "203.0.113.1:8080", "name": "my-relay", "tls": ["sha256:80fdbee8fdaafb5ed877aeb72720910ce411e50d63af59e355f82a2b07492b20"] },
   "peers": [
     { "id": 2, "name": "desk", "tunnel_key": "3p7b...K08=", "path_id": "3315...0d9d", "address": "10.77.0.3" }
   ],
@@ -80,7 +80,7 @@ With `?after=<generation>.<version>` of the snapshot in use, the answer comes wh
 }
 ```
 
-`stun_server` and `relay` can be `null`. `relay.tls` is passed on as the admin wrote it. `peers` are only the devices that share a rule with this one. `service` is `tcp`, `udp`, `ping`, `tcp/443` or `udp/5000-5010`.
+`stun_server` and `relay` can be `null`. `relay.tls` says the same as in an [agent's config](../../docs/features/08-relay-tls.md): a list of one or more certificate fingerprints, or the text `"public-ca"`, or the text `"none"`. `peers` are only the devices that share a rule with this one. `service` is `tcp`, `udp`, `ping`, `tcp/443` or `udp/5000-5010`.
 
 ### Before using a snapshot
 
