@@ -147,7 +147,7 @@ RESULT: PASS
 
 What to look for:
 
-- **1 and 2** differ in one word of the config. The search looks for the id itself, not for readable text, and it would find it in number 2 if it were there: it is the same search that found it in number 1.
+- **1 and 2** differ only in TLS. The search that finds nothing in 2 is the one that found 46 ids in 1, so it does work.
 - **4 and 5** differ only in the fingerprint in the laptop's config. In 5 it is the attacker's, and the attacker reads everything that the relay would. So its program works, and **the fingerprint alone** stopped it in 4. The lesson: copy that line from the relay itself, over a way you trust. Even in 5 the attacker did not get the content of the pings; that is protected by the tunnel.
 - **6** has a deliberate mistake. Nobody told the server about the new certificate. Nothing happens at first, because its connection stays open. It fails at its next start.
 
@@ -175,7 +175,14 @@ It printed `17825792 records in 17.617245s` on Windows and 7.3 seconds in the la
 wsl -d MeshNetLab -u root -- bash apps/agent/lab/demo.sh speed
 ```
 
-SPEED_TABLE
+It measures the relay with and without TLS by turns, 5 seconds each way, in a release build. From seven runs, on a computer that was also busy with other work:
+
+| Relay | Speed, median of 28 | Lowest and highest | Processor time of the relay, for the same amount of data |
+|---|---|---|---|
+| with TLS | 1.0 Gbit/s | 0.3 to 1.5 | about 35% more |
+| without TLS | 1.4 Gbit/s | 0.5 to 1.8 | |
+
+So TLS cost about a quarter of the speed, on one fast computer (Intel i9-12900KS) where the "internet" is memory. Single measurements vary more than that. On a real relay the internet connection will usually be the limit, long before the processor.
 
 ### By hand
 
@@ -245,7 +252,7 @@ relay = { address = "PUBLIC-ADDRESS-OF-THIS-COMPUTER:8080", name = "my-relay", t
 | Someone who connects and says nothing delays nobody, and is thrown out after 5 seconds. The same if they stop in the middle of TLS, or after it. A device gives up on a silent relay just as fast, and tries again | Tests on both systems |
 | A connection outlives its first TLS key | Slow test, both systems |
 | `"public-ca"` refuses a wrong name, an expired and a self-made certificate | Tests with an authority of our own. Once by hand against two public websites: accepted, and refused under a wrong name |
-| The secret key can be read by its owner only, from its first moment | Test on Linux |
+| The file with the secret key can be read by its owner only | Test on Linux |
 
 To see that the tests notice something, we removed these checks from the code one at a time: the comparison of the fingerprint, the proof of the key, the error for a missing `tls`, "no resumption", the time limit, "this key belongs to this certificate", "both files must be there", and the permissions of the key file. Each time a test failed.
 

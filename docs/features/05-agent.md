@@ -181,14 +181,15 @@ wsl -d MeshNetLab -u root -- bash apps/agent/lab/demo.sh speed
 
 **`outage`** stops everything, relay included, for two minutes. In two runs the first ping was answered 1.8 to 6.4 seconds after the internet came back, both with programs trying all the while and with nobody trying. In the second run a download that had been under way also finished intact, after a pause of 122 seconds. In the first, our copier had been told to give up after 120.
 
-**`speed`** measures a release build with `iperf3`, 10 seconds each way:
+**`speed`** measures a release build with `iperf3`, 5 seconds each way. From seven runs:
 
-| Path | Laptop to server | Server to laptop |
+| Path | Median | Lowest and highest |
 |---|---|---|
-| relay | 1.54 Gbit/s | 1.54 Gbit/s |
-| direct | 862 Mbit/s | 858 Mbit/s |
+| relay | 1.0 Gbit/s | 0.3 to 1.5 |
+| relay, without [TLS](08-relay-tls.md) | 1.4 Gbit/s | 0.5 to 1.8 |
+| direct | 840 Mbit/s | 660 to 920 |
 
-These are **lab numbers, not a promise**: a second run gave about 1.7 Gbit/s and 910 Mbit/s, on one fast computer (Intel i9-12900KS), where the "internet" is memory. On a real network the relay is a detour and shares its own connection. That direct is *slower* here surprised us. We have not measured why. Our guess: direct UDP costs one system call per packet, while the TCP connection to the relay can carry many packets in one.
+These are **lab numbers, not a promise**: one fast computer (Intel i9-12900KS), busy with other work too, where the "internet" is memory. On a real network the relay is a detour and shares its own connection. That direct is *slower* here surprised us. We have not measured why. Our guess: direct UDP costs one system call per packet, while the TCP connection to the relay can carry many packets in one.
 
 One longer run, 260 seconds at full speed on the direct path, moved 27 GB at about 900 Mbit/s. Session keys are replaced about every two minutes, and the speed did not dip when that happened.
 
