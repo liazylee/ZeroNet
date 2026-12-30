@@ -12,7 +12,7 @@ The new program `meshnet` asks from any other terminal:
 - `meshnet peers`: how is each device reached, how fast, and is it still there?
 - `meshnet diagnose`: what is wrong, **and what to do about it**.
 
-One problem you would hardly find yourself, so the agent now looks for it all the time: **two networks with the same addresses**. If the Wi-Fi of a hotel happens to use the addresses of your virtual network, one of the two cannot be reached, and nothing says why.
+One problem you would hardly find yourself, so the agent now looks for it all the time: **two networks with the same addresses**. If the Wi-Fi of a hotel happens to use the addresses of your virtual network, one of the two cannot be reached, and without a warning nothing would say why.
 
 ## 2. How does it work?
 
@@ -72,9 +72,15 @@ Your computer decides by its routing table where a packet goes. If two entries f
 | a part of ours | `10.77.0.64/26` | It wins. Devices with those addresses cannot be reached | problem |
 | larger than ours | company network `10.0.0.0/8` | We win. A few computers of the company are hidden | only a note |
 
-The agent looks before it makes its virtual card, and then every 30 seconds, because laptops travel. It says each clash once, and once when it is over. It does not stop: only you know which network you need more.
+The agent looks before it says `ready`, and then every five seconds, because laptops travel. It says each clash once, and once when it is over. It does not stop: only you know which network you need more.
 
 An entry for "everything else" (the default route) is not a clash. Every computer has one, and other VPNs do too.
+
+The networks behind a [gateway](07-subnet-gateway.md) can clash with yours as well. There the agent does more than warn: your own network goes first, and the way through the gateway is closed until you leave. `meshnet status` shows for each of these networks whether the way is open, and if not, why.
+
+### Why there is no relay
+
+"Not connected" can mean that a cable is unplugged, or that somebody is attacking you. The advice is quite different, so the agent keeps the reason of its last attempt, and `diagnose` tells you where to look. One detail is left out on purpose. If the relay shows a wrong certificate, you do not see that certificate's fingerprint. In an attack it is the attacker's, and people would copy it into their config, just to make it work.
 
 ### What every user of the computer can see
 
@@ -83,6 +89,7 @@ The document is for everybody who can log in to this computer. It contains:
 - the names and virtual addresses of all devices in your config;
 - **the public internet addresses** of this device and of the peers that are reached directly, and those of the relay and the STUN server;
 - how much was sent and received, per device, but not what;
+- the networks behind gateways, and which gateway leads there;
 - names and addresses of other networks of this computer, but only if they clash.
 
 It contains **no keys**, neither secret nor public ones. If your config has a mistake, the document says only that there is one. What it is stands in the log, because the message may quote the file.
@@ -93,8 +100,8 @@ A socket or pipe that hands out one document: compared with a local web server a
 
 - **Facts in the document, advice in `meshnet`.** Advice gets better over time, and you can update `meshnet` without interrupting the agent.
 - **"Refused by the rules" is a note, not a problem.** It mostly means that the rules did their work. A problem is something that you should repair.
-- **`diagnose` knocks at the relay itself**, if the agent has no connection to it. So it can tell "nothing answers there" from "something answers, but does not let us in".
-- **Names are cleaned before they are printed.** Names come from configs that others wrote. A terminal obeys invisible characters in a text: a name could clear your screen, or write a line that looks like ours. `meshnet` and the agent's log show such characters as `\u{1b}` instead.
+- **One look for two questions.** The agent reads the list of this computer's networks once, for the gateways and for the clashes. So you get one message for each clash, not one from each part.
+- **Words of others are cleaned before they are printed.** A terminal obeys invisible characters in a text: a name could clear your screen, or write a line that looks like ours. Names with such characters are refused when the config is read. In everything else that comes from outside, such as the words of a failed connection, `meshnet` and the agent's log show them as `\u{1b}`.
 - **On Windows the pipe has a protected name.** Any program may create ordinary pipe names. It could take ours before the agent starts, and tell you lies.
 
 ### A trap on Windows
@@ -105,13 +112,13 @@ For a pipe, "written" only means "job accepted". It is not enough to close the d
 
 ### The demo
 
-From PowerShell, in the repository folder. After the first build it takes a minute.
+From PowerShell, in the repository folder. After the first build it takes about half a minute.
 
 ```powershell
 wsl -d MeshNetLab -u root -- bash apps/cli/lab/demo.sh
 ```
 
-It builds three small internets side by side, each with a laptop, a server and a relay between them, and removes them afterwards. All questions are asked by the user `nobody`, who has no rights at all.
+It builds four small internets side by side, each with a laptop, a server and a relay between them, and removes them afterwards. All questions are asked by the user `nobody`, who has no rights at all.
 
 Real output of the first part:
 
@@ -129,25 +136,25 @@ nobody@laptop$ meshnet status
     in       0 packets passed, 0 refused by the rules
 nobody@laptop$ meshnet peers
     NAME    ADDRESS    PATH   ROUND TRIP  LAST ANSWER  SESSION  SENT  RECEIVED
-    server  10.77.0.3  relay  0.8 ms      0 s ago      0 s old  0 B   0 B
+    server  10.77.0.3  relay  1.2 ms      0 s ago      1 s old  0 B   0 B
 --- 2. Direct UDP works
-ping says: rtt min/avg/max/mdev = 0.613/0.810/1.317/0.157 ms
+50 pings from outside the program: 0 of 50 lost, median 0.64 ms, longest 1.48 ms
 nobody@laptop$ meshnet peers
-    NAME    ADDRESS    PATH                   ROUND TRIP  LAST ANSWER  SESSION  SENT     RECEIVED
-    server  10.77.0.3  direct 10.2.0.2:41000  0.5 ms      0 s ago      6 s old  51.4 kB  51.4 kB
-packets and bytes sent, according to the agent and to the kernel: 50 51400
+    NAME    ADDRESS    PATH                   ROUND TRIP  LAST ANSWER  SESSION  SENT    RECEIVED
+    server  10.77.0.3  direct 10.2.0.2:41000  0.3 ms      0 s ago      6 s old  4.2 kB  4.2 kB
+packets and bytes sent, according to the agent and to the kernel: 50 4200
 --- 3. The direct path is cut
 after 2.1 s:
 nobody@laptop$ meshnet peers
-    NAME    ADDRESS    PATH   ROUND TRIP  LAST ANSWER  SESSION  SENT     RECEIVED
-    server  10.77.0.3  relay  0.8 ms      2 s ago      8 s old  51.4 kB  51.4 kB
+    NAME    ADDRESS    PATH   ROUND TRIP  LAST ANSWER  SESSION  SENT    RECEIVED
+    server  10.77.0.3  relay  1.1 ms      2 s ago      8 s old  4.2 kB  4.2 kB
 --- 4. The server gave itself permission to ping the laptop
 nobody@laptop$ meshnet diagnose
     good     agent      running for 10 s
     good     addresses  no other network here uses 10.77.0.0/24
-    good     relay      connected to 10.1.0.1:8080 for 9 s
+    good     relay      connected to 10.1.0.1:8080 for 10 s
     good     outside    the internet sees this device as 10.1.0.2:41000
-    good     server     reached over the relay in 0.8 ms (direct path silent for 2001 ms)
+    good     server     reached over the relay in 1.1 ms (direct path silent for 2001 ms)
     note     rules      3 packets from peers refused by this device
                         to do: nothing, if somebody tried what is not allowed. If it should be, add a rule to the config of this device
     good     packets    the agent lost none
@@ -160,14 +167,14 @@ nobody@laptop$ meshnet diagnose
     touch: cannot touch '/run/st9-story/other': Permission denied
     "stop" said to the agent: it sent its document, and runs on
 --- 6. The server disappears (kill -9)
-after 20.0 s:
+after 19.2 s:
 nobody@laptop$ meshnet peers
-    NAME    ADDRESS    PATH       ROUND TRIP  LAST ANSWER  SESSION   SENT     RECEIVED
-    server  10.77.0.3  no answer  -           20 s ago     30 s old  51.4 kB  51.7 kB
+    NAME    ADDRESS    PATH       ROUND TRIP  LAST ANSWER  SESSION   SENT    RECEIVED
+    server  10.77.0.3  no answer  -           20 s ago     31 s old  4.2 kB  4.5 kB
 nobody@laptop$ meshnet diagnose
-    good     agent      running for 30 s
+    good     agent      running for 31 s
     good     addresses  no other network here uses 10.77.0.0/24
-    good     relay      connected to 10.1.0.1:8080 for 30 s
+    good     relay      connected to 10.1.0.1:8080 for 31 s
     good     outside    the internet sees this device as 10.1.0.2:41000
     PROBLEM  server     last answered 20 s ago
                         to do: look at that computer: is it on, does it have internet, does its agent run? There, too, meshnet diagnose helps
@@ -182,7 +189,7 @@ RESULT: PASS
 What to look for:
 
 - **1 to 3: the path changes**, and `peers` shows it, with the time that the detour costs. When the direct path was cut, `server` had not answered for two seconds; that silence is what made the agent change over.
-- **2: do the numbers agree?** We do not take the agent's word for it. The Linux kernel counted the same 50 packets and 51,400 bytes on their way into the virtual card.
+- **2: do the numbers agree?** We do not take the agent's word for it. The Linux kernel counted the same 50 packets and 4,200 bytes on their way into the virtual card.
 - **4: a note.** The server's config says it may ping the laptop. The laptop's config does not. Three pings, three refusals.
 - **5: everybody may read, nobody may change.** The socket has the mode `rw` for all, because Linux counts knocking as writing. What somebody really writes goes nowhere.
 - **6: the server is gone.** The relay still works. Only the missing sign of life gives it away.
@@ -195,40 +202,65 @@ The second part is about bad behaviour:
 [    0.00s] `meshnet status` will not work: another program already answers at /run/st9-crowd/agent.sock
 The first still answers there, and the second carries traffic without answering.
 --- 2. One client that never reads, and 100 at once, again and again
-clients: waves=137 asked=13700 complete=13700
-ping without them: 0% packet loss, rtt min/avg/max/mdev = 0.410/0.767/1.673/0.173 ms
-ping meanwhile:    0% packet loss, rtt min/avg/max/mdev = 0.436/0.798/1.650/0.207 ms
+clients: waves=189 asked=18900 complete=18900
+ping without them: 0 of 1000 lost, median 0.71 ms, longest 6.63 ms
+ping meanwhile:    0 of 1000 lost, median 0.66 ms, longest 1.49 ms
 open files of the agent before: 14, after: 14
 --- 3. The first agent is killed with kill -9 and started again
-    the agent is not running (nobody answers at /run/st9-crowd/agent.sock)
+    the agent is not running (nobody answers at /run/st9-crowd/agent.sock). What to do: meshnet diagnose
     the abandoned socket was replaced, and the new agent answers
     stopped properly, it takes its socket with it
 RESULT: PASS
 ```
 
-One client never read, while in six seconds 13,700 others came, 100 at a time. All got the complete document. The ping beside them lost nothing. Here it hardly became slower; in another run its average rose from 0.65 to 1.03 ms. If you see a ping time of many thousand ms, WSL has just corrected its clock: `ping` measures with the time of day.
+One client never read, while in six seconds 18,900 others came, 100 at a time. All got the complete document. The ping beside them lost nothing and did not become slower. The demo has a small ping of its own, because the program `ping` measures with the time of day, and that [jumps in our lab](../README.md#the-test-lab).
 
-The third part is about addresses:
+The third part is about networks with the same addresses, and about the relay:
 
 ```text
-=== Address clashes, and a relay that stops
+=== Address clashes, and a relay that stops or is somebody else
 --- 1. A company network contains our addresses, already before the start
 [    0.00s] address clash: 10.77.0.0/16 on card st9eth contains the addresses of the virtual network. MeshNet works, but computers of that other network with the same addresses are hidden. What to do: nothing, if you do not need those computers. Otherwise choose a virtual network outside of it and change it in the config of every device
 [    0.00s] ready: laptop is 10.77.0.2 in 10.77.0.0/24, peers: 1, rules: 1; card meshnet0, udp 0.0.0.0:41000
 --- 2. While running, the laptop joins a network inside our addresses
-after 27.5 s: [   30.01s] address clash: 10.77.0.64/26 on card st9wifi lies inside the virtual network. Devices with those addresses cannot be reached through MeshNet. What to do: leave that network, or choose another virtual network and change it in the config of every device
+after 2.7 s: [    5.00s] address clash: 10.77.0.64/26 on card st9wifi lies inside the virtual network. Devices with those addresses cannot be reached through MeshNet. What to do: leave that network, or choose another virtual network and change it in the config of every device
 the kernel says: 10.77.0.66 dev st9wifi src 10.77.0.65 uid 0 
     PROBLEM  addresses  10.77.0.64/26 on card st9wifi lies inside the virtual network. Devices with those addresses cannot be reached through MeshNet
                         to do: leave that network, or choose another virtual network and change it in the config of every device
---- 3. It leaves again, and the relay stops
-after 29.4 s: [   60.01s] address clash with 10.77.0.64/26 is over
-    PROBLEM  relay      not connected to 10.1.0.1:8080 for 29 s, and nothing answers there
+it leaves again, and after 4.4 s: [   10.00s] address clash with 10.77.0.64/26 on card st9wifi is over
+--- 3. The relay stops
+    PROBLEM  relay      not connected to 10.1.0.1:8080 for 15 s: cannot connect: Connection refused (os error 111)
                         to do: check that this computer has internet, that the relay is running, and that the relay's firewall lets this TCP port in
+--- 4. Somebody else answers in its place
+    PROBLEM  relay      not connected to 10.1.0.1:8080 for 24 s: it shows a certificate that is not in `tls`. Either it was given a new one, or something on the way pretends to be it. Compare with the line that the server itself prints when it starts
+                        to do: ask whoever runs the relay whether its certificate has changed. If it has not, somebody on the way pretends to be the relay, and it is right not to connect
 RESULT: PASS
-done after 60 s
 ```
 
-`uid 0` is the user who asked the kernel. The kernel confirms what the agent says: packets for `10.77.0.66` would now go to the Wi-Fi, not to us.
+- **2:** `uid 0` is the user who asked the kernel. The kernel confirms what the agent says: packets for `10.77.0.66` would now go to the Wi-Fi, not to us.
+- **3 and 4:** both times there is no relay, but the advice differs. In 4 the stranger's program has the right name and address, only not the right certificate. The demo also checks that its fingerprint is nowhere in the document.
+
+In the fourth part the server is a [gateway](07-subnet-gateway.md):
+
+```text
+=== A gateway, and what can keep its network from being reached
+--- 1. The server is a gateway to 192.168.9.0/24
+laptop: network  192.168.9.0/24 reached through server
+server: network  192.168.9.0/24 published by this device
+the kernel of the laptop says: 192.168.9.50 dev meshnet0 src 10.77.0.2 uid 0 
+--- 2. The laptop joins a network with the same addresses
+after 2.0 s, laptop: network  192.168.9.0/24 not reached through server, because this computer is itself in 192.168.9.0/24
+note     192.168.9.0/24  not reached through server, because this computer is itself in 192.168.9.0/24
+                         to do: nothing, if this computer is at that site itself. Otherwise two places use the same addresses. Leave this one, or change the addresses of one of them
+--- 3. Another firewall on the gateway drops what it does not know
+after 5.0 s, server: network  192.168.9.0/24 NOT published by this device: another firewall (table ip st9other, chain forward) drops everything we forward. The agent's log has the commands that let it through
+--- 4. The cable of the gateway is pulled
+after 4.8 s, server: network  192.168.9.0/24 NOT published by this device: this computer is not in that network right now
+RESULT: PASS
+done after 34 s
+```
+
+The laptop and the gateway each know their own half. When something at the site is broken, it is the gateway that can tell you.
 
 There is a slower extra. For five minutes nobody sends anything, and `diagnose` is asked again and again. It must never see a problem where there is none:
 
@@ -238,10 +270,10 @@ wsl -d MeshNetLab -u root -- bash apps/cli/lab/demo.sh idle
 
 ```text
 === Nobody sends anything
-asked 566 times in five minutes: never a problem
-times without a session: 1, the longest for 21 s
+asked 552 times in five minutes: never a problem
+times without a session: 1, the longest for 15 s
 RESULT: PASS
-done after 303 s
+done after 302 s
 ```
 
 Without traffic the encrypted session ends after three minutes, and the agent makes a new one within one more. That is normal, so `diagnose` complains only after 75 seconds without one.
@@ -284,7 +316,7 @@ cargo test -p meshnet-telemetry -p meshnet-cli -p meshnet-agent
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-local-status /root/.cargo/bin/cargo test -p meshnet-telemetry -p meshnet-cli -p meshnet-agent
 ```
 
-Expect 42 passes on Windows and 44 on Linux. One is only about Windows (the missing `wintun.dll`), three only about socket files on Linux.
+Expect 58 passes on Windows and 59 on Linux. Two are only about what Windows lacks, three only about socket files on Linux. On a Mac nobody has run them yet; we expect 60, as it has the socket files but cannot be a gateway.
 
 ## 5. What works, what doesn't, what is unproven
 
@@ -294,12 +326,15 @@ Expect 42 passes on Windows and 44 on Linux. One is only about Windows (the miss
 |---|---|
 | `peers` shows relay, direct, the change after a cut, and a peer that is gone | Linux lab, real agents; sent bytes compared with the kernel's counter |
 | A user without rights can read it, and cannot remove, replace or change anything | Linux lab, as `nobody`; the demo fails if the folder is made writable for all |
-| A silent client and 100 at once do not disturb a running ping | Linux lab: 13,700 questions in six seconds, no packet lost |
+| A silent client and 100 at once do not disturb a running ping | Linux lab: 18,900 questions in six seconds, no packet lost |
 | A client that does not read is thrown out after two seconds | Tests with a document of 9.6 MB, on both systems |
 | A second agent does not take the place of the first; both carry traffic | Linux lab, and tests on both systems |
 | A socket left behind by `kill -9` is replaced; one in use, a link or any other file is not touched | Linux lab, and tests on Linux |
-| A clash is reported within 30 seconds, once, and so is its end | Linux lab, confirmed by the kernel's routing table; the comparison also in memory on both systems |
-| No name can control the terminal or add a line | Tests with the real program on both systems |
+| It works at the usual place, `/run/meshnet`, for a user without rights | Linux lab, by hand, once; the demos use places of their own |
+| A clash is reported within five seconds, once, and so is its end | Linux lab, confirmed by the kernel's routing table; also in memory on both systems |
+| `diagnose` says why there is no relay, and never shows a stranger's fingerprint | Linux lab: a relay that stopped, and one with another certificate |
+| `status` says whether the way to a network behind a gateway is open, on both sides, and if not, why | Linux lab: own network first, another firewall, a pulled cable; more cases in memory on both systems |
+| No name or message can control the terminal or add a line | Tests on both systems, for `meshnet` with the real program |
 | No key is in the document | In memory on both systems, all keys of two devices searched |
 | No false alarm on an idle connection | Linux lab, five minutes |
 
@@ -308,16 +343,18 @@ Expect 42 passes on Windows and 44 on Linux. One is only about Windows (the miss
 - **No commands.** You cannot stop, restart or change the agent with `meshnet`. It only asks.
 - **Counters begin at the start of the agent.** "3 packets refused" may have been an hour ago. Ask twice to see whether a number grows.
 - **It does not say who was refused**, or which rule was missing. The numbers are for all peers together.
-- **It does not compare clocks.** If a session does not come about, it only advises you to look at them.
-- **Only IPv4 networks are compared** in the clash check, and only what is in this computer's routing tables. A clash on the server's side is seen only by the server.
+- **Only IPv4 networks are compared**, and only what is in this computer's routing tables. A clash on the server's side is seen only by the server.
 - **On Windows, a crowd that never stops asking can delay you.** Pipes have no waiting line. Traffic is not affected.
 
 **Unproven:**
 
 - **A real agent on Windows.** We have no administrator session. So we could not try the real, protected pipe name, whether a normal user may read from an agent that an administrator started (Microsoft's documentation says yes), and the clash check beside a real card. We did see that a normal user cannot create the protected name: "Access is denied".
 - **Antivirus programs** may not like the pipe.
+- **macOS.** The agent does not run there. `meshnet` should start and say so, and its tests should pass as on Linux. We only know that the compiler accepts it.
 - **Several hundred devices.** The document then becomes larger than the system's buffers. Tested only with one made-up large document.
 - **Computers with very many routes.** Reading them took less than a millisecond here.
+
+To see that the tests notice something, we removed twelve checks from a copy of the code, one at a time. Among them: cleaning names, messages and the relay's reasons, refusing such names in a config, "only an answer to our own question is a sign of life", cutting off silent clients, and leaving other programs' sockets and files alone. Each time a test failed.
 
 ## 6. Where is the code?
 
@@ -327,7 +364,7 @@ In reading order:
 2. [`local.rs`](../../crates/telemetry/src/local.rs): **the heart.** Handing out copies without waiting for anybody, and asking for one.
 3. [`unix.rs`](../../crates/telemetry/src/local/unix.rs) and [`windows.rs`](../../crates/telemetry/src/local/windows.rs): the two doors. Compare them.
 4. [`text.rs`](../../crates/telemetry/src/text.rs): names that are safe to print.
-5. [`status.rs`](../../apps/agent/src/status.rs) and [`clashes.rs`](../../apps/agent/src/clashes.rs): the agent's side.
+5. [`status.rs`](../../apps/agent/src/status.rs): the agent fills in the document. What it knows about networks comes from [`lans.rs`](../../apps/agent/src/lans.rs) and [`clashes.rs`](../../apps/agent/src/clashes.rs).
 6. [`diagnose.rs`](../../apps/cli/src/diagnose.rs): what the facts mean. Its tests at the end read like a list of troubles.
 7. [`lab/demo.sh`](../../apps/cli/lab/demo.sh): the demo.
 

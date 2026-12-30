@@ -205,7 +205,7 @@ cargo test -p meshnet-agent
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-agent /root/.cargo/bin/cargo test -p meshnet-agent
 ```
 
-Expect 25 passes on Windows and 23 on Linux. The extra two are about things that only Windows lacks: `wintun.dll`, and the ability to be a gateway.
+Expect 33 passes on Windows and 31 on Linux. The extra two are about things that only Windows lacks: `wintun.dll`, and the ability to be a gateway.
 
 ## 5. Two machines by hand
 
@@ -270,7 +270,7 @@ destination = "server"
 service = "ping"
 ```
 
-On `server` it is the mirror image: `[device]` describes server (`id = 2`, `10.77.0.3`), and `[[peers]]` describes laptop with laptop's two lines. **The rules are the same on both.** Do not use `10.77.0.1`: it is reserved. If your home network already uses `10.77.0.0/24`, choose another; nothing checks that for you yet.
+On `server` it is the mirror image: `[device]` describes server (`id = 2`, `10.77.0.3`), and `[[peers]]` describes laptop with laptop's two lines. **The rules are the same on both.** Do not use `10.77.0.1`: it is reserved. If a network of yours already uses `10.77.0.0/24`, choose another. Both `check` and the running agent [warn you](09-status-and-diagnose.md#two-networks-with-the-same-addresses).
 
 **4. Check, then run**, on both:
 
@@ -280,6 +280,15 @@ sudo ./target/release/meshnet-agent run ~/meshnet/agent.toml
 ```
 
 `check` changes nothing and names the entry that is wrong. `run` needs root, because it creates a network card. Then `ping 10.77.0.3` on the laptop. Stop with Ctrl-C.
+
+If something does not work, open a second terminal and ask. `meshnet diagnose` says [what is wrong and what to do](09-status-and-diagnose.md):
+
+```bash
+cargo build --release -p meshnet-cli
+./target/release/meshnet diagnose
+```
+
+The agent's log says the same in fewer words:
 
 | If you see | Then |
 |---|---|
@@ -321,9 +330,8 @@ sudo ./target/release/meshnet-agent run ~/meshnet/agent.toml
 
 - **It is not a system service.** It does not start with the computer. You start it in a terminal.
 - **Nothing distributes configs.** To take access away you edit the file on the device being visited.
-- **No check for a clash between the virtual network and your real one.** Only networks behind a gateway are checked.
 - **IPv4 only, no names**: you type `10.77.0.3`, not `server`. No macOS for `run`.
-- **"path is relay" does not prove that the peer is still there.** The relay path is not declared dead when only the peer disappears.
+- **"path is relay" in the log does not prove that the peer is still there.** The relay path is not declared dead when only the peer disappears. [`meshnet peers`](09-status-and-diagnose.md#is-the-other-side-still-there) shows when each peer last answered.
 - **After an outage, the relay may take up to about 25 seconds to be tried again.** The pause between attempts grows to 10 to 20 seconds, plus 5 for an attempt that gets no answer.
 - **Packets the system drops before we see them are not counted**, for example when its own UDP buffer is full.
 - **One agent per computer**, because the card's name is fixed.
@@ -339,9 +347,10 @@ In reading order:
 3. [`config_file.rs`](../../apps/agent/src/config_file.rs): noticing an edit.
 4. [`main.rs`](../../apps/agent/src/main.rs): the three commands, and the order in which things are created.
 5. [`lans.rs`](../../apps/agent/src/lans.rs) and [`local_networks.rs`](../../apps/agent/src/local_networks.rs): networks behind [gateways](07-subnet-gateway.md), and those this computer is in.
-6. [`keygen.rs`](../../apps/agent/src/keygen.rs) and [`report.rs`](../../apps/agent/src/report.rs): key files, and counters in words.
-7. [`tests/agent.rs`](../../apps/agent/tests/agent.rs): whole agents with fake cards.
-8. [`lab/demo.sh`](../../apps/agent/lab/demo.sh): the demo.
+6. [`status.rs`](../../apps/agent/src/status.rs) and [`clashes.rs`](../../apps/agent/src/clashes.rs): what the agent [says about itself](09-status-and-diagnose.md), and networks with our addresses.
+7. [`keygen.rs`](../../apps/agent/src/keygen.rs) and [`report.rs`](../../apps/agent/src/report.rs): key files, and counters in words.
+8. [`tests/agent.rs`](../../apps/agent/tests/agent.rs): whole agents with fake cards.
+9. [`lab/demo.sh`](../../apps/agent/lab/demo.sh): the demo.
 
 ## 8. Words to know
 
