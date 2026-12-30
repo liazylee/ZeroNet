@@ -18,6 +18,7 @@ MeshNet is a learning project: build a mesh VPN to understand the technology and
 | 3 | [Addresses and access rules](features/03-addresses-and-access.md) | Decision logic on Windows and Linux; access rules are applied by the engine |
 | 4 | [The engine](features/04-engine.md) | Joins identity, access rules and tunnel; tested in memory on Windows and Linux |
 | 5 | [The agent](features/05-agent.md) | The first program you can run; works in the Linux lab, its network card is untested on Windows |
+| 8 | [TLS for the relay](features/08-relay-tls.md) | TLS 1.3 with a self-made certificate that every device knows; tested on Windows and Linux, attacked in the Linux lab |
 
 ## Every feature page answers
 

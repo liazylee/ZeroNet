@@ -15,6 +15,7 @@ use std::{
 
 use futures_util::{SinkExt, StreamExt};
 use meshnet_connectivity::{PeerId, relay_protocol as protocol};
+use meshnet_tls::{Acceptor, Stream};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::{Semaphore, mpsc},
@@ -128,7 +129,7 @@ impl Relay {
     }
 
     /// Accepts connections until the task is cancelled.
-    pub async fn serve(&self, listener: TcpListener) -> ! {
+    pub async fn serve(&self, listener: TcpListener, acceptor: Acceptor) -> ! {
         let slots = Arc::new(Semaphore::new(self.0.config.max_connections));
         let mut connection = 0;
         loop {
@@ -145,9 +146,13 @@ impl Relay {
                 continue;
             };
             let shared = Arc::clone(&self.0);
+            let acceptor = acceptor.clone();
+            // The limit starts with the connection and includes the TLS handshake, so
+            // somebody who says nothing cannot keep the slot.
             tokio::spawn(async move {
                 let _slot = slot;
-                let login = timeout(protocol::HANDSHAKE_TIMEOUT, login(&shared, tcp)).await;
+                let login = login(&shared, &acceptor, tcp);
+                let login = timeout(protocol::HANDSHAKE_TIMEOUT, login).await;
                 match login {
                     Ok(Ok((stream, id))) => serve_client(&shared, connection, id, stream).await,
                     _ => {
@@ -186,10 +191,12 @@ impl Relay {
 
 async fn login(
     shared: &Shared,
+    acceptor: &Acceptor,
     tcp: TcpStream,
-) -> Result<(WebSocketStream<TcpStream>, PeerId), Error> {
+) -> Result<(WebSocketStream<Stream>, PeerId), Error> {
     tcp.set_nodelay(true)?;
-    let mut stream = accept_async_with_config(tcp, Some(protocol::websocket_config())).await?;
+    let stream = acceptor.accept(tcp).await?;
+    let mut stream = accept_async_with_config(stream, Some(protocol::websocket_config())).await?;
     let challenge = protocol::new_challenge();
     stream.send(Message::binary(challenge.to_vec())).await?;
     let reply = stream
@@ -207,7 +214,7 @@ async fn serve_client(
     shared: &Shared,
     connection: u64,
     id: PeerId,
-    stream: WebSocketStream<TcpStream>,
+    stream: WebSocketStream<Stream>,
 ) {
     let (queue, mut waiting) = mpsc::channel(shared.config.queue_frames);
     let (mut sink, mut stream) = stream.split();

@@ -134,15 +134,16 @@ scenario() {
 
     # STUN gets a fixed address: on 0.0.0.0 a machine with two network cards may
     # answer from the other card, and router b would drop that as uninvited.
-    ip netns exec "$n-net" "$relay_bin" --stun 203.0.113.1:3478 --name lab-relay --allow "$id_a:$id_b" >"$dir/relay.log" 2>&1 &
+    ip netns exec "$n-net" "$relay_bin" --tls "$dir/relay-tls" --stun 203.0.113.1:3478 --name lab-relay --allow "$id_a:$id_b" >"$dir/relay.log" 2>&1 &
     local relay_pid=$!
-    until grep -q '^relay' "$dir/relay.log"; do
+    until grep -q '^relay = ' "$dir/relay.log"; do
         kill -0 "$relay_pid" || { cat "$dir/relay.log"; return 1; }
         sleep 0.05
     done
 
     # Both devices reach the server at one address: it is one machine.
     local common=(--relay 203.0.113.1:8080 --relay-name lab-relay --stun 203.0.113.1:3478
+        --relay-tls "$(grep -o 'sha256:[0-9a-f]*' "$dir/relay.log")"
         --pair-key "$dir/pair.secret" --started "$started" --seconds "$seconds")
     ip netns exec "$n-a" "$peer_bin" run --name a --key "$dir/a.secret" --peer "$id_b" --bind "$bind_a" "${common[@]}" &
     local a_pid=$!
