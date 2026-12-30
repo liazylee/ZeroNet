@@ -132,12 +132,8 @@ impl Store {
             if let Some(other) = member_where(tx, "tunnel_key", &device.tunnel_key.to_string())? {
                 return Err(Refusal::TunnelKeyTaken(other).into());
             }
-            let address = free_address(tx, id, now)?.to_string();
-            tx.execute("DELETE FROM resting_address WHERE address = ?1", [&address])?;
-            tx.execute(
-                "UPDATE device SET state = 'approved', address = ?2 WHERE id = ?1",
-                params![id.0, address],
-            )?;
+            let address = free_address(tx, id, now)?;
+            make_member(tx, id, address, now)?;
             let device = by_id(tx, id)?;
             let change = Change {
                 actor: Actor::Admin,
@@ -286,6 +282,25 @@ fn member_where(db: &Connection, column: &str, value: &str) -> rusqlite::Result<
     .optional()
 }
 
+/// Trusts nobody about `address`: if it still rests, its row stays, and the schema refuses.
+fn make_member(
+    tx: &Connection,
+    id: DeviceId,
+    address: Ipv4Addr,
+    now: SystemTime,
+) -> rusqlite::Result<()> {
+    let address = address.to_string();
+    tx.execute(
+        "DELETE FROM resting_address WHERE address = ?1 AND free_at <= ?2",
+        params![address, seconds(now)],
+    )?;
+    tx.execute(
+        "UPDATE device SET state = 'approved', address = ?2 WHERE id = ?1",
+        params![id.0, address],
+    )?;
+    Ok(())
+}
+
 /// Lets [`Pool`] choose. It has no memory here, so it gets everything it must know.
 fn free_address(tx: &Transaction<'_>, id: DeviceId, now: SystemTime) -> Result<Ipv4Addr, Error> {
     let prefix = tx.query_row("SELECT prefix FROM network", [], |row| text(row, 0))?;
@@ -301,4 +316,38 @@ fn free_address(tx: &Transaction<'_>, id: DeviceId, now: SystemTime) -> Result<I
         .expect("`create` accepts no prefix without room")
         .allocate(id, now)
         .map_err(|full| Refusal::NoAddress(full).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use rusqlite::ErrorCode;
+
+    use super::*;
+    use crate::schema;
+
+    /// The pool never chooses such an address. This is for the day when it has a mistake.
+    #[test]
+    fn an_address_that_rests_is_refused_whoever_chose_it() {
+        let mut db = Connection::open_in_memory().unwrap();
+        schema::migrate(&mut db, schema::MIGRATIONS, |_| Ok(())).unwrap();
+        db.execute_batch(&format!(
+            "INSERT INTO device (id, name, path_id, tunnel_key, state, registered_at)
+             VALUES (1, 'a', '{}', '{}', 'pending', 0);
+             INSERT INTO resting_address VALUES ('10.77.0.2', 100);",
+            "0".repeat(64),
+            "0".repeat(44)
+        ))
+        .unwrap();
+        let address = Ipv4Addr::new(10, 77, 0, 2);
+        let give = |now| make_member(&db, DeviceId(1), address, time(now));
+        let error = give(99).unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(ErrorCode::ConstraintViolation),
+            "{error}"
+        );
+        give(100).unwrap();
+        let given = member_where(&db, "address", "10.77.0.2").unwrap();
+        assert_eq!(given, Some(DeviceId(1)));
+    }
 }
