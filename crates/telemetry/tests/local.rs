@@ -143,6 +143,16 @@ async fn clients_that_never_read_cost_the_agent_nothing_and_others_only_a_wait()
     agent.stop().await;
 }
 
+/// No agent sends this. But something else could answer at a place that the user names, and
+/// never stop.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_without_end_is_cut_off() {
+    let agent = Agent::start(&"x".repeat(17 * 1024 * 1024));
+    let answer = fetch(&agent.location).await;
+    assert!(matches!(answer, Err(FetchError::TooLarge)));
+    agent.stop().await;
+}
+
 #[tokio::test]
 async fn before_the_first_document_clients_wait() {
     let (_, location) = new_place();

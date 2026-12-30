@@ -11,7 +11,7 @@ use std::{
     process::ExitCode,
 };
 
-use meshnet_telemetry::{FetchError, Location, Status, fetch, printable_json};
+use meshnet_telemetry::{FetchError, Location, Status, fetch, printable, printable_json};
 
 const USAGE: &str = "usage:
   meshnet status      what the agent on this computer is doing
@@ -116,6 +116,9 @@ async fn run(request: &Request) -> u8 {
     let status = match Status::from_json(&text) {
         Ok(status) => status,
         Err(error) => {
+            // It may quote what it could not understand.
+            let error = error.to_string();
+            let error = printable(&error);
             eprintln!("error: cannot understand the agent's answer: {error}");
             return exit::PROBLEM;
         }
