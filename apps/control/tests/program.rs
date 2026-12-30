@@ -4,15 +4,15 @@ mod common;
 
 use std::{
     collections::HashSet,
-    fs,
-    io::{BufRead, BufReader},
+    fs::{self, File},
+    io::{BufRead, BufReader, Read},
     path::Path,
     process::{Child, Command, Output, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU16, Ordering::Relaxed},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use common::{
@@ -20,7 +20,9 @@ use common::{
     client::{News, send},
     value,
 };
+use meshnet_control::folder::Folder;
 use meshnet_control_domain::PeerId;
+use meshnet_storage::Settings;
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 
@@ -423,6 +425,98 @@ async fn an_old_backup_is_noticed_and_brings_no_old_token_back() {
         panic!("no snapshot");
     };
     assert_ne!(news.generation, held.generation);
+}
+
+/// A server that was killed leaves its last changes in `control.db-wal`. Somebody deletes
+/// only `control.db`, to start afresh.
+#[tokio::test]
+async fn a_new_network_takes_nothing_from_what_a_killed_server_left() {
+    let folder = TestFolder::new("afresh");
+    let old = init(&folder.0);
+    let mut server = Running::start(&folder.0, &[]);
+    server.join(&old, "a").await;
+    server.kill();
+    let old_key = server.key;
+    fs::remove_file(folder.0.join("control.db")).unwrap();
+    // As long as there is no new network, this is all that is left of the old one.
+    let path = folder.0.to_str().unwrap();
+    refusal(&["init", path, "home", "10.77.0.0/32"]);
+    assert!(folder.0.join("control.db-wal").exists());
+
+    let new = init(&folder.0);
+    let server = Running::start(&folder.0, &[]);
+    let status = "/v1/admin/status";
+    let (answer, network) = server.admin(&new, "GET", status, "").await;
+    assert_eq!((answer, &network["devices"]["approved"]), (200, &json!(0)));
+    assert_eq!(server.admin(&old, "GET", status, "").await.0, 401);
+    assert_ne!(server.key, old_key);
+}
+
+/// Somebody copies a backup over the folder of a server that was killed. What the server
+/// left in `control.db-wal` is then taken for a part of the backup.
+#[test]
+fn a_backup_mixed_with_a_later_state_is_noticed_or_refused() {
+    let folder = TestFolder::new("mixed");
+    let path = folder.0.to_str().unwrap();
+    init(&folder.0);
+    let files = Folder::new(&folder.0);
+    drop(files.open().unwrap());
+    let database = folder.0.join("control.db");
+    let log = folder.0.join("control.db-wal");
+    let backup = fs::read(&database).unwrap();
+    assert!(!log.exists(), "a server that was stopped leaves none");
+
+    let mut store = files.open().unwrap();
+    let mut lease_seconds = 3600;
+    let mut change = || {
+        lease_seconds = 10_800 - lease_seconds;
+        let settings = Settings {
+            lease_seconds,
+            ..Settings::default()
+        };
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        assert!(store.apply_settings(&settings, now).unwrap());
+    };
+    change();
+    let whole = fs::read(&log).unwrap();
+    // When it has become long, SQLite brings it into the database and begins it anew. After
+    // that it holds only a part of what the backup lacks.
+    let beginning = || {
+        let mut header = [0; 32];
+        File::open(&log).unwrap().read_exact(&mut header).unwrap();
+        header
+    };
+    let first = beginning();
+    while beginning() == first {
+        change();
+    }
+    // At first SQLite itself finds nothing wrong with the mixture.
+    let mut parts = vec![fs::read(&log).unwrap()];
+    for _ in 0..60 {
+        change();
+    }
+    parts.push(fs::read(&log).unwrap());
+    drop(store);
+
+    // Nobody can tell this from the backup of a killed server. Only the admin can.
+    fs::write(&database, &backup).unwrap();
+    fs::write(&log, whole).unwrap();
+    let restored = output(&["restored", path]);
+    let message = text(&restored.stderr);
+    assert!(restored.status.success(), "{message}");
+    assert!(message.contains("at version 2"), "{message}");
+    let time = "2027-01-15 08:00:00 UTC, settings changed";
+    assert!(message.contains(time), "{message}");
+
+    for part in parts {
+        fs::write(&database, &backup).unwrap();
+        fs::write(&log, &part).unwrap();
+        let message = refusal(&["restored", path]);
+        assert!(message.contains("the database is damaged"), "{message}");
+        let advice = "Put the backup into an empty";
+        assert!(message.contains(advice), "{message}");
+        assert!(fs::read(&database).unwrap() == backup && fs::read(&log).unwrap() == part);
+    }
 }
 
 /// Killed at any moment, `init` leaves either a network that runs or a folder in which it

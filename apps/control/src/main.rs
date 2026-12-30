@@ -167,7 +167,10 @@ fn new_admin_token(path: &Path) -> Result<(), String> {
 }
 
 fn restored(path: &Path) -> Result<(), String> {
-    let mut store = Folder::new(path).open()?;
+    let mut store = Folder::new(path).open_restored()?;
+    // A mixture that `check` cannot tell from a backup shows here, as a later time.
+    let version = store.version().map_err(|error| error.to_string())?;
+    let last_entry = store.last_entry().map_err(|error| error.to_string())?;
     let members = store
         .devices(Some(DeviceState::Approved))
         .map_err(|error| error.to_string())?;
@@ -175,10 +178,15 @@ fn restored(path: &Path) -> Result<(), String> {
     store
         .declare_restored(token.hash(), SystemTime::now())
         .map_err(|error| error.to_string())?;
-    note(
-        "Devices will accept this older state. Whoever was removed after the backup was made is a\n\
-         member again. Start the server where no device can reach it, and remove those first:",
-    );
+    note(&format!(
+        "The backup is the network at version {version}. The last entry in its log:\n  \
+         {last_entry}\n\
+         If you made the backup before that, it was mixed with what a later server left in the\n\
+         folder. Then put the backup into an empty folder, and run this again there.\n\n\
+         Devices will accept this state. Whoever joined after the backup was made is unknown, and\n\
+         their numbers and addresses will be given out again. Whoever was removed since is a\n\
+         member again. Start the server where no device can reach it, and remove those first:"
+    ));
     for device in members {
         note(&format!("  {} {}", device.id, device.name));
     }

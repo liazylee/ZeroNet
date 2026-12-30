@@ -15,7 +15,7 @@ use std::{
 
 use meshnet_control_domain::{DeviceName, Identity, Prefix, snapshot::Relay};
 use meshnet_engine::{Config, ConfigError, Connection};
-use meshnet_storage::{LEASES, NewNetwork, Settings, Store};
+use meshnet_storage::{self as storage, LEASES, NewNetwork, Settings, Store};
 use serde::Deserialize;
 use toml::{Table, Value};
 
@@ -132,6 +132,25 @@ impl Folder {
     pub fn open(&self) -> Result<LockedStore, String> {
         let database = self.existing_database()?;
         let lock = self.lock()?;
+        open_locked(&database, lock)
+    }
+
+    /// Like [`Folder::open`], for a database that somebody has just put here. If it is
+    /// damaged, nothing is changed.
+    pub fn open_restored(&self) -> Result<LockedStore, String> {
+        let database = self.existing_database()?;
+        let lock = self.lock()?;
+        Store::check(&database).map_err(|error| {
+            let advice = match error {
+                storage::Error::Damaged(_) => {
+                    "\nNothing was changed. Perhaps the backup was copied over an older folder, and what a\n\
+                     server left there in control.db-wal does not fit. Put the backup into an empty\n\
+                     folder, and run this again there."
+                }
+                _ => "",
+            };
+            format!("{}: {error}{advice}", database.display())
+        })?;
         open_locked(&database, lock)
     }
 
