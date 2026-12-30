@@ -246,7 +246,8 @@ relay = { address = "PUBLIC-ADDRESS-OF-THIS-COMPUTER:8080", name = "my-relay", t
 | `it does not answer like a relay without TLS` | The config says `"none"`, but the relay uses TLS |
 | `no public authority confirms its certificate` | Only with `"public-ca"`: wrong name, expired, or a self-made certificate |
 | `it refuses the login` | TLS is fine. The relay's `--name` or `--allow` does not match |
-| `cannot connect`, or `it does not answer in time` | Wrong address, a firewall, or the relay is not running |
+| `cannot connect` | What follows says why: the name was not found, or the relay is not running, or a firewall keeps it out. If the name has several addresses, each is listed with its own reason |
+| `it does not answer in time` | Something accepts the connection and then says nothing: another program, or an overloaded relay |
 
 [`meshnet diagnose`](09-status-and-diagnose.md) shows the same reason, with what to do about it.
 
