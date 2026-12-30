@@ -7,6 +7,7 @@
 use std::time::{Duration, Instant};
 
 use meshnet_connectivity::RelayProblem;
+use meshnet_telemetry::printable;
 
 /// After this long without the relay, say why.
 const PATIENCE: Duration = Duration::from_secs(10);
@@ -90,7 +91,12 @@ impl RelayLog {
         let mut line = match &state {
             State::Connected => "connected".into(),
             State::Lost => "connection lost, trying again".into(),
-            State::Failing(why) => format!("still not connected to {address}: {why}"),
+            State::Failing(why) => {
+                // Whoever answers in place of the relay chooses some of the words, but may
+                // not begin a line of its own.
+                let why = why.to_string();
+                format!("still not connected to {address}: {}", printable(&why))
+            }
         };
         if self.lines_left == 0 {
             line += ". This changes often, so from now on there is a line every 10 minutes at most";
@@ -189,6 +195,17 @@ mod tests {
         });
         let times: Vec<_> = lines.iter().map(|(second, _)| *second).collect();
         assert_eq!(times, [10, 100, 200], "{lines:?}");
+    }
+
+    #[test]
+    fn a_reason_cannot_pretend_to_be_another_line() {
+        let trick = "no\n[   99.00s] relay: connected\x1b[2J";
+        let lines = log(20, |_| Err(RelayProblem::NotARelay(trick.into())));
+        let [(_, line)] = &lines[..] else {
+            panic!("{lines:?}")
+        };
+        assert!(line.contains("relay: connected"), "{line}");
+        assert!(!line.contains(char::is_control), "{line:?}");
     }
 
     /// Whoever is on the way can choose how each attempt ends.

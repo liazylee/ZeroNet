@@ -28,7 +28,6 @@ use std::{
 
 use meshnet_connectivity::{Endpoint, PathStatus, Received, Route, SendError};
 use meshnet_engine::{Config, DeviceId, Engine, PeerChanges, PeerId, TICK_INTERVAL};
-use meshnet_telemetry::printable;
 use tokio::{
     sync::{mpsc, watch},
     time::{MissedTickBehavior, interval},
@@ -288,9 +287,7 @@ impl<C: Card, S: Fn(String)> Agent<C, S> {
         let connected = peer.status.borrow().relay_connected;
         let problem = self.endpoint.relay_problem();
         if let Some(line) = self.relay.look(now, &relay.address, connected, problem) {
-            // Whoever answers in place of the relay chooses some of the words, but may not
-            // begin a line of its own.
-            (self.say)(printable(&format!("relay: {line}")).into_owned());
+            (self.say)(format!("relay: {line}"));
         }
     }
 
