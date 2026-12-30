@@ -119,6 +119,8 @@ pub enum Problem {
     UnusableAddress(SocketAddr),
     #[error("{0} lies inside the virtual network, so it cannot be the way to reach it")]
     InsideTunnel(SocketAddr),
+    #[error("the relay address must look like host:port, for example 203.0.113.1:8080")]
+    MalformedRelay,
     #[error("no device is named {0:?}")]
     UnknownDevice(String),
     #[error("{0:?} is not a device name; subnets behind a gateway are not supported yet")]
@@ -257,6 +259,9 @@ impl FromStr for Config {
         if let Some(server) = raw.connection.stun_server {
             check_outer_address(server, network, &Entry::Connection)?;
         }
+        if let Some(relay) = &raw.connection.relay {
+            check_relay_address(&relay.address, network)?;
+        }
 
         let mut rules: Vec<RuleEntry> = Vec::with_capacity(raw.rules.len());
         for (index, raw) in raw.rules.into_iter().enumerate() {
@@ -387,6 +392,22 @@ fn check_outer_address(
     match ip {
         IpAddr::V4(ip) if network.contains(ip) => Err(entry.error(Problem::InsideTunnel(address))),
         _ => Ok(()),
+    }
+}
+
+/// A host name is only looked up when connecting, so it is not checked further.
+fn check_relay_address(address: &str, network: Prefix) -> Result<(), ConfigError> {
+    let entry = Entry::Connection;
+    if let Ok(address) = address.parse() {
+        return check_outer_address(address, network, &entry);
+    }
+    let is_host_and_port = address.rsplit_once(':').is_some_and(|(host, port)| {
+        !host.is_empty() && !host.contains(['/', ':']) && port.parse::<u16>().is_ok_and(|p| p > 0)
+    });
+    if is_host_and_port {
+        Ok(())
+    } else {
+        Err(entry.error(Problem::MalformedRelay))
     }
 }
 

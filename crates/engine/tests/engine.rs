@@ -644,6 +644,7 @@ fn tick_connects_every_peer_and_keeps_checking() {
     );
     assert_eq!(net.engine(&a).tick(now), []);
     // The start was lost. The path comes back: no waiting.
+    let now = now + Duration::from_secs(1);
     let again = net.engine(&a).path_restored(now, b.path_id()).unwrap();
     assert_eq!(net.engine(&a).tick(now), []);
     // Lost too. The next check is 30 to 60 seconds away.
@@ -664,6 +665,46 @@ fn tick_connects_every_peer_and_keeps_checking() {
     assert_eq!(net.engine(&a).path_restored(now, b.path_id()), None);
     assert_eq!(net.engine(&a).tick(now + Duration::from_secs(120)), []);
     assert_eq!(net.engine(&a).path_restored(now, PeerId([0; 32])), None);
+}
+
+/// Found by running real agents: both sides find the path at the same moment as their
+/// first routine attempt. Two crossing pairs of handshakes used to cancel each other out,
+/// which left both sides without a session for up to a minute.
+#[test]
+fn both_sides_starting_at_once_and_twice_still_get_a_session() {
+    let [a, b, _] = devices();
+    let mut net = Net::new(&[&a, &b], &[("a", "b", "ping")]);
+    net.now += Duration::from_secs(3);
+    let now = net.now;
+    let mut starts = Vec::new();
+    for (from, to) in [(&a, &b), (&b, &a)] {
+        let mut sent = net.engine(from).tick(now);
+        sent.extend(net.engine(from).path_restored(now, to.path_id()));
+        assert_eq!(sent.len(), 1, "the second start would undo the first");
+        starts.push((from, sent));
+    }
+    // Every start is on its way before any arrives.
+    let mut answers = Vec::new();
+    for (from, sent) in starts {
+        for (to, bytes) in sent {
+            let output = net
+                .at(to)
+                .unwrap()
+                .from_network(now, from.path_id(), &bytes);
+            answers.push((if to == a.path_id() { &a } else { &b }, output.to_network));
+        }
+    }
+    for (from, sent) in answers {
+        net.carry(from, sent);
+    }
+    for (from, to) in [(&a, &b), (&b, &a)] {
+        let stats = net.engine(from).peer_stats(to.path_id()).unwrap();
+        assert!(stats.handshake_age.is_some());
+    }
+    // The second start was not forgotten, only put off, and is now unnecessary.
+    let later = now + Duration::from_secs(1);
+    assert_eq!(net.engine(&a).tick(later), []);
+    net.delivers(&a, ping(&a, &b));
 }
 
 /// boringtun reads the real clock, so this takes real minutes. Run it with `--ignored`.

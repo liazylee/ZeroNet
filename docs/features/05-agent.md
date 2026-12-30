@@ -1,0 +1,350 @@
+# 05: The agent, the first program you can run
+
+> **Works in the Linux lab, between simulated routers.** On Windows it builds and passes its in-memory tests, but it has **never created a real network card there**. It has never run on the real internet.
+
+## 1. What problem does this solve?
+
+The earlier features are parts on a workbench: a [tunnel](01-encrypted-tunnel.md) that encrypts, a [path finder](02-finding-a-path.md) that reaches a device behind a router, [access rules](03-addresses-and-access.md), and an [engine](04-engine.md) that joins identity, rules and encryption. None of them can carry a single `ping` for you.
+
+The agent is the program that runs on each device and connects those parts to the real world: a virtual network card on one side, the internet on the other. After you start it, `ping`, a browser or a database client can use the private addresses. They do not know that MeshNet exists.
+
+## 2. How does it work?
+
+```text
+   ping, browser, ...                                          the internet
+          |                                                         |
+          v                                                         v
+   virtual card "meshnet0"                                     path finder
+          |                                               (direct UDP, or the relay)
+     reader task                                                    |
+          |                                                         |
+          v                                                         v
+        queue ------------------>  ONE LOOP  <------------------- queue
+                                 owns the engine
+                                   ^       ^
+                                   |       |
+                             the clock   the config file, looked at
+                          (4 x a second)      twice a second
+```
+
+One loop makes every decision, one after the other. So nothing can change between "is this allowed?" and "encrypt it".
+
+### From start to the first ping
+
+You run the agent on `laptop`. `server` is already running, behind another router.
+
+1. **Read everything first.** The config and the two secret keys are read and checked. A mistake ends the program before it has touched your system.
+2. **Open a UDP port**, for the encrypted traffic.
+3. **Create the virtual card** and give it the address `10.77.0.2`. The system also learns one new **route**: "packets for `10.77.0.0/24` go into this card". Only those. Your other traffic keeps its normal way out.
+4. **Look for the server.** The agent logs in to the relay. Both devices tell each other, through it, where they might be reached directly, and start testing those addresses. The log says `relay: connected`.
+5. **Shake hands.** Within two seconds, or as soon as there is a path, one side sends the first message of a **handshake**. Both prove who they are and agree on fresh keys: `server: encrypted session ready`.
+6. **You type `ping 10.77.0.3`.** The system looks at its routes and puts the packet into the virtual card. There is no cable behind that card. There is our reader task, which puts the packet in the queue.
+7. **The loop takes it.** The engine asks: whose address is this, and may we ping them? Yes, so it encrypts the packet for `server`, and the path finder sends it by the best way known at that moment. In the first seconds that is the relay.
+8. **On the server** the same happens backwards. Decrypting proves that `laptop` made it. The server checks **its own** rules. Only then does the packet go into the server's virtual card, and the server's system answers it like any ping.
+9. **A few seconds later** the tests succeed: `path is direct`. The next packets take the short way. The ping does not notice.
+
+If you ping before step 5 is finished, the packet waits inside the tunnel and leaves when the session is ready.
+
+### Taking access away
+
+A download from `server` is running, allowed by a rule. You open the **server's** config file, delete that rule and save.
+
+1. **Noticed.** Twice a second the agent reads the file and compares. It acts only when two looks in a row see the same new text, because an editor may still be busy writing.
+2. **Checked, completely.** A typing mistake? Then nothing changes at all, and the log says what is wrong: `config not used, the old one stays in force: rule 2: no device is named "sever"`.
+3. **Taken away first.** The rule is removed together with every conversation that depended on it, including your download. From this moment the server drops its packets, in both directions.
+4. **Then the rest.** Peers that left are forgotten by the path finder, and only then are new ones added. So at no moment is something allowed that neither the old nor the new file allows.
+5. **What you see.** The log says `config reloaded: 1 rule removed`. The download gets no "connection closed". It simply hears nothing any more, and gives up after a while. A ping under another rule continues.
+
+It takes up to about a second. `laptop` was not told, and need not be: **the lock is on the server's door.**
+
+Two limits. What already arrived cannot be taken back. And changing the device's own address, keys or `[connection]` needs a restart; the log says so.
+
+### When the path breaks
+
+If direct UDP stops, the path finder notices after two seconds and uses the relay. Programs see a short pause. The TCP connection survives, because the virtual addresses at both ends never changed.
+
+If the relay is gone too, the agent keeps trying. When a path returns, it tells the engine, which then starts a handshake if there is no session, instead of waiting up to a minute for its routine check.
+
+### When something cannot keep up
+
+Waiting would let one slow peer hold up all others. So every queue has a fixed size, and when it is full, packets are thrown away and **counted**. That is what every router does; TCP notices and slows down.
+
+## 3. What did we choose, and what did we reject?
+
+One loop that owns the engine, and the tun-rs library for the card: compared in [decision 0005](../../records/decisions/0005-agent-structure.md). Choices made while building:
+
+- **Look at the file instead of asking the system to report changes.** Those reports differ per system, and many editors replace the file instead of changing it. Reading one small file twice a second costs nothing.
+- **Reading the card is a task of its own.** On Windows, interrupting a read halfway can lose a packet, and a loop that listens to five things at once interrupts constantly.
+- **The card hides behind two functions**, "receive" and "send". Tests put a fake card there, so the real loop is tested without administrator rights.
+- **Few log lines.** Path changes, reloads and counters. Never single packets, since anyone who sends us rubbish could then fill the disk. Counters are printed only when packets were dropped, and less and less often if that goes on.
+- **On Windows, `wintun.dll` is loaded only from the program's own folder.** A DLL runs with all our rights. Searching for it could find somebody else's.
+
+### A trap we fell into
+
+In our tests two agents sometimes had a path but no session, for up to a minute. The tunnel library remembers only its last two handshake attempts, and forgets one for each attempt that arrives. Each agent happened to start **two** at the same moment: one as routine, one because a path had just been found. The four messages crossed, both sides forgot everything, and each refused the other's answer. The engine now waits at least a second between two attempts, whatever the cause.
+
+## 4. Try it yourself
+
+### The demo
+
+From PowerShell, in the repository folder. After the first build it takes about half a minute.
+
+```powershell
+wsl -d MeshNetLab -u root -- bash apps/agent/lab/demo.sh
+```
+
+It builds three small internets side by side, each with two home routers, and removes them afterwards. `laptop` and `server` are behind different routers; `guest` is directly on the internet. Every device is a separate process with its own card. The programs that use the network are the ordinary `ping` and a small Python file copier.
+
+Real output:
+
+```text
+=== Relay, direct, a greedy guest, and taking access away
+--- 1. Direct UDP is blocked, so everything goes over the relay
+PATTERN: 0x4d4553484e45542d5345435245542121
+PING 10.77.0.3 (10.77.0.3) 56(84) bytes of data.
+64 bytes from 10.77.0.3: icmp_seq=1 ttl=64 time=1.29 ms
+64 bytes from 10.77.0.3: icmp_seq=2 ttl=64 time=3.30 ms
+64 bytes from 10.77.0.3: icmp_seq=3 ttl=64 time=1.20 ms
+
+--- 10.77.0.3 ping statistics ---
+3 packets transmitted, 3 received, 0% packet loss, time 599ms
+rtt min/avg/max/mdev = 1.198/1.929/3.297/0.967 ms
+3000000 bytes downloaded and intact. The relay counted 3309480 more bytes.
+--- 2. Direct UDP works again; the same download
+3000000 bytes downloaded and intact. The relay counted 1073 more bytes,
+a counter between the two routers counted 3419608 bytes of direct UDP.
+--- 3. The guest gave itself permission. The server did not
+guest, ping (allowed):        2 packets transmitted, 2 received, 0% packet loss, time 300ms
+guest, tcp/8000 (not allowed): TimeoutError: timed out
+server says: [   10.03s] out: 2450 passed, 0 refused by the rules; in: 1243 passed, 2 refused by the rules; dropped: 2 IPv6, not supported
+--- 4. Access is taken away in the middle of a download
+[ 16.23s] the rule for tcp/8001 is deleted from the config of the server only
+[ 16.98s] server says: config reloaded: 1 rule removed
+the download had 507904 bytes before the edit, 655360 just after it, 655360 2.5 s later
+ping, all the while: 30 packets transmitted, 30 received, 0% packet loss, time 5809ms
+--- 5. Could anyone on the way read it?
+captured in the middle of the internet: 18683 packets, 16446552 bytes
+'MESHNET-SECRET!!' found there: 0 times. On the server's virtual card: 389536 times.
+--- 6. Everybody is asked to stop
+  laptop total: out: 2710 passed, 0 refused by the rules; in: 5483 passed, 0 refused by the rules; dropped: 3 IPv6, not supported
+  server total: out: 5485 passed, 41 refused by the rules; in: 2712 passed, 2 refused by the rules; dropped: 3 IPv6, not supported
+  guest total: out: 4 passed, 0 refused by the rules; in: 2 passed, 0 refused by the rules; dropped: 3 IPv6, not supported
+The whole log of the laptop:
+[    0.00s] ready: laptop is 10.77.0.2 in 10.77.0.0/24, peers: 1, rules: 3; card meshnet0, udp 0.0.0.0:41000
+[    0.26s] relay: connected
+[    0.50s] server: encrypted session ready
+[    0.75s] server: path is relay (starting point), round trip 0.9 ms
+[    8.77s] server: path is direct 198.51.100.2:41000 (5 direct probes in a row answered), round trip 0.4 ms
+[   19.84s] total out: 2710 passed, 0 refused by the rules; in: 5483 passed, 0 refused by the rules; dropped: 3 IPv6, not supported
+[   19.84s] stopped, card meshnet0 removed
+RESULT: PASS
+
+=== Direct path cut for 8 seconds during a download
+[  6.12s] one download of 40 MB starts on the direct path, at 2 MB per second
+[  9.12s] direct UDP is cut
+[ 17.18s] direct UDP works again
+[ 26.16s] the same TCP connection finished in 19.99 s
+all 40000000 bytes intact; longest pause: 1.62 s
+the relay carried 28812400 bytes meanwhile
+  laptop total: out: 16047 passed, 0 refused by the rules; in: 34046 passed, 0 refused by the rules; dropped: 3 IPv6, not supported
+  server total: out: 34086 passed, 0 refused by the rules; in: 16047 passed, 0 refused by the rules; dropped: 3 IPv6, not supported
+What the laptop said about the path:
+[    0.76s] server: path is relay (starting point), round trip 0.6 ms
+[    3.75s] server: path is direct 198.51.100.2:41000 (5 direct probes in a row answered), round trip 0.4 ms
+[   10.77s] server: path is relay (direct path silent for 2000 ms), round trip 0.7 ms
+[   22.27s] server: path is direct 198.51.100.2:41000 (10 direct probes in a row answered), round trip 0.3 ms
+RESULT: PASS
+
+=== 5% packet loss during a download
+all 20000000 bytes intact after 6.59 s; longest pause: 0.28 s
+the internet dropped 1329 of 26518 packets: 5.0%
+  laptop total: out: 9289 passed, 0 refused by the rules; in: 16295 passed, 0 refused by the rules; dropped: 2 IPv6, not supported
+  server total: out: 17178 passed, 0 refused by the rules; in: 8844 passed, 0 refused by the rules; dropped: 2 IPv6, not supported
+RESULT: PASS
+```
+
+What to look for:
+
+- **1 and 2: who carried it?** We do not take our own log's word. The relay counts what it passes on, and a counter in the middle of the pretend internet counts direct UDP. First the relay carried the file, then almost nothing. It is a little more than 3,000,000 bytes because every packet gets an envelope.
+- **3: the greedy guest.** Guest's config says it may use TCP on the server. Its own agent agreed ("0 refused", in the totals) and sent the packets. The *server* refused them.
+- **4: revoking.** The 41 packets that the server refused to send are the server's system trying again and again to continue the stopped download.
+- **5: the secret.** A recognisable text was in the pings and the files. The capture in the middle contains all traffic, by relay and direct, and the text is not in it. On the virtual card, before encryption, it is there hundreds of thousands of times, so the search does work.
+- **The cut.** The pause is two seconds at most until the path changes, plus the time until TCP tries again. TCP waits longer after each failure. In eleven runs we saw 1.6 to 3.4 seconds.
+- **"IPv6, not supported"** is normal: Linux tries IPv6 on every new card, unasked.
+
+Two more situations take longer, so they are separate:
+
+```powershell
+wsl -d MeshNetLab -u root -- bash apps/agent/lab/demo.sh outage
+wsl -d MeshNetLab -u root -- bash apps/agent/lab/demo.sh speed
+```
+
+**`outage`** stops everything, relay included, for two minutes. In two runs the first ping was answered 1.8 to 6.4 seconds after the internet came back, both with programs trying all the while and with nobody trying. In the second run a download that had been under way also finished intact, after a pause of 122 seconds. In the first, our copier had been told to give up after 120.
+
+**`speed`** measures a release build with `iperf3`, 10 seconds each way:
+
+| Path | Laptop to server | Server to laptop |
+|---|---|---|
+| relay | 1.54 Gbit/s | 1.54 Gbit/s |
+| direct | 862 Mbit/s | 858 Mbit/s |
+
+These are **lab numbers, not a promise**: a second run gave about 1.7 Gbit/s and 910 Mbit/s, on one fast computer (Intel i9-12900KS), where the "internet" is memory. On a real network the relay is a detour and shares its own connection. That direct is *slower* here surprised us. We have not measured why. Our guess: direct UDP costs one system call per packet, while the TCP connection to the relay can carry many packets in one.
+
+One longer run, 260 seconds at full speed on the direct path, moved 27 GB at about 900 Mbit/s. Session keys are replaced about every two minutes, and the speed did not dip when that happened.
+
+### The tests
+
+On Windows, and then in the lab:
+
+```powershell
+$env:Path += ";$HOME\.cargo\bin"
+cargo test -p meshnet-agent
+wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-agent /root/.cargo/bin/cargo test -p meshnet-agent
+```
+
+Expect 8 passes on Windows and 7 on Linux; the extra one is about the missing `wintun.dll`.
+
+## 5. Two machines by hand
+
+**Untested outside the lab.** Read "What is not safe" below first. You need two Linux machines, `laptop` and `server`, and a third with a public address for the relay. Do not use any of this for something that matters.
+
+**1. On each device**, build the program and make its keys:
+
+```bash
+cargo build --release -p meshnet-agent -p meshnet-relay
+./target/release/meshnet-agent keygen ~/meshnet
+```
+
+This writes `tunnel.key` and `path.key`, readable only by you, and prints the public halves:
+
+```text
+tunnel_key = "iznKITA7SXtPt+/JsfqD8udZ57z7OtYRE4x0yL/3VQM="
+path_id = "3315bb82710aeeb7c7a0161416070f3ab751446baf802716f5df5610a6940d9d"
+```
+
+**2. On the relay machine**, with its own address on the network card in place of `203.0.113.1`, and the two `path_id`s:
+
+```bash
+./target/release/meshnet-relay --listen 0.0.0.0:8080 --stun 203.0.113.1:3478 --name my-relay --allow LAPTOP_PATH_ID:SERVER_PATH_ID
+```
+
+Its firewall must let in TCP 8080 and UDP 3478.
+
+**3. On `laptop`**, write `~/meshnet/agent.toml`. Every field is explained in [the engine's page](04-engine.md#3-the-config-file). Paste the two lines that **server** printed under `[[peers]]`.
+
+```toml
+[device]
+name = "laptop"
+id = 1
+address = "10.77.0.2"
+network = "10.77.0.0/24"
+tunnel_key_file = "tunnel.key"
+path_key_file = "path.key"
+
+[connection]
+listen = "0.0.0.0:41000"
+stun_server = "203.0.113.1:3478"
+relay = { address = "203.0.113.1:8080", name = "my-relay" }
+
+[[peers]]
+name = "server"
+id = 2
+address = "10.77.0.3"
+tunnel_key = "..."
+path_id = "..."
+
+[[rules]]
+source = "laptop"
+destination = "server"
+service = "ping"
+```
+
+On `server` it is the mirror image: `[device]` describes server (`id = 2`, `10.77.0.3`), and `[[peers]]` describes laptop with laptop's two lines. **The rules are the same on both.** Do not use `10.77.0.1`: it is reserved. If your home network already uses `10.77.0.0/24`, choose another; nothing checks that for you yet.
+
+**4. Check, then run**, on both:
+
+```bash
+./target/release/meshnet-agent check ~/meshnet/agent.toml
+sudo ./target/release/meshnet-agent run ~/meshnet/agent.toml
+```
+
+`check` changes nothing and names the entry that is wrong. `run` needs root, because it creates a network card. Then `ping 10.77.0.3` on the laptop. Stop with Ctrl-C.
+
+| If you see | Then |
+|---|---|
+| `relay: still not connected` | The relay is not running, its firewall blocks TCP 8080, or its `--name` or `--allow` does not match |
+| `relay: connected`, but no `path is` line | The other agent is not running, or a key or `path_id` was copied wrongly |
+| `path is`, but no answer to ping | A missing rule: look at "refused by the rules" on both sides. Or the server's own firewall |
+| `cannot create the virtual card` | Not root, or another agent is running |
+
+### Windows
+
+`keygen` and `check` work. `run` is **untested**: it has never created a card. It would need an administrator terminal, and `wintun.dll` from [wintun.net](https://www.wintun.net) in the same folder as `meshnet-agent.exe`. Without the DLL it stops with a clear message, which is the only part of `run` we tried.
+
+## 6. What works, what doesn't, what is unproven
+
+**Works:**
+
+| Claim | How it was tested |
+|---|---|
+| Ordinary programs work over relay and direct, between two NATs | Linux lab, three processes, independent counters |
+| Outside, no readable data | Linux lab, search in a full capture |
+| The receiver refuses what a permissive sender lets out | Linux lab, and in memory on both systems |
+| Editing the file takes access away mid-download and leaves the rest alone | Linux lab, and in memory on both systems |
+| A broken or half-written file changes nothing | In memory with a real file, both systems |
+| One TCP connection survives a cut of the direct path, 5% loss, and a two-minute outage | Linux lab, checksum compared |
+| A full queue drops and counts; the loop goes on | In memory, both systems |
+| Stopping removes the card; a card that disappears ends the program with a reason | In memory on both systems; real card in the Linux lab |
+
+**What is not safe:**
+
+- **The relay connection has no TLS.** Your data stays encrypted by the tunnel, but anyone on the way sees which devices talk, when and how much, and can disturb the connection.
+- **Whoever can edit the config decides everything.** Protect the file like a key.
+- **Secret keys lie unencrypted on disk.** On Linux only your own user can read them, and `check` and `run` warn if others can. On **Windows they get whatever permissions the folder has**; the program neither sets nor checks them.
+- **The agent runs as root the whole time**, although it needs that only to create the card.
+- **Nobody else has reviewed this.** It is a learning project.
+
+**Does not work yet:**
+
+- **It is not a system service.** It does not start with the computer. You start it in a terminal.
+- **Nothing distributes configs.** To take access away you edit the file on the device being visited.
+- **No check for a clash with your real network** when it uses the same addresses.
+- **IPv4 only, no networks behind a gateway, no names**: you type `10.77.0.3`, not `server`. No macOS for `run`.
+- **"path is relay" does not prove that the peer is still there.** The relay path is not declared dead when only the peer disappears.
+- **After an outage, the relay may take up to about 25 seconds to be tried again.** The pause between attempts grows to 10 to 20 seconds, plus 5 for an attempt that gets no answer.
+- **Packets the system drops before we see them are not counted**, for example when its own UDP buffer is full.
+- **One agent per computer**, because the card's name is fixed.
+
+**Unproven:** the Windows card; real routers and the real internet; more than three devices; running for longer than about four minutes; sleep and wake; changing from one Wi-Fi to another.
+
+## 7. Where is the code?
+
+In reading order:
+
+1. [`agent.rs`](../../apps/agent/src/agent.rs): **the heart.** Read `run`, then `outgoing`, `incoming`, `look_at_paths` and `reload`.
+2. [`card.rs`](../../apps/agent/src/card.rs): the virtual card, the only part that differs per system.
+3. [`config_file.rs`](../../apps/agent/src/config_file.rs): noticing an edit.
+4. [`main.rs`](../../apps/agent/src/main.rs): the three commands, and the order in which things are created.
+5. [`keygen.rs`](../../apps/agent/src/keygen.rs) and [`report.rs`](../../apps/agent/src/report.rs): key files, and counters in words.
+6. [`tests/agent.rs`](../../apps/agent/tests/agent.rs): whole agents with fake cards.
+7. [`lab/demo.sh`](../../apps/agent/lab/demo.sh): the demo.
+
+## 8. Words to know
+
+| Word | Meaning |
+|---|---|
+| **Agent** | The program that runs on every device |
+| **Virtual card, TUN** | A network card without hardware. What the system sends into it, a program receives |
+| **Route** | The system's note "packets for these addresses go that way" |
+| **Default route** | The note for everything without a note of its own. We never touch it |
+| **Session** | Two devices have proved who they are and share fresh keys |
+| **Handshake** | The messages that create a session |
+| **Path** | The way packets take at the moment: direct, or through the relay |
+| **Peer** | Another device in the virtual network |
+| **NAT** | A home router hiding many devices behind one public address |
+| **Loop** | A piece of program that waits for the next event, handles it, and waits again |
+| **Queue** | A waiting line of fixed length between two parts |
+| **Reload** | Using a changed config without a restart |
+| **Capture** | A recording of all packets that pass one point |
+| **DLL, driver** | On Windows, a file with code that another program loads; and the code that makes the system see a card |
+| **System service** | A program the system starts by itself and keeps running |

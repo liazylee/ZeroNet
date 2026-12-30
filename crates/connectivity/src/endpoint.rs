@@ -17,7 +17,10 @@ use std::{
     fmt, io,
     net::{IpAddr, SocketAddr},
     ops::RangeInclusive,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
@@ -114,6 +117,21 @@ enum Command {
 /// weak link to it, so they die with the peer.
 type Membership = Arc<()>;
 
+/// Payloads lost inside the endpoint. Losses on the network are not known here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Dropped {
+    /// Accepted by [`Endpoint::send`], but there was no path, or it was too slow.
+    pub outgoing: u64,
+    /// Arrived, but [`Endpoint::recv`] was not called often enough.
+    pub incoming: u64,
+}
+
+#[derive(Default)]
+struct DropCounters {
+    outgoing: AtomicU64,
+    incoming: AtomicU64,
+}
+
 /// Handle to the background task that owns the socket. Dropping it stops
 /// everything.
 pub struct Endpoint {
@@ -122,6 +140,7 @@ pub struct Endpoint {
     received: mpsc::Receiver<(Weak<()>, Received)>,
     public_address: watch::Receiver<Option<SocketAddr>>,
     offered_addresses: watch::Receiver<Vec<SocketAddr>>,
+    drops: Arc<DropCounters>,
 }
 
 impl Endpoint {
@@ -135,6 +154,7 @@ impl Endpoint {
         let (offered_sender, offered_addresses) = watch::channel(Vec::new());
         let (relay_queue, relay_outgoing) = mpsc::channel(QUEUE);
         let (relay_sender, relay_events) = mpsc::channel(QUEUE);
+        let drops = Arc::<DropCounters>::default();
         if let Some(relay) = config.relay {
             tokio::spawn(relay_client::run(
                 relay,
@@ -165,6 +185,7 @@ impl Endpoint {
             relay_connected: false,
             relay_address: None,
             _relay_sender: relay_sender,
+            drops: Arc::clone(&drops),
         };
         tokio::spawn(driver.run(command_queue, relay_events));
         Ok(Self {
@@ -173,6 +194,7 @@ impl Endpoint {
             received,
             public_address,
             offered_addresses,
+            drops,
         })
     }
 
@@ -258,6 +280,13 @@ impl Endpoint {
         }
     }
 
+    pub fn dropped(&self) -> Dropped {
+        Dropped {
+            outgoing: self.drops.outgoing.load(Relaxed),
+            incoming: self.drops.incoming.load(Relaxed),
+        }
+    }
+
     async fn command(&self, command: Command) -> Result<(), SendError> {
         self.commands
             .send(command)
@@ -295,6 +324,7 @@ struct Driver {
     relay_address: Option<SocketAddr>,
     /// Keeps the event channel open when no relay is configured.
     _relay_sender: mpsc::Sender<Event>,
+    drops: Arc<DropCounters>,
 }
 
 impl Driver {
@@ -418,24 +448,27 @@ impl Driver {
                 }
             }
             Command::Send(id, payload) => {
-                if let Some(route) = self.peers.get(&id).map(|peer| peer.machine.route()) {
-                    self.transmit(&id, route, &payload).await;
+                if let Some(route) = self.peers.get(&id).map(|peer| peer.machine.route())
+                    && !self.transmit(&id, route, &payload).await
+                {
+                    self.drops.outgoing.fetch_add(1, Relaxed);
                 }
             }
         }
     }
 
-    /// Failures are ignored on purpose: a lost packet is normal here, and lost
-    /// probes are what moves the path.
-    async fn transmit(&self, peer: &PeerId, route: Route, packet: &[u8]) {
+    /// Returns whether the packet left. Nobody has to act on a failure: a lost
+    /// packet is normal here, and lost probes are what moves the path.
+    async fn transmit(&self, peer: &PeerId, route: Route, packet: &[u8]) -> bool {
         match route {
-            Route::Direct(address) => {
-                let _ = self.socket.send_to(packet, address).await;
+            Route::Direct(address) => self.socket.send_to(packet, address).await.is_ok(),
+            Route::Relay => {
+                self.relay_connected
+                    && self
+                        .relay_queue
+                        .try_send(encode_datagram(peer, packet))
+                        .is_ok()
             }
-            Route::Relay if self.relay_connected => {
-                let _ = self.relay_queue.try_send(encode_datagram(peer, packet));
-            }
-            Route::Relay => {}
         }
     }
 
@@ -514,7 +547,9 @@ impl Driver {
                 via,
             };
             let membership = Arc::downgrade(&peer.membership);
-            let _ = self.deliver.try_send((membership, received));
+            if self.deliver.try_send((membership, received)).is_err() {
+                self.drops.incoming.fetch_add(1, Relaxed);
+            }
         }
     }
 }

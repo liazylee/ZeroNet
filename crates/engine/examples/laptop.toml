@@ -8,7 +8,7 @@ network = "10.77.0.0/24"              # the whole virtual network
 tunnel_key_file = "tunnel.key"        # secret: proves who we are. Only the file's name goes here
 path_key_file = "path.key"            # secret: our postal address on the relay
 
-[connection]                          # for the future agent program; the engine ignores it
+[connection]                          # for the agent program; the engine ignores it
 listen = "0.0.0.0:41000"              # local UDP port
 stun_server = "203.0.113.1:3478"      # tells us what our public address is
 relay = { address = "203.0.113.1:8080", name = "relay.example" }

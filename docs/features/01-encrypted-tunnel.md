@@ -1,6 +1,6 @@
 # 1. The encrypted tunnel
 
-**Status:** the library is built and tested on Windows and Linux. The network card part exists only as a Linux demo.
+**Status:** the library is built and tested on Windows and Linux. The demo here joins it to a network card on Linux; the program that does so properly is the [agent](05-agent.md).
 
 ## What problem does this solve?
 
@@ -171,7 +171,7 @@ Both should end with `test result: ok. 16 passed; 0 failed; 1 ignored` (followed
 
 **Doesn't work yet.** The last two come from reading boringtun's source, not from a test.
 
-- There is no usable VPN program. The demo handles one peer at a fixed address, and its key file is protected only by the script's settings.
+- This library is not a program; the [agent](05-agent.md) is. The demo here handles one peer at a fixed address, and its key file is protected only by the script's settings.
 - After 90 seconds without an answer, boringtun gives up on a peer (`PeerStats::gave_up`), and a keepalive does not wake it. It tries again only when there is a packet to send or the program calls `Tunnel::connect`, which the [engine](04-engine.md) does regularly.
 - While waiting for a handshake, at most 256 packets per peer are kept. Beyond that boringtun drops them silently, so our counters miss them.
 - If a computer restarts with its clock set back, peers that remember it reject its handshakes as repeats until the clock catches up.

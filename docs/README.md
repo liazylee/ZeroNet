@@ -16,7 +16,8 @@ MeshNet is a learning project: build a mesh VPN to understand the technology and
 | 1 | [Encrypted tunnel](features/01-encrypted-tunnel.md) | Library on Windows and Linux; live demo on Linux only |
 | 2 | [Finding a path](features/02-finding-a-path.md) | Direct connection with relay fallback; live demo with simulated routers on Linux |
 | 3 | [Addresses and access rules](features/03-addresses-and-access.md) | Decision logic on Windows and Linux; access rules are applied by the engine |
-| 4 | [The engine](features/04-engine.md) | Joins identity, access rules and tunnel; tested in memory on Windows and Linux, not yet a program |
+| 4 | [The engine](features/04-engine.md) | Joins identity, access rules and tunnel; tested in memory on Windows and Linux |
+| 5 | [The agent](features/05-agent.md) | The first program you can run; works in the Linux lab, its network card is untested on Windows |
 
 ## Every feature page answers
 
@@ -34,9 +35,11 @@ A feature is finished only when its page is, and its commands have been run as w
 
 `MeshNetLab` is an Ubuntu system in WSL2 where we can be root, create virtual network cards, and simulate routers with network namespaces. From PowerShell: `wsl -d MeshNetLab -u root`. The repository is at `/mnt/c/Users/ADMIN/Documents/jobs/MeshNet`; Rust is in `/root/.cargo/bin`.
 
-Two traps found during research:
+Traps we found:
 - A simulated router must **drop** uninvited incoming packets in its `input` chain, or hole punching fails for a reason real routers don't have.
 - This kernel has no `netem`. Packet loss can be made with an nft rule (`numgen random mod 100 < 5 drop`); delay must be injected in our own test code.
+- The clock in WSL can jump. Measure time with `/proc/uptime`, not the time of day.
+- Network namespaces do not separate processes: `pkill` in one also hits programs in the others.
 
 ## The original plan
 

@@ -76,6 +76,35 @@ fn errors_name_the_entry() {
 }
 
 #[test]
+fn a_relay_address_that_cannot_work_is_an_error() {
+    let me = Device::new("me", 1).config_text(&[], &[]);
+    let with_relay = |address: &str| {
+        format!("{me}[connection]\nrelay = {{ address = \"{address}\", name = \"r\" }}\n")
+    };
+    for good in ["203.0.113.1:8080", "relay.example:8080", "[2001:db8::1]:1"] {
+        with_relay(good).parse::<Config>().unwrap();
+    }
+    let form =
+        "[connection]: the relay address must look like host:port, for example 203.0.113.1:8080";
+    for (bad, expected) in [
+        ("relay.example", form),
+        ("relay.example:0", form),
+        (":8080", form),
+        ("ws://relay.example:8080", form),
+        (
+            "203.0.113.1:0",
+            "[connection]: nothing can be sent to 203.0.113.1:0",
+        ),
+        (
+            "10.77.0.5:8080",
+            "[connection]: 10.77.0.5:8080 lies inside the virtual network, so it cannot be the way to reach it",
+        ),
+    ] {
+        assert_eq!(refusal(&with_relay(bad)), expected);
+    }
+}
+
+#[test]
 fn small_networks_have_the_right_reserved_addresses() {
     let me = Device::new("me", 1);
     let accepts = |network: &str, address: &str| {
