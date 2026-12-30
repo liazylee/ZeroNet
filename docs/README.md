@@ -38,9 +38,12 @@ Smaller things, each explained on its page:
 |---|---|
 | UDP answers over 1252 bytes from a machine behind a gateway are lost. This matters for cameras | [07](features/07-subnet-gateway.md) |
 | Direct test messages show the sender's path id to anybody on the way | [08](features/08-relay-tls.md) |
-| Somebody who keeps breaking a connection can fill the agent's log with `path is` and `no path` lines | [08](features/08-relay-tls.md) |
+| Somebody who keeps breaking a connection can fill the agent's log with `path is` and `no path` lines, about nine times faster if there is no relay | [08](features/08-relay-tls.md) |
+| The relay's log grows by about 100 MB a day for 40 connected pairs, also when nobody uses them | [02](features/02-finding-a-path.md) |
+| On IPv6 paths with small packets, full packets can still be lost while the path counts as good | [02](features/02-finding-a-path.md) |
+| `meshnet status` and `diagnose` do not show that another program closed the way into the virtual card. Only the log does | [05](features/05-agent.md) |
 | If the clocks of two devices were both set back, an attacker with recordings can keep them apart | [04](features/04-engine.md) |
-| No real network card yet on Windows, none at all on macOS; nothing tried on the real internet | [05](features/05-agent.md) |
+| No real network card yet on Windows, none at all on macOS; nothing tried on the real internet. Since the move to Linux at the end of 2026, new code is only compiled for Windows, not run there | [05](features/05-agent.md) |
 | No system service, no installer, no web page | [plan](TODO/12-开发顺序与验证计划.md) |
 
 One test has an unexplained failure in its past: `an_edited_file_takes_access_away_and_a_broken_one_changes_nothing` in `apps/agent` failed 12 times in one series of 1,500 runs under load ("no packet arrived"), and never in more than 4,000 runs since. If you see it, keep the output.
