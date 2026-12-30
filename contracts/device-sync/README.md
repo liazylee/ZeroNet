@@ -51,7 +51,9 @@ The signed bytes, one after the other:
 
 So a proxy in front of the server must not change the path.
 
-The server accepts each request once, and only if its time is at most 60 seconds behind or 10 seconds ahead of its own. (Its own time is what its clock said when it started, plus the time since then. Setting the clock of a running server changes nothing here.) It also accepts no time that is earlier than 10 seconds after its own start, because the program that ran before may have accepted that request already. In each case the refusal `clock` contains `server_time`: sign again with a **new nonce** and that time. The device may remember the difference for later requests. It must never set its clock by it, because this answer is not signed.
+The server accepts each request of a registered device once, and only if its time is at most 60 seconds behind or 10 seconds ahead of its own. (Its own time is what its clock said when it started, plus the time since then. On Linux, time in which the computer sleeps is not counted, so the server can be behind. Setting the clock of a running server changes nothing here.) It also accepts no time that is earlier than 10 seconds after its own start, because the program that ran before may have accepted that request already. In each case the refusal `clock` contains `server_time`: sign again with a **new nonce** and that time. The device may remember the difference for later requests. It must never set its clock by it, because this answer is not signed.
+
+The server does not remember the nonces of devices that are not registered. So a request that was refused with `not_registered` is accepted once if it comes again after the device was registered and approved, and its time is still good.
 
 ## POST /v1/device/register
 
@@ -115,7 +117,7 @@ Refuse it, and keep the one in use, unless all of this holds:
 
 ### The lease
 
-A snapshot may be used for `lease_seconds`, counted **from the moment the request was sent**, with a clock that nobody can set. After that the device must stop its connections. To renew, ask without `after` when half of the time is over. Applying the same version again changes nothing.
+A snapshot may be used for `lease_seconds`, counted **from the moment the request was sent**, with a clock that nobody can set **and that goes on while the device sleeps**. On Linux that is `CLOCK_BOOTTIME`. `CLOCK_MONOTONIC`, and so `Instant` in Rust, stands still during sleep: a laptop that sleeps most of the time would accept a removed device for days. After the lease the device must stop its connections. To renew, ask without `after` when half of the time is over. Applying the same version again changes nothing.
 
 A snapshot stored on the device can be checked again with `SignedSnapshot::open_stored`. Then points 4 and 5 cannot be checked, and only `issued_at` tells the age.
 
@@ -135,6 +137,8 @@ A snapshot stored on the device can be checked again with `SignedSnapshot::open_
 | 401 | `signature` | Wrong server key, or a proxy changes the path |
 | 401 | `clock` | Sign again with `server_time` |
 | 401 | `repeated` | Every request needs a new nonce |
+| 404 | `no_such_page` | A mistake in the program, or a proxy changes the path |
+| 405 | `wrong_method` | A mistake in the program |
 | 408 | `too_slow` | The body did not come within 5 seconds |
 | 409 | `other_tunnel_key` | Make both keys anew |
 | 413 | `bad_request` | The body is larger than 16 KiB |

@@ -37,6 +37,8 @@ Four additions to the plan: approving needs the fingerprint; a snapshot repeats 
 
 After the review: news are held back for half a second, or hundreds of quick changes would cost a device as many requests, and it would be told to be quiet just before the change that matters. `restored` always makes a new admin token, because the one in a backup may have been replaced since for a good reason.
 
+After the second review, on Linux: the last changes of a killed server lie beside its database, and SQLite adds them to whatever is there next. `init` deletes them. `restored` must not, because a backup may need them. It refuses what does not fit together, and names the state for the admin to judge. SQLite's own check is not enough for that: just after its log has begun anew, it finds nothing wrong with a mixture. But each change adds one numbered entry to our audit log, so a gap or a missing end gives it away.
+
 TLS came later: [0010](0010-control-server-tls.md).
 
 ## What this does not solve

@@ -234,9 +234,14 @@ def silent_strangers():
     server.kill()
 
 
+# Room for every address that is given back in this time. In a smaller network a fast computer
+# soon has none left, and then nobody is a member any more.
+CROWD = "10.77.0.0/19"
+
+
 def everybody_at_once():
     print("--- Four admins, twelve devices, and kill -9 now and then, for half a minute")
-    server = Server("crowd", 8073, prefix="10.77.0.0/23", lease_minutes=5)
+    server = Server("crowd", 8073, prefix=CROWD, lease_minutes=5)
     devices = [Device(server, f"d{number}") for number in range(12)]
     for device in devices:
         device.register()
@@ -322,8 +327,8 @@ def everybody_at_once():
     rows = lambda sql: database.execute(sql).fetchall()
     members = [address for address, in rows("SELECT address FROM device WHERE state = 'approved'")]
     resting = {address for address, in rows("SELECT address FROM resting_address")}
-    network = ipaddress.ip_network("10.77.0.0/23")
-    check(all(ipaddress.ip_address(address) in network for address in members), f"{len(members)} members, all inside the network")
+    network = ipaddress.ip_network(CROWD)
+    check(members and all(ipaddress.ip_address(address) in network for address in members), f"{len(members)} members, all inside the network")
     check(not resting & set(members), f"none of the {len(resting)} resting addresses is in use")
     versions = [version for version, in rows("SELECT version FROM audit ORDER BY id")]
     steps = all(after - before in (0, 1) for before, after in zip(versions, versions[1:]))

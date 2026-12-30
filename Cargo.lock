@@ -1119,6 +1119,7 @@ dependencies = [
  "meshnet-control-domain",
  "meshnet-engine",
  "meshnet-storage",
+ "meshnet-telemetry",
  "meshnet-tls",
  "serde",
  "serde_json",

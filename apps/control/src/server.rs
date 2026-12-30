@@ -4,8 +4,7 @@ use std::{
     collections::BTreeSet,
     error::Error,
     fmt::Display,
-    io::Write,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
     time::{Instant, SystemTime},
 };
 
@@ -18,6 +17,7 @@ use axum::{
 };
 use meshnet_control_domain::{DeviceId, ErrorAnswer, Identity, snapshot::Device};
 use meshnet_storage::{self as storage, Refusal, Store};
+use meshnet_telemetry::Lines;
 use meshnet_tls::Acceptor;
 use serde::de::DeserializeOwned;
 use tokio::{
@@ -31,6 +31,7 @@ use crate::{
     admin,
     connections::{self, Limits},
     device,
+    folder::LockedStore,
     guard::Guard,
 };
 
@@ -40,7 +41,7 @@ const LARGEST_BODY: usize = 16 * 1024;
 pub type Shared = Arc<Server>;
 
 pub struct Server {
-    store: Arc<AsyncMutex<Store>>,
+    store: Arc<AsyncMutex<LockedStore>>,
     /// The version of the network that is in the database. Waiting devices watch it.
     pub(crate) version: watch::Sender<u64>,
     pub(crate) guard: Mutex<Guard>,
@@ -52,9 +53,9 @@ pub struct Server {
 }
 
 impl Server {
-    /// `store` must not be used by another server at the same time: neither would notice
-    /// the other's changes.
-    pub fn new(store: Store, limits: Limits) -> Result<Shared, storage::Error> {
+    /// The store is a locked one, because two servers on one database would not notice each
+    /// other's changes.
+    pub fn new(store: LockedStore, limits: Limits) -> Result<Shared, storage::Error> {
         Ok(Arc::new(Self {
             version: watch::Sender::new(store.version()?),
             guard: Mutex::new(Guard::new(Instant::now(), SystemTime::now())),
@@ -88,7 +89,8 @@ impl Server {
     /// If the version rose, all waiting devices are woken. This is the only way to the
     /// database, so no change can forget them.
     ///
-    /// Once started, `work` is finished even if the client hangs up.
+    /// Once started, `work` is finished even if the client hangs up or the server is told to
+    /// stop. The folder stays locked until then.
     pub(crate) async fn store<T: Send + 'static>(
         self: &Shared,
         work: impl FnOnce(&mut Store) -> Result<T, storage::Error> + Send + 'static,
@@ -116,7 +118,7 @@ impl Server {
     pub(crate) fn went_back(&self, device: &Device, theirs: u64, ours: u64) -> Failure {
         let is_new = self.lock_ahead().insert(device.id);
         if is_new {
-            complain(&format!(
+            COMPLAINTS.say(format!(
                 "WARNING: {} ({}) has version {theirs} of this network, but this database is only at {ours}.\n\
                  Somebody has probably put an older backup back. Then devices that were removed since are\n\
                  members again, and the others refuse to go back. Stop the server now, and run:\n  \
@@ -145,11 +147,9 @@ impl Server {
     }
 }
 
-/// For the person who runs the server. Nobody may be reading it. `eprintln!` would panic
-/// then, and take the answer to somebody's request with it.
-fn complain(line: &str) {
-    let _ = writeln!(std::io::stderr(), "{line}");
-}
+/// For the person who runs the server. Nobody may be reading it, and no request may wait for
+/// that or fail because of it. Whoever ends the program should flush this.
+pub static COMPLAINTS: LazyLock<Lines> = LazyLock::new(|| Lines::new(std::io::stderr()));
 
 /// Any answer that is not a success. Always JSON, always with a word for programs and a
 /// sentence for people.
@@ -187,7 +187,7 @@ impl Failure {
 
     /// The cause goes to our own log. It is nobody else's business.
     fn internal(cause: &dyn Error) -> Self {
-        complain(&format!("internal error: {cause}"));
+        COMPLAINTS.say(format!("internal error: {cause}"));
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
@@ -281,5 +281,48 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Params<T> {
             .await
             .map(|Query(params)| Self(params))
             .map_err(|error| Failure::bad_request(error.body_text()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::mpsc, time::Duration};
+
+    use super::*;
+    use crate::folder::Folder;
+
+    /// Work with the database can outlast the server, for example when the disk is slow. The
+    /// next server must wait for its end.
+    #[test]
+    fn the_folder_stays_locked_until_the_last_work_is_done() {
+        let path = std::env::temp_dir().join(format!("ct6-server-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let folder = Folder::new(&path);
+        let prefix = "10.77.0.0/24".parse().unwrap();
+        folder.init(&"home".parse().unwrap(), prefix).unwrap();
+
+        let server = Server::new(folder.open().unwrap(), Limits::default()).unwrap();
+        let (has_begun, begun) = mpsc::channel();
+        let (finish, may_finish) = mpsc::channel::<()>();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.spawn(async move {
+            let work = move |_: &mut Store| {
+                has_begun.send(()).unwrap();
+                let _ = may_finish.recv();
+                Ok(())
+            };
+            server.store(work).await
+        });
+        begun.recv().unwrap();
+        runtime.shutdown_background();
+        assert!(folder.open().err().unwrap().contains("is running with"));
+
+        drop(finish);
+        let end = Instant::now() + Duration::from_secs(30);
+        while folder.open().is_err() {
+            assert!(Instant::now() < end, "it should be free now");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::remove_dir_all(&path).unwrap();
     }
 }

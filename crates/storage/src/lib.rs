@@ -28,7 +28,10 @@ use meshnet_control_domain::{
     DeviceId, DeviceName, DeviceState, Generation, Identity, Position, Prefix,
 };
 use meshnet_ipam::{Exhausted, Pool, PoolTooSmall};
-use rusqlite::{Connection, Row, Transaction, TransactionBehavior, params, types::Type};
+use rusqlite::{
+    Connection, ErrorCode, OpenFlags, Row, Transaction, TransactionBehavior, config::DbConfig,
+    params, types::Type,
+};
 use thiserror::Error;
 
 pub use audit::AuditEntry;
@@ -77,6 +80,8 @@ pub enum Error {
     NewerProgram,
     #[error("the database holds no network")]
     NoNetwork,
+    #[error("the database is damaged: {0}")]
+    Damaged(String),
     #[error(
         "the database was last used by another version of this program. Use that one, or start the server once with this one"
     )]
@@ -141,24 +146,33 @@ enum Actor {
     Device(DeviceId),
 }
 
+/// What SQLite puts next to a database, under the same name with one of these at the end.
+const HELPERS: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// Not to be there is fine.
+fn remove(database: &Path, helper: &str) -> Result<(), Error> {
+    let mut name = database.as_os_str().to_owned();
+    name.push(helper);
+    match fs::remove_file(name) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(Error::Create(error)),
+        _ => Ok(()),
+    }
+}
+
 impl Store {
     /// Makes a new database with a new network. The file must not exist, and appears only
     /// when it is complete: until then it has another name. The caller makes sure that
     /// nobody else does the same at the same moment.
     pub fn create(file: &Path, new: NewNetwork<'_>, now: SystemTime) -> Result<(), Error> {
         Pool::new(new.prefix)?;
-        if file.exists() {
+        if file.try_exists().map_err(Error::Create)? {
             return Err(Error::Create(io::ErrorKind::AlreadyExists.into()));
         }
         let unfinished = file.with_extension("unfinished");
         // Left behind if we were interrupted here before. Nobody was told of it.
-        for helper in ["", "-wal", "-shm", "-journal"] {
-            match fs::remove_file(file.with_extension(format!("unfinished{helper}"))) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    return Err(Error::Create(error));
-                }
-                _ => {}
-            }
+        remove(&unfinished, "")?;
+        for helper in HELPERS {
+            remove(&unfinished, helper)?;
         }
         // SQLite would make it readable for everybody. Its helper files copy this mode.
         let mut options = OpenOptions::new();
@@ -195,7 +209,35 @@ impl Store {
         // Brings everything into the one file that is renamed. `open` turns it back.
         db.pragma_update(None, "journal_mode", "DELETE")?;
         db.close().map_err(|(_, error)| error)?;
+        // A server that was killed leaves its last changes next to its database. SQLite would
+        // apply them to whatever has the name now, and the old network would be back with its
+        // keys. So they go before the new database gets that name, and only when nothing else
+        // can fail: until then they may be all that is left of the old one.
+        for helper in HELPERS {
+            remove(file, helper)?;
+        }
         fs::rename(&unfinished, file).map_err(Error::Create)
+    }
+
+    /// Reads a whole database that nobody is using, to see whether it is sound and the state
+    /// of one moment. Leaves it and its `-wal` as they are: whoever finds it damaged can still
+    /// save what is there.
+    pub fn check(file: &Path) -> Result<(), Error> {
+        let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        // Otherwise the end of a connection writes the changes from `-wal` into the database,
+        // and deletes them there.
+        db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        look_for_damage(&db).map_err(|error| match error {
+            Error::Database(error)
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+                ) =>
+            {
+                Error::Damaged(error.to_string())
+            }
+            other => other,
+        })
     }
 
     /// Opens an existing database, and brings it to the form that this program expects. So
@@ -216,7 +258,7 @@ impl Store {
     }
 
     fn connect(file: &Path) -> Result<Self, Error> {
-        let db = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let db = Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         if schema::steps_done(&db)? == 0 {
             return Err(Error::NoNetwork);
         }
@@ -343,6 +385,31 @@ impl Store {
                 text(row, 0)
             })
     }
+}
+
+fn look_for_damage(db: &Connection) -> Result<(), Error> {
+    if schema::steps_done(db)? == 0 {
+        return Err(Error::NoNetwork);
+    }
+    let report: String = db.query_row("PRAGMA integrity_check(1)", [], |row| row.get(0))?;
+    if report != "ok" {
+        return Err(Error::Damaged(report));
+    }
+    // SQLite finds nothing wrong with some mixtures of an old database and a later `-wal`. But
+    // every change adds one entry to the log, and notes its number elsewhere. So if anything
+    // later came in, either the log does not fit to that number, or it ends with a later entry.
+    let (entries, newest, given): (u64, u64, u64) = db.query_row(
+        "SELECT count(*), max(id), (SELECT seq FROM sqlite_sequence WHERE name = 'audit')
+         FROM audit",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    if (entries, newest) != (given, given) {
+        return Err(Error::Damaged(format!(
+            "{given} changes were made, but the log has {entries} entries, up to number {newest}"
+        )));
+    }
+    Ok(())
 }
 
 /// `column` is always one of our own words, never something from outside.
