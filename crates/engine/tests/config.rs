@@ -21,7 +21,11 @@ fn the_annotated_example_is_valid() {
         "relay.example"
     );
     assert_eq!(config.peers()[0].static_addresses.len(), 1);
-    assert_eq!(config.rules().len(), 2);
+    assert_eq!(
+        config.peers()[1].publishes,
+        ["192.168.10.0/24".parse().unwrap()]
+    );
+    assert_eq!(config.rules().len(), 3);
 }
 
 #[test]

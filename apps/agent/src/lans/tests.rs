@@ -336,3 +336,29 @@ async fn the_thread_follows_the_config_and_puts_everything_back_at_the_end() {
     assert_eq!(failed.err().as_deref(), Some(why));
     assert_eq!(fake.asked(), ["forward 192.168.1.0/24 on wlan0", "stop "]);
 }
+
+/// Nothing on the system is touched: without Linux there is no gateway to ask.
+#[cfg(not(target_os = "linux"))]
+#[tokio::test]
+async fn publishing_without_linux_is_refused_with_a_reason() {
+    use meshnet_connectivity::{Endpoint, EndpointConfig, Identity, PathConfig};
+    let endpoint = Endpoint::bind(EndpointConfig {
+        bind: "127.0.0.1:0".parse().unwrap(),
+        identity: Identity::generate(),
+        stun_server: None,
+        relay: None,
+        path: PathConfig::default(),
+        exclude: Vec::new(),
+    });
+    let excluder = endpoint.await.unwrap().excluder();
+    let mut computer = ThisComputer::new(&config(&[LAN], &[]), excluder, drop).unwrap();
+    assert!(computer.forward(&[]).is_ok());
+    let lan = Lan {
+        card: "eth0".parse().unwrap(),
+        prefix: LAN.parse().unwrap(),
+    };
+    assert_eq!(
+        computer.forward(&[lan]).unwrap_err(),
+        "a gateway needs Linux so far. Remove `publishes` from [device]"
+    );
+}
