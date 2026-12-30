@@ -32,6 +32,7 @@ const HANDSHAKE_CHECKS_PER_SECOND: u64 = 200;
 const MAX_COUNTER: u64 = u64::MAX - (1 << 13);
 
 const COOKIE_REPLY: u8 = 3;
+const DATA: u8 = 4;
 
 /// Encrypted bytes, and which peer they must reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +99,8 @@ struct Peer {
     session: Tunn,
     /// Chosen by us, carried in every message sent to us after the handshake starts.
     index: u32,
+    /// See [`Tunnel::has_waiting`]. boringtun does not tell.
+    has_waiting: bool,
     stats: PeerStats,
 }
 
@@ -172,6 +175,7 @@ impl Tunnel {
             Peer {
                 session,
                 index,
+                has_waiting: false,
                 stats: PeerStats::default(),
             },
         );
@@ -269,7 +273,12 @@ impl Tunnel {
             .and_then(|key| Some((key, self.peers.get_mut(&key)?)))
             .ok_or(SendError::NoRoute { destination })?;
 
-        let bytes = match peer.session.encapsulate(packet.bytes, &mut self.buffer) {
+        let result = peer.session.encapsulate(packet.bytes, &mut self.buffer);
+        // Whatever else boringtun returns, it has put the packet into its queue. A packet
+        // that goes out at once says nothing about others that wait there.
+        let went_out = matches!(&result, TunnResult::WriteToNetwork(b) if b[0] == DATA);
+        peer.has_waiting |= !went_out;
+        let bytes = match result {
             TunnResult::WriteToNetwork(bytes) => Some(bytes.to_vec()),
             TunnResult::Done => None,
             _ => return Err(SendError::Internal),
@@ -386,6 +395,7 @@ impl Tunnel {
             {
                 received.replies.push(bytes.to_vec());
             }
+            peer.has_waiting = false;
         }
         Ok(received)
     }
@@ -403,16 +413,24 @@ impl Tunnel {
         self.limiter.reset_count();
         let mut out = Vec::new();
         for (&peer, state) in &mut self.peers {
-            // The only error here means "gave up", which `PeerStats` reports.
-            if let TunnResult::WriteToNetwork(bytes) = state.session.update_timers(&mut self.buffer)
-            {
-                out.push(Datagram {
+            match state.session.update_timers(&mut self.buffer) {
+                TunnResult::WriteToNetwork(bytes) => out.push(Datagram {
                     peer,
                     bytes: bytes.to_vec(),
-                });
+                }),
+                // Gave up, which `PeerStats` reports, and emptied the queue.
+                TunnResult::Err(WireGuardError::ConnectionExpired) => state.has_waiting = false,
+                _ => {}
             }
         }
         out
+    }
+
+    /// Whether packets for this peer may still wait inside for a handshake. A session does
+    /// not rule that out: one that the peer started may count from our answer on, but only the
+    /// peer's next message releases what waits. To throw the packets away, remove the peer.
+    pub fn has_waiting(&self, key: &PublicKey) -> bool {
+        self.peers.get(key).is_some_and(|peer| peer.has_waiting)
     }
 
     pub fn peer_stats(&self, key: &PublicKey) -> Option<PeerStats> {
