@@ -60,6 +60,34 @@ fn prefixes_are_validated() {
 }
 
 #[test]
+fn addresses_with_a_special_meaning_are_not_for_machines() {
+    let is_for_machines = |text: &str| text.parse::<Prefix>().unwrap().is_for_machines();
+    for good in [
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "169.253.0.0/16",
+        "192.168.10.0/24",
+        "223.0.0.0/8",
+    ] {
+        assert!(is_for_machines(good), "{good}");
+    }
+    for bad in [
+        "0.0.0.0/8",
+        "0.1.0.0/16",
+        "127.0.0.0/8",
+        "127.0.0.1/32",
+        "169.0.0.0/8",
+        "169.254.0.0/16",
+        "169.254.7.0/24",
+        "224.0.0.0/24",
+        "240.0.0.0/8",
+        "255.255.255.255/32",
+    ] {
+        assert!(!is_for_machines(bad), "{bad}");
+    }
+}
+
+#[test]
 fn same_device_keeps_its_address() {
     let mut pool = pool("10.10.0.0/24");
     assert_eq!(pool.gateway(), ip("10.10.0.1"));

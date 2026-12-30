@@ -28,6 +28,15 @@ pub fn tcp(from: (&Device, u16), to: (&Device, u16)) -> Vec<u8> {
     ip_packet(6, from.0.ip, to.0.ip, &body)
 }
 
+pub const SYN: u8 = 0x02;
+pub const RST: u8 = 0x04;
+pub const ACK: u8 = 0x10;
+
+pub fn with_flags(mut tcp: Vec<u8>, flags: u8) -> Vec<u8> {
+    tcp[20 + 13] = flags;
+    tcp
+}
+
 pub fn ping(from: &Device, to: &Device) -> Vec<u8> {
     ip_packet(1, from.ip, to.ip, &[8, 0, 0, 0, 0, 1, 0, 0])
 }

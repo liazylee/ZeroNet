@@ -87,7 +87,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("   -- E tries to start a conversation with B");
     show(&mut firewall, 4, A, B, &tcp(E, 40000, b, 22));
     println!("   -- rule 1 revoked: the open conversation stops too");
-    firewall.revoke_rule(RuleId(1));
+    firewall.remove(SITE, &[], &[RuleId(1)]);
     show(&mut firewall, 5, A, B, &answer);
     show(&mut firewall, 5, B, A, &request);
 

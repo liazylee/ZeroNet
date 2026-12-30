@@ -78,7 +78,7 @@ The kernel forwards instead of a TCP/IP stack of our own; rules go in through th
 - **We never touch another firewall's rules.** Docker and ufw drop every forwarded packet they do not know, and no rule of ours can overrule that. The agent notices it and prints the exact command. You decide.
 - **Published networks may not overlap**, not even within one device. So an address behind a gateway always has exactly one owner, and a rule can only mean one machine.
 - **A gateway publishes only a network it is plugged into**, or a part of one. If it leaves that network, forwarding stops within five seconds. Otherwise packets for `192.168.10.50` would go to whatever network it is in then.
-- **The list can change while running**, on both sides. Other conversations do not notice.
+- **The list can change while running**, on both sides. A conversation that is allowed before and after does not notice, unless its network moved to another gateway.
 - **The last word about forwarding is not ours.** If Docker switches it on for the whole computer while we run, Docker needs it. Then we leave it on when we stop.
 
 ### Two traps we fell into
