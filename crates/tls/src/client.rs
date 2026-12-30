@@ -90,7 +90,10 @@ impl Connector {
         let Some(connector) = &self.0 else {
             return Ok(Box::new(tcp));
         };
-        let name = ServerName::try_from(host.to_owned())
+        // In fe80::1%eth0, the end names a network card of this computer. It is not part
+        // of the server's address.
+        let address = host.split_once('%').map_or(host, |(address, _)| address);
+        let name = ServerName::try_from(address.to_owned())
             .map_err(|_| ConnectError::BadHost(host.to_owned()))?;
         match connector.connect(name, tcp).await {
             Ok(tls) => Ok(Box::new(tls)),
@@ -231,6 +234,7 @@ mod tests {
         visit("relay.example", "relay.example", 4000).await.unwrap();
         visit("192.0.2.1", "192.0.2.1", 4000).await.unwrap();
         visit("2001:db8::1", "2001:db8::1", 4000).await.unwrap();
+        visit("fe80::1%eth0", "fe80::1", 4000).await.unwrap();
 
         let refusal = async |host, name, until| visit(host, name, until).await.unwrap_err();
         let wrong_name = refusal("relay.example", "other.example", 4000).await;
