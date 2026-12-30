@@ -216,7 +216,8 @@ start_agents() {
     local device
     for device in "$@"; do
         "$agent" check "$dir/$device/agent.toml" >/dev/null
-        in_ns "$device" "$agent" run "$dir/$device/agent.toml" >"$dir/$device.log" 2>&1 &
+        # Namespaces share one file system, so each agent needs a place of its own to answer.
+        in_ns "$device" "$agent" run "$dir/$device/agent.toml" --socket "$dir/$device/agent.sock" >"$dir/$device.log" 2>&1 &
     done
     for device in "$@"; do wait_for 5 'ready:' "$dir/$device.log"; done
 }

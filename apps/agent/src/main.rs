@@ -1,4 +1,4 @@
-//! `meshnet-agent keygen <folder> | check <config> | run <config>`
+//! `meshnet-agent keygen <folder> | check <config> | run <config> [--socket <place>]`
 
 use std::{
     fs,
@@ -6,35 +6,39 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use meshnet_agent::{
     agent::{self, Parts},
-    card,
+    card, clashes,
     config_file::{self, LOOK_EVERY},
     keygen,
+    local_networks::local_networks,
+    status::{Publisher, Sources},
 };
 use meshnet_connectivity::{Endpoint, EndpointConfig, PathConfig, RelayConfig};
 use meshnet_engine::{Config, Engine, Keys, PeerChanges};
+use meshnet_telemetry::{Listener, Location, printable, serve};
 use tokio::sync::mpsc;
 
 const USAGE: &str = "usage:
   meshnet-agent keygen <folder>    create this device's two secret keys
   meshnet-agent check <config>     look for mistakes, change nothing
-  meshnet-agent run <config>       join the virtual network until Ctrl-C";
+  meshnet-agent run <config>       join the virtual network until Ctrl-C
+
+  run <config> --socket <place>    answer `meshnet --socket <place>` there, instead of at
+                                   the usual place";
 
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    let [command, path] = &arguments[..] else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    };
-    let path = Path::new(path);
-    let result = match command.to_str() {
-        Some("keygen") => keygen(path),
-        Some("check") => check(path),
-        Some("run") => run(path),
+    let result = match &arguments[..] {
+        [command, folder] if command == "keygen" => keygen(Path::new(folder)),
+        [command, config] if command == "check" => check(Path::new(config)),
+        [command, config] if command == "run" => run(Path::new(config), &Location::default()),
+        [command, config, option, place] if command == "run" && option == "--socket" => {
+            Location::try_from(place.clone()).and_then(|place| run(Path::new(config), &place))
+        }
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -122,7 +126,7 @@ fn summary(config: &Config) -> String {
     let device = config.device();
     format!(
         "{} is {} in {}, peers: {}, rules: {}",
-        device.name,
+        printable(&device.name),
         device.address,
         device.network,
         config.peers().len(),
@@ -131,12 +135,11 @@ fn summary(config: &Config) -> String {
 }
 
 #[tokio::main]
-async fn run(file: &Path) -> Result<(), String> {
+async fn run(file: &Path, place: &Location) -> Result<(), String> {
     let started = Instant::now();
     // Nobody may be reading what we print. That is no reason to stop.
     let say = move |line: String| {
-        let seconds = started.elapsed().as_secs_f64();
-        let _ = writeln!(io::stdout(), "[{seconds:8.2}s] {line}");
+        let _ = writeln!(io::stdout(), "{}", log_line(started.elapsed(), &line));
     };
     let Loaded {
         file,
@@ -167,6 +170,10 @@ async fn run(file: &Path) -> Result<(), String> {
     .await
     .map_err(|error| format!("cannot use udp {}: {error}", connection.listen))?;
     let listening = endpoint.local_address();
+    // Before the card brings a route of its own. Another agent's card has the same name.
+    let look = || local_networks(card::NAME);
+    let (mut clash_watch, clashes) = clashes::Watch::new(config.device().network);
+    clash_watch.compare(look()).into_iter().for_each(say);
     let card = Arc::new(card::create(config.device())?);
     say(format!(
         "ready: {}; card {}, udp {listening}",
@@ -176,18 +183,45 @@ async fn run(file: &Path) -> Result<(), String> {
 
     let (reloads, reload_queue) = mpsc::channel(1);
     let watcher = tokio::spawn(config_file::watch(file, text, LOOK_EVERY, reloads));
+    let clash_watcher = tokio::spawn(clash_watch.run(look, clashes::LOOK_EVERY, say));
+    let (status, latest_status) = Publisher::new(Sources {
+        started,
+        listening,
+        public_address: endpoint.public_address(),
+        clashes,
+    });
+    // Carrying traffic matters more than being asked about it.
+    let server = match Listener::bind(place) {
+        Ok(listener) => Some(tokio::spawn(serve(listener, latest_status))),
+        Err(error) => {
+            say(format!("`meshnet status` will not work: {error}"));
+            None
+        }
+    };
     let parts = Parts {
         card,
         engine,
         first_peers,
         endpoint,
         reloads: reload_queue,
+        status,
     };
     let (totals, result) = agent::run(parts, say, stop).await;
     watcher.abort();
+    clash_watcher.abort();
+    if let Some(server) = server {
+        server.abort();
+        // The socket is removed by the time this returns.
+        let _ = server.await;
+    }
     say(format!("total {totals}"));
     say(format!("stopped, card {} removed", card::NAME));
     result.map_err(|failure| failure.to_string())
+}
+
+/// Names in a config may come from somebody else, and a terminal obeys what is in them.
+fn log_line(uptime: Duration, line: &str) -> String {
+    format!("[{:8.2}s] {}", uptime.as_secs_f64(), printable(line))
 }
 
 /// Completes when somebody wants us to end: Ctrl-C, or `kill` and service managers.
@@ -215,4 +249,18 @@ fn stop_signal() -> io::Result<impl Future<Output = ()>> {
             _ = terminate.recv() => {}
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_name_can_control_the_terminal() {
+        let line = log_line(
+            Duration::from_millis(1500),
+            "ser\x1b[2Jver\n: path is relay",
+        );
+        assert_eq!(line, r"[    1.50s] ser\u{1b}[2Jver\u{a}: path is relay");
+    }
 }

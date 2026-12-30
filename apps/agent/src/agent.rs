@@ -37,6 +37,7 @@ use crate::{
     card::Card,
     config_file::Reload,
     report::{Losses, Totals},
+    status::{Publisher, Seen},
 };
 
 /// Packets from the card waiting for the loop.
@@ -60,6 +61,7 @@ pub struct Parts<C> {
     pub first_peers: PeerChanges,
     pub endpoint: Endpoint,
     pub reloads: mpsc::Receiver<Reload>,
+    pub status: Publisher,
 }
 
 /// Why the agent stopped without being asked to.
@@ -93,6 +95,7 @@ pub async fn run<C: Card>(
         first_peers,
         endpoint,
         mut reloads,
+        status,
     } = parts;
     let (queue, mut from_card) = mpsc::channel(CARD_QUEUE);
     let queue_full = Arc::new(AtomicU64::new(0));
@@ -108,6 +111,7 @@ pub async fn run<C: Card>(
         reported: Totals::default(),
         next_report: Instant::now() + REPORT_EVERY,
         report_wait: REPORT_EVERY,
+        status,
         say,
     };
 
@@ -175,6 +179,7 @@ struct Agent<C, S> {
     reported: Totals,
     next_report: Instant,
     report_wait: Duration,
+    status: Publisher,
     say: S,
 }
 
@@ -251,6 +256,7 @@ impl<C: Card, S: Fn(String)> Agent<C, S> {
         self.look_at_relay(now);
         self.look_at_paths(now);
         self.report(now);
+        self.publish(now);
     }
 
     /// Prints what changed, and tells the engine about peers that can be reached
@@ -327,6 +333,26 @@ impl<C: Card, S: Fn(String)> Agent<C, S> {
         self.next_report = now + self.report_wait;
     }
 
+    /// For programs that ask how things are. Costs the same whether nobody or a crowd does.
+    fn publish(&mut self, now: Instant) {
+        if !self.status.is_due(now) {
+            return;
+        }
+        let config = self.engine.config();
+        let peers = config.peers().iter().filter_map(|peer| {
+            let path = *self.peers.get(&peer.path_id)?.status.borrow();
+            Some((peer, path, self.engine.peer_stats(peer.path_id)?))
+        });
+        let seen = Seen {
+            config,
+            relay_connected: (!self.peers.is_empty()).then_some(self.relay.connected),
+            relay_since: self.relay.since,
+            totals: self.totals(),
+            peers: peers.collect(),
+        };
+        self.status.publish(now, seen);
+    }
+
     fn totals(&self) -> Totals {
         Totals {
             engine: self.engine.counters(),
@@ -346,6 +372,7 @@ impl<C: Card, S: Fn(String)> Agent<C, S> {
                 .apply(Instant::now(), new)
                 .map_err(|error| error.to_string())
         });
+        self.status.config_refused = applied.is_err();
         match applied {
             Ok(changes) => {
                 // From here on, the new rules are in force.
@@ -397,7 +424,7 @@ impl<C: Card, S: Fn(String)> Agent<C, S> {
 }
 
 /// The current route, if the peer has ever answered on it.
-fn usable_route(status: &PathStatus) -> Option<Route> {
+pub(crate) fn usable_route(status: &PathStatus) -> Option<Route> {
     match status.route {
         Route::Direct(_) => Some(status.route),
         Route::Relay => (status.relay_connected && status.rtt.is_some()).then_some(Route::Relay),
