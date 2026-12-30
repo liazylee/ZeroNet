@@ -8,6 +8,8 @@
 //! sets it, or a time server corrects it. Numbers already forgotten would then count as new.
 //! So the clock is read once, at the start, and after that only [`Instant`]s are used, which
 //! nobody can set. If the clock was wrong at the start, devices are told the time we go by.
+//! The same happens after the computer has slept: on Linux an [`Instant`] does not count that
+//! time, so ours is behind then. The numbers are remembered longer too, so nothing opens.
 
 use std::{
     collections::HashMap,
@@ -51,9 +53,12 @@ impl Guard {
         }
     }
 
-    /// Accepts each request once. `is_known` says whether the device is registered. For
-    /// strangers only the time is checked, or anybody could fill our memory: they get
-    /// nothing that a repetition could be used for.
+    /// Accepts each request of a registered device once. `is_known` says whether it is one.
+    /// For strangers only the time is checked, or anybody could fill our memory.
+    ///
+    /// So a request that a stranger was refused can work once more, if the device becomes a
+    /// member while that time is still accepted. We leave it at that: without encryption,
+    /// whoever can record requests can read the answers as well.
     pub fn admit(&mut self, proof: &Proof, is_known: bool, now: Instant) -> Result<(), Stale> {
         let now = self.started_at + milliseconds(now.saturating_duration_since(self.started));
         // The program that ran before us may have accepted anything up to here, and its

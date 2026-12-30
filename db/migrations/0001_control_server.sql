@@ -20,7 +20,8 @@ CREATE TABLE network (
     relay            TEXT -- JSON
 ) STRICT;
 
--- Every device that ever asked to join. AUTOINCREMENT: no id is ever used twice.
+-- Every device that ever asked to join. AUTOINCREMENT: no id is ever used twice, except after
+-- a backup was put back. The ids given out since it was made are unknown here.
 CREATE TABLE device (
     id            INTEGER PRIMARY KEY AUTOINCREMENT,
     name          TEXT    NOT NULL,
