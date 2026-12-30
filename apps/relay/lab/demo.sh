@@ -6,7 +6,7 @@
 #
 # The attacker records everything that passes, and in some situations plays the relay.
 # Real agents, a real relay, tcpdump, and an attacker written in Python that shares no
-# code with MeshNet. Six situations run side by side, each on its own little internet.
+# code with MeshNet. Seven situations run side by side, each on its own little internet.
 #
 # usage: demo.sh      (about half a minute)
 #
@@ -311,6 +311,24 @@ change() {
     echo "restarted server, which knows only the old one: $(grep -o 'relay: still.*tls`' "$dir/server.log")"
 }
 
+# -------------------------------------------------- one trouble must not hide another
+
+replaced() {
+    make_internet replaced
+    configs "$(cat "$dir/relay.entry")" "$(cat "$dir/relay.entry")"
+    start_relay --tls "$dir/relay"
+    start_agent laptop
+    wait_for 5 'relay: connected' "$dir/laptop.log"
+    signal TERM meshnet-relay net
+    wait_for 15 'relay: still not connected' "$dir/laptop.log"
+    # The pause between two attempts has grown by now.
+    start_relay --tls "$dir/attacker"
+    wait_for 30 'not in `tls`' "$dir/laptop.log"
+    echo "everything the laptop said about the relay:"
+    grep 'relay: ' "$dir/laptop.log" | cut -c1-118
+    exactly "$(grep -c 'relay: ' "$dir/laptop.log")" 4 'lines about the relay'
+}
+
 # ------------------------------------------------------------------------ main
 
 echo "building..."
@@ -323,9 +341,10 @@ declare -A titles=(
     [impostor]='4. With TLS, the attacker plays the relay, with a certificate of its own'
     [fooled]='5. The same, but the laptop was given the fingerprint of the attacker'
     [change]='6. The relay gets a new certificate while it is in use'
+    [replaced]='7. The relay stops, and later something else is at its address'
 )
-situations=(plain tls naked impostor fooled change)
-echo "running ${#situations[@]} situations at once, about 20 seconds..."
+situations=(plain tls naked impostor fooled change replaced)
+echo "running ${#situations[@]} situations at once, about half a minute..."
 declare -A job
 for name in "${situations[@]}"; do
     # They must not inherit the lock.

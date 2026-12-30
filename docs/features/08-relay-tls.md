@@ -44,12 +44,12 @@ This is situation 2 and then 4 of the demo below.
 
 1. **The laptop connects.** Its config says `tls = ["sha256:..."]`. It greets the relay and gets the certificate.
 2. **It compares.** The fingerprint matches, and the signature too. Only now does it send anything of its own.
-3. **It logs in and pings the server.** Somebody on the way recorded 7,382 bytes of this connection. We searched them for both devices' ids, and found neither. Without TLS, the same search in the same place found them 46 times.
+3. **It logs in and pings the server.** Somebody on the way recorded 7,385 bytes of this connection. We searched them for both devices' ids, and found neither. Without TLS, the same search in the same place found them 46 times.
 4. **Now the attacker does more than listen.** Its router sends the laptop to a program of its own, which plays the relay and shows a certificate of its own.
 5. **The laptop hangs up.** The attacker's program got four attempts, no login, and 0 readable bytes. The laptop's log says why:
 
 ```text
-[   10.00s] relay: still not connected to 203.0.113.1:8080: it shows a certificate that is not in `tls`. ...
+[   10.01s] relay: still not connected to 203.0.113.1:8080: it shows a certificate that is not in `tls`. ...
 ```
 
 ### The classic mistake
@@ -89,42 +89,43 @@ A self-made certificate, recognised by its fingerprint, using the rustls library
 - **Only TLS 1.3.** Both ends are ours, so nothing older is needed. It is not even compiled in.
 - **No shortcuts for returning clients.** TLS can *resume* an earlier session, and then does not look at the certificate again. After a change of certificate, a device that knows only the old one would have gone on working until its next restart, and failed then. We switched that off: every connection is checked.
 - **The device says what is wrong.** Before, a device that could not log in gave the same general hint for every reason. Now it names the reason. It does *not* show the fingerprint it saw, because during an attack that is the attacker's, and people would copy it into the config.
+- **Every new reason is said, but not without limit.** A harmless reason, such as "connection refused", must not hide a serious one that follows. But whoever is on the way can choose how each attempt fails, and could fill the disk with our log. So 12 lines about the relay may follow each other, and after that there is one every 10 minutes at most. When it is over, the log still ends with what is true.
 - **Half a pair stops the relay.** If only one of the two files is there, it does not make a new pair, which would lock out every device.
 
 ## 4. Try it yourself
 
 ### The demo
 
-From PowerShell, in the repository folder. After the first build it takes about 20 seconds.
+From PowerShell, in the repository folder. After the first build it takes about half a minute.
 
 ```powershell
 wsl -d MeshNetLab -u root -- bash apps/relay/lab/demo.sh
 ```
 
-It runs six situations side by side. In each, the laptop's way to the relay leads through an attacker's router. The attacker is a small Python program that shares no code with MeshNet. Real output:
+It runs seven situations side by side. In each, the laptop's way to the relay leads through an attacker's router. The attacker is a small Python program that shares no code with MeshNet. Real output:
 
 ```text
 === 1. Without TLS, somebody listens
-laptop pings server: 10 packets transmitted, 10 received, 0% packet loss, time 1799ms
+laptop pings server: 10 packets transmitted, 10 received, 0% packet loss, time 1859ms
 the attacker recorded 5324 bytes of the connection to the relay.
 ids in it: the laptop's 7 times, the server's 39 times
 the laptop said: warning: the relay is used without TLS, as the config says. Anyone on the way sees
 the laptop said: which devices talk and when, and can take over the connection.
 
 === 2. With TLS, the same listener
-laptop pings server: 10 packets transmitted, 10 received, 0% packet loss, time 1798ms
-the attacker recorded 7382 bytes of the connection to the relay.
+laptop pings server: 10 packets transmitted, 10 received, 0% packet loss, time 1805ms
+the attacker recorded 7385 bytes of the connection to the relay.
 ids in it: the laptop's 0 times, the server's 0 times
 but outside that connection, in the laptop's attempts to reach the server directly,
 the laptop's id was there 6 times, in 534 bytes of UDP
 
 === 3. Without TLS, the attacker plays the relay
 the attacker, playing the relay: 1 connections accepted by the laptop, 0 refused.
-read from the laptop: 828 bytes, with its id 4 times and the server's 4 times
+read from the laptop: 898 bytes, with its id 4 times and the server's 5 times
 
 === 4. With TLS, the attacker plays the relay, with a certificate of its own
 the laptop says:
-[   10.00s] relay: still not connected to 203.0.113.1:8080: it shows a certificate that is not in
+[   10.01s] relay: still not connected to 203.0.113.1:8080: it shows a certificate that is not in
 `tls`. Either it was given a new one, or something on the way pretends to be it. Compare with the
 line that the server itself prints when it starts
 the attacker, playing the relay: 0 connections accepted by the laptop, 4 refused.
@@ -133,14 +134,21 @@ the attacker's TLS library says: refused [SSL: TLSV1_ALERT_ACCESS_DENIED] tlsv1 
 
 === 5. The same, but the laptop was given the fingerprint of the attacker
 the attacker, playing the relay: 1 connections accepted by the laptop, 0 refused.
-read from the laptop: 828 bytes, with its id 4 times and the server's 4 times
+read from the laptop: 898 bytes, with its id 4 times and the server's 5 times
 
 === 6. The relay gets a new certificate while it is in use
 openssl, a program that is not ours, was shown the old certificate before and the new one after
-laptop pings server: 25 packets transmitted, 25 received, 0% packet loss, time 4796ms
+laptop pings server: 25 packets transmitted, 25 received, 0% packet loss, time 4832ms
 neither device lost its connection
 restarted laptop, which knows both certificates: relay: connected
 restarted server, which knows only the old one: relay: still not connected to 203.0.113.1:8080: it shows a certificate that is not in `tls`
+
+=== 7. The relay stops, and later something else is at its address
+everything the laptop said about the relay:
+[    0.25s] relay: connected
+[    0.51s] relay: connection lost, trying again
+[   10.51s] relay: still not connected to 203.0.113.1:8080: cannot connect: Connection refused (os error 111)
+[   12.76s] relay: still not connected to 203.0.113.1:8080: it shows a certificate that is not in `tls`. Either it was
 
 RESULT: PASS
 ```
@@ -150,6 +158,7 @@ What to look for:
 - **1 and 2** differ only in TLS. The search that finds nothing in 2 is the one that found 46 ids in 1, so it does work.
 - **4 and 5** differ only in the fingerprint in the laptop's config. In 5 it is the attacker's, and the attacker reads everything that the relay would. So its program works, and **the fingerprint alone** stopped it in 4. The lesson: copy that line from the relay itself, over a way you trust. Even in 5 the attacker did not get the content of the pings; that is protected by the tunnel.
 - **6** has a deliberate mistake. Nobody told the server about the new certificate. Nothing happens at first, because its connection stays open. It fails at its next start.
+- **7** is about the log. The laptop first hears that nobody answers. When something with a foreign certificate appears at the same address, it says so at the next attempt.
 
 ### The tests
 
@@ -161,7 +170,7 @@ cargo test -p meshnet-tls -p meshnet-relay
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-relay-tls /root/.cargo/bin/cargo test -p meshnet-tls -p meshnet-relay
 ```
 
-Expect 27 passes on each: 11 for certificates and fingerprints, 10 for the relay, 6 for both together. One more is skipped because it is slow. It sends almost 18 million small messages over one connection, since a TLS key may only be used for about 17 million, and must then be replaced on the way:
+Expect 33 passes on each: 11 for certificates and fingerprints, 10 for the relay, 9 for both together, 3 for the program `meshnet-relay` itself. One more is skipped because it is slow. It sends almost 18 million small messages over one connection, since a TLS key may only be used for about 17 million, and must then be replaced on the way:
 
 ```powershell
 cargo test --release -p meshnet-tls --test tls -- --ignored --nocapture
@@ -186,7 +195,13 @@ So TLS cost about a quarter of the speed, on one fast computer (Intel i9-12900KS
 
 ### By hand
 
-**Start a relay** (put your own address in place of `203.0.113.1`; how to allow devices is in the [agent's page](05-agent.md#5-two-machines-by-hand)):
+**Build the relay**, on Linux:
+
+```bash
+cargo build --release -p meshnet-relay
+```
+
+**Start it** (put your own address in place of `203.0.113.1`; how to allow devices is in the [agent's page](05-agent.md#5-two-machines-by-hand)):
 
 ```bash
 ./target/release/meshnet-relay --tls ~/meshnet-relay --listen 0.0.0.0:8080 --stun 203.0.113.1:3478 --name my-relay
@@ -248,24 +263,27 @@ relay = { address = "PUBLIC-ADDRESS-OF-THIS-COMPUTER:8080", name = "my-relay", t
 | The right certificate without its key is refused | Test on both systems |
 | No silent fallback: a device that expects TLS tells a plain relay nothing, one without TLS gets nowhere at a relay with TLS, and a config without `tls` is refused | Tests on both systems |
 | Two fingerprints: either is accepted. An expired pinned certificate too | Tests on both systems |
-| A changed certificate drops nobody and is used for new connections; a broken or mixed pair changes nothing | Tests on both systems; Linux lab, seen by `openssl` |
-| Someone who connects and says nothing delays nobody, and is thrown out after 5 seconds. The same if they stop in the middle of TLS, or after it. A device gives up on a silent relay just as fast, and tries again | Tests on both systems |
+| A changed certificate drops nobody and is used for new connections; a broken or mixed pair changes nothing. Also when nobody reads the relay's output any more | Tests on both systems, one with 16 clients that connect without pause; Linux lab, seen by `openssl` |
+| Someone who connects and says nothing delays nobody, and is thrown out after 5 seconds. The same if they stop in the middle of TLS or after it, or send one byte now and then. A device gives up on a silent relay just as fast, and tries again | Tests on both systems |
 | A connection outlives its first TLS key | Slow test, both systems |
 | `"public-ca"` refuses a wrong name, an expired and a self-made certificate | Tests with an authority of our own. Once by hand against two public websites: accepted, and refused under a wrong name |
+| The program does not start without `--tls` or `--no-tls`, nor with both, and does what they say | Tests that start the program, both systems |
+| The log names a new reason, and nobody outside can fill it with lines about the relay | Tests with a pretend clock: three ways of attacking for a whole day. Linux lab, situation 7 |
 | The file with the secret key can be read by its owner only | Test on Linux |
 
-To see that the tests notice something, we removed these checks from the code one at a time: the comparison of the fingerprint, the proof of the key, the error for a missing `tls`, "no resumption", the time limit, "this key belongs to this certificate", "both files must be there", and the permissions of the key file. Each time a test failed.
+To see that the tests notice something, we removed these checks from the code one at a time: the comparison of the fingerprint, the proof of the key, the error for a missing `tls`, the time limits, "this key belongs to this certificate", "both files must be there", the permissions of the key file, the relay's demand for one of its two options, and the limit on log lines. Each time a test failed. "No resumption" is different: it is switched off at both ends, and either one is enough. So a test fails only if both are removed.
 
 **Does not work yet, or is not safe:**
 
 - **On Windows the key file is not protected.** It gets the permissions of its folder.
 - **The relay does not warn** if others can read an existing `tls.key`.
 - **Changing a certificate needs a restart of every agent, twice.** The [planned](../README.md) control server could spread new fingerprints one day.
+- **Someone who breaks the relay connection again and again** can still cause other lines in the agent's log: `path is` and `no path`, for each peer. Only the lines about the relay are limited.
 - **Strangers can still fill the relay's 1,024 places** for 5 seconds at a time, and now each of them also costs it a little computing. There is no limit per address.
 - **A recording made today could be read by a future quantum computer.** That is true of the tunnel inside as well.
 - **The login is not tied to the TLS connection.** With a correct fingerprint nothing can stand in between, so this adds little. [Decision 0008](../../records/decisions/0008-relay-tls.md) explains it.
 
-**Unproven:** the real internet; a certificate from a real authority on our relay; proxies in companies that open TLS (a fingerprint should refuse them); many devices connecting at the same moment. Nobody else has reviewed this.
+**Unproven:** the real internet; a certificate from a real authority on our relay; proxies in companies that open TLS (a fingerprint should refuse them); many devices connecting at the same moment. No security expert has reviewed this.
 
 ## 6. Where is the code?
 
@@ -274,9 +292,10 @@ In reading order:
 1. [`crates/tls/src/config.rs`](../../crates/tls/src/config.rs): the three things a config can say.
 2. [`crates/tls/src/client.rs`](../../crates/tls/src/client.rs): **the heart.** `Pinned` holds the two questions from the drawing.
 3. [`crates/tls/src/server.rs`](../../crates/tls/src/server.rs): making, checking and replacing the certificate.
-4. [`crates/tls/tests/tls.rs`](../../crates/tls/tests/tls.rs) and [`apps/relay/tests/tls.rs`](../../apps/relay/tests/tls.rs): every attack in the table, tried.
-5. [`relay_client.rs`](../../crates/connectivity/src/relay_client.rs) and [`apps/relay/src/lib.rs`](../../apps/relay/src/lib.rs): `connect` and `login`, where TLS comes before anything else.
-6. [`apps/relay/lab/attacker.py`](../../apps/relay/lab/attacker.py): the attacker.
+4. [`crates/tls/tests/tls.rs`](../../crates/tls/tests/tls.rs) and [`apps/relay/tests/tls.rs`](../../apps/relay/tests/tls.rs): every attack in the table, tried. [`program.rs`](../../apps/relay/tests/program.rs) beside it starts the real program.
+5. [`relay_log.rs`](../../apps/agent/src/relay_log.rs): what the agent says about the relay, and how often.
+6. [`relay_client.rs`](../../crates/connectivity/src/relay_client.rs) and [`apps/relay/src/lib.rs`](../../apps/relay/src/lib.rs): `connect` and `login`, where TLS comes before anything else.
+7. [`apps/relay/lab/attacker.py`](../../apps/relay/lab/attacker.py): the attacker.
 
 The crate knows nothing about relays. The control server can use it as it is.
 

@@ -4,7 +4,7 @@ A self-hosted mesh VPN, written in Rust and built from the ground up to learn ho
 
 MeshNet aims to let remote computers reach each other as if they shared one private network. Devices connect directly when they can and fall back to a relay you run yourself when they cannot. Every packet is encrypted and checked against explicit access rules.
 
-> **Status: work in progress.** There is a first program you can run, the [agent](docs/features/05-agent.md). It works between simulated routers in a Linux lab; it has not been tried on the real internet, and its network card has never been created on Windows. The relay has no TLS yet and the code has not had a security audit. Do not use it to protect anything real.
+> **Status: work in progress.** There is a first program you can run, the [agent](docs/features/05-agent.md). It works between simulated routers in a Linux lab; it has not been tried on the real internet, and its network card has never been created on Windows. The code has not had a security audit. Do not use it to protect anything real.
 
 ## What is built
 
@@ -15,6 +15,7 @@ MeshNet aims to let remote computers reach each other as if they shared one priv
 | [Addresses and access rules](docs/features/03-addresses-and-access.md) | Virtual address assignment, route conflict detection, default-deny firewall | Library |
 | [Engine](docs/features/04-engine.md) | Joins identity, access rules and tunnel, so no packet skips a check | Library, tested in memory |
 | [Agent](docs/features/05-agent.md) | The program that runs on each device: virtual network card, engine and path finder together | Works in the Linux lab; on Windows only its in-memory tests have run |
+| [TLS for the relay](docs/features/08-relay-tls.md) | Protects the connection to the relay; devices recognise their relay by its certificate's fingerprint | Works in tests on Windows and Linux, and in the Linux lab |
 
 Planned: a control server, a web admin interface, subnet gateways for devices that cannot run a client, and installers. macOS is a target platform, but nothing has been run on it yet.
 
@@ -38,6 +39,7 @@ Planned: a control server, a web admin interface, subnet gateways for devices th
 - **The receiver decides.** Each device checks incoming packets against its own copy of the rules, so a compromised sender cannot grant itself access.
 - **Identity is a key, not an address.** A device can change networks without changing who it is.
 - **The relay cannot read traffic.** It only forwards encrypted packets between pairs it has been told to allow. It can see which devices communicate.
+- **A device knows its relay by a fingerprint.** The connection to it is protected by TLS, without a domain name or a certificate authority.
 
 ## Getting started
 
@@ -68,6 +70,7 @@ These examples run in memory and change nothing on your system. The live demos, 
 | Path | Contents |
 |---|---|
 | `crates/tunnel` | Encrypted tunnel |
+| `crates/tls` | TLS for our own servers: certificates and their fingerprints |
 | `crates/connectivity` | STUN, path probing, relay client |
 | `crates/ipam` | Address pool and route conflict detection |
 | `crates/policy` | Access rules and stateful firewall |
