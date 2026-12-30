@@ -45,6 +45,17 @@ impl Prefix {
         self.0.contains(&address)
     }
 
+    /// Whether these addresses are for single machines on a network. Loopback means "this
+    /// same computer", link-local "this same cable", and from 224 up there are no single
+    /// machines.
+    pub fn is_for_machines(self) -> bool {
+        let first = self.0.network();
+        // No prefix is broader than /8, so the first number is the same for all addresses.
+        !matches!(first.octets()[0], 0 | 127 | 224..)
+            && !self.contains(Ipv4Addr::new(169, 254, 0, 0))
+            && !first.is_link_local()
+    }
+
     /// Whether any address is in both.
     pub fn overlaps(self, other: Self) -> bool {
         self.0.contains(&other.0) || other.0.contains(&self.0)
