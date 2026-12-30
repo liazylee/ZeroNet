@@ -10,10 +10,7 @@ use std::{
     time::Duration,
 };
 
-use meshnet_connectivity::{
-    Endpoint, EndpointConfig, Identity, PathConfig, ProbeKey, Route,
-    stun::{self, Message},
-};
+use meshnet_connectivity::{Endpoint, EndpointConfig, Identity, PathConfig, stun::Message};
 use tokio::{
     net::UdpSocket,
     time::{Instant, sleep, timeout},
@@ -36,6 +33,8 @@ async fn endpoint(bind: &str, identity: &Identity, stun_server: Option<SocketAdd
 #[cfg(target_os = "linux")]
 #[tokio::test(start_paused = true)]
 async fn an_ipv6_socket_that_serves_ipv4_calls_the_addresses_by_their_plain_names() {
+    use meshnet_connectivity::{ProbeKey, Route, stun};
+
     let [alice, bob] = [Identity::generate(), Identity::generate()];
     let server = UdpSocket::bind("[::]:0").await.unwrap();
     let port = server.local_addr().unwrap().port();
