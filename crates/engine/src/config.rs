@@ -264,9 +264,12 @@ impl TryFrom<String> for Text {
 const MISPLACED_KEY: &str =
     "there is a key where none belongs. It is not repeated here, because it may be a private one";
 
-/// 32 bytes in base64, or 64 hexadecimal digits. Private and public keys look the same.
+/// 32 bytes in base64, or 64 hexadecimal digits. Private and public keys look the same. The
+/// "=" at the end of base64 may be missing: a double click often leaves it out.
 fn is_key(text: &str) -> bool {
-    text.parse::<PublicKey>().is_ok() || text.parse::<PeerId>().is_ok()
+    text.parse::<PublicKey>().is_ok()
+        || (text.len() == 43 && format!("{text}=").parse::<PublicKey>().is_ok())
+        || text.parse::<PeerId>().is_ok()
 }
 
 /// Whether a key stands anywhere in `text`, as in `tcp/<key>`.
@@ -275,7 +278,16 @@ fn holds_key(text: &str) -> bool {
         let part = move |start| text.get(start..start + length);
         (0..text.len()).filter_map(part).any(is_key)
     };
-    is_key_of(44) || is_key_of(64)
+    // Without its "=", a key must stand alone. Else every long word would hold one.
+    let is_edge = |c: Option<char>| c.is_none_or(|c| !c.is_ascii_alphanumeric());
+    let stands_alone = |start: usize| {
+        text.get(start..start + 43).is_some_and(|part| {
+            is_edge(text[..start].chars().next_back())
+                && is_edge(text[start + 43..].chars().next())
+                && is_key(part)
+        })
+    };
+    is_key_of(44) || is_key_of(64) || (0..text.len()).any(stands_alone)
 }
 
 impl Default for Connection {

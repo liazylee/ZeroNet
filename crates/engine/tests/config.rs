@@ -286,7 +286,9 @@ fn errors_never_repeat_a_misplaced_secret() {
     let path_secret = PeerId(me.path.to_bytes()).to_string();
     let lines: Vec<&str> = full.lines().collect();
     let mut tried = 0;
-    for secret in [&secret, &path_secret] {
+    // A double click in a terminal often leaves out the last character.
+    let unpadded = secret.trim_end_matches('=').to_owned();
+    for secret in [&secret, &unpadded, &path_secret] {
         for (at, line) in lines.iter().enumerate() {
             let mut wrong = vec![
                 format!("{secret:?} = 1"),
