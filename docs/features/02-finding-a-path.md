@@ -99,6 +99,8 @@ The router's note belongs to one port. If STUN used a different port from the da
 
 A WebSocket connection inside [TLS](08-relay-tls.md), like any web page, which strict networks tend to let through. TLS keeps others from listening, and proves to the device that this is its own relay. To log in, the relay sends a random number and the device signs it, together with the relay's name, with its **Ed25519** key. The public half of that key *is* the device's identity. After that, a device only says who a packet is *for*; the relay itself writes who it is *from*. It forwards only between pairs on its list. Each device has a queue of 128 packets, and when that is full new ones are thrown away, so one slow device cannot hold up the rest.
 
+A device has one connection. If it logs in again, for example because it lost its network, the older connection ends at once. The relay takes 1,000 connections at a time and hangs up on the next one, so that it does not wait in vain. For that, **the system's limit of open files must be higher than the limit of connections**. On Linux it is usually 1,024, which is enough. (`ulimit -n` shows it.) With a lower one, newcomers get no answer until others leave.
+
 ## What did we choose, and what did we reject?
 
 Our own small STUN client, path logic and relay, instead of a complete ICE library, TURN or iroh. See [decision 0002](../../records/decisions/0002-path-finding-and-relay.md). Choices made while building:
@@ -237,6 +239,8 @@ Expect 64 passes: 16 for formats and signatures, 26 for path logic, 10 for the r
 | No flapping: a path going 4 s up, 4 s down for 10 minutes caused 2 switches; 5% random loss for 10 minutes caused none after the first | Simulated network and clock, Windows and Linux |
 | STUN reads the official samples (RFC 5769) and survives damaged input | Tests, Windows and Linux |
 | Relay refuses unknown devices, false identities, forbidden pairs and oversized frames; a stalled device does not delay others | Tests over local connections, Windows and Linux |
+| A device that sends and never reads costs the relay little memory (125 MB of pings, less than 40 MB), and holds one connection, not several | Tests over local connections, Linux; before the repair it cost as much memory as it sent |
+| A full relay hangs up on newcomers at once, with Linux's usual limit of open files | Test that starts the program, Linux |
 | STUN, probes and data share one socket on Windows too | Test within one PC, no router in between |
 
 **Not proven:**
@@ -256,7 +260,7 @@ Expect 64 passes: 16 for formats and signatures, 26 for path logic, 10 for the r
 - **The first address to prove itself wins.** If both the public and the local one work, we do not prefer the shorter way.
 - **The limit on new addresses covers lists, not pings.** A bad peer that can fake its sending address can still make us ping and answer that address, though it must send a packet for each.
 - After a device restarts, someone in the middle can replay an old genuine list to it, until the next real one arrives. That costs a few pings.
-- Strangers can use up the relay's 1,024 connection slots for up to 5 seconds at a time, because a slot is taken before login. A public relay also needs a limit per address.
+- Strangers can use up the relay's 1,000 connection slots for up to 5 seconds at a time, because a slot is taken before login. A public relay also needs a limit per address.
 - The relay limits connections and frame size, but not bandwidth. Its list of pairs is fixed at start.
 - If the relay connection dies silently, we may need up to 30 seconds to notice.
 - Probing costs each side roughly 470 bytes per second per direct peer, about 40 MB a day. Too much for phones or large networks.

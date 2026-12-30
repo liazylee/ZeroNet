@@ -15,6 +15,11 @@ use std::{
 use common::Folder;
 use meshnet_tls::{CERTIFICATE_FILE, Certificate, ClientTls, Connector, KEY_FILE};
 
+/// What a device says first. A relay without TLS answers it.
+const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: r\r\nConnection: Upgrade\r\n\
+    Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+    Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+
 /// Ends with the test, also when the test fails.
 struct Program(Child);
 
@@ -26,7 +31,14 @@ impl Drop for Program {
 }
 
 fn start(flags: &[&str]) -> Program {
-    let child = Command::new(env!("CARGO_BIN_EXE_meshnet-relay"))
+    start_with(
+        &mut Command::new(env!("CARGO_BIN_EXE_meshnet-relay")),
+        flags,
+    )
+}
+
+fn start_with(command: &mut Command, flags: &[&str]) -> Program {
+    let child = command
         .args(flags)
         .args(["--listen", "127.0.0.1:0", "--stun", "127.0.0.1:0"])
         .stdout(Stdio::piped())
@@ -84,11 +96,7 @@ fn it_speaks_tls_exactly_when_told_to() {
         let (address, _output) = running(&mut program);
         let mut tcp = TcpStream::connect(address).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        tcp.write_all(
-            b"GET / HTTP/1.1\r\nHost: r\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
-              Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
-        )
-        .unwrap();
+        tcp.write_all(REQUEST).unwrap();
         let mut answer = [0; 4];
         let _ = tcp.read_exact(&mut answer);
         assert_eq!(&answer == b"HTTP", answers, "{flags:?}: {answer:?}");
@@ -122,4 +130,47 @@ async fn it_follows_certificate_changes_after_its_output_is_closed() {
         }
     }
     assert!(program.0.try_wait().unwrap().is_none(), "it stopped");
+}
+
+/// Linux lets a program have 1,024 files and connections open, unless told otherwise. If the
+/// relay ran into that first, newcomers would wait for a place instead of being sent away.
+#[cfg(target_os = "linux")]
+#[test]
+fn it_runs_out_of_places_before_it_runs_out_of_files() {
+    let limit = |arguments: &[&str]| {
+        let mut command = Command::new("prlimit");
+        command.args(arguments);
+        command
+    };
+    // This test may well have the same limit, and needs more.
+    let own = std::process::id().to_string();
+    let _ = limit(&["--nofile=4096:", "--pid", &own]).status();
+
+    let mut command = limit(&["--nofile=1024:1024", env!("CARGO_BIN_EXE_meshnet-relay")]);
+    let mut program = start_with(&mut command, &["--no-tls"]);
+    let (address, _output) = running(&mut program);
+    let connect = || {
+        let tcp = TcpStream::connect(address).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        tcp
+    };
+    let mut guests = Vec::new();
+    for number in 1..=1020 {
+        let mut guest = connect();
+        if number % 100 == 0 {
+            // Its answer means that all before it were let in as well. Without waiting for
+            // that, there would soon be more at the door than the system lets stand there.
+            guest.write_all(REQUEST).unwrap();
+            guest.read_exact(&mut [0; 4]).unwrap();
+        }
+        guests.push(guest);
+    }
+    let mut last = connect();
+    assert!(!matches!(last.read(&mut [0]), Ok(1..)), "it was let in");
+    // Silent guests are sent away after 5 seconds, so this counts only while one that did
+    // get a place still has it.
+    let guest = &mut guests[990];
+    guest.set_nonblocking(true).unwrap();
+    let still_there = guest.read(&mut [0]).unwrap_err();
+    assert_eq!(still_there.kind(), std::io::ErrorKind::WouldBlock);
 }

@@ -279,7 +279,7 @@ To see that the tests notice something, we removed these checks from the code on
 - **The relay does not warn** if others can read an existing `tls.key`.
 - **Changing a certificate needs a restart of every agent, twice.** The [control server](06-control-server.md) can already tell devices about new fingerprints, but the agent does not ask it yet.
 - **Someone who breaks the relay connection again and again** can still cause other lines in the agent's log: `path is` and `no path`, for each peer. Only the lines about the relay are limited.
-- **Strangers can still fill the relay's 1,024 places** for 5 seconds at a time, and now each of them also costs it a little computing. There is no limit per address.
+- **Strangers can still fill the relay's 1,000 places** for 5 seconds at a time, and now each of them also costs it a little computing. There is no limit per address.
 - **A recording made today could be read by a future quantum computer.** That is true of the tunnel inside as well.
 - **The login is not tied to the TLS connection.** With a correct fingerprint nothing can stand in between, so this adds little. [Decision 0008](../../records/decisions/0008-relay-tls.md) explains it.
 
