@@ -8,8 +8,9 @@
 #        run.sh shell                    a root shell in the lab
 #
 # Needs Docker and a Rust toolchain from rustup. The repository is read-only in there; what
-# is built goes to the Docker volume "meshnet-lab-target". To remove everything:
-#        docker volume rm meshnet-lab-target; docker image rm meshnet-lab
+# is built goes to a Docker volume. To remove everything:
+#        docker volume ls -q --filter label=meshnet-lab | xargs -r docker volume rm
+#        docker image rm meshnet-lab
 #
 # The kernel is the one of this computer, so it may load modules such as nf_tables on demand.
 # "tunnel kernel" needs its WireGuard. Whoever may use Docker is as powerful as root.
@@ -36,6 +37,10 @@ cargo_home=${CARGO_HOME:-$HOME/.cargo}
 # The lab has no network, so everything is downloaded before.
 cargo fetch --quiet --locked --manifest-path "$repo/Cargo.toml"
 docker build --quiet --tag meshnet-lab "$here" >/dev/null
+# One for each copy of the repository, such as a git worktree. All are at /repo in the lab, and
+# cargo would take what it built from another one for up to date.
+volume=meshnet-lab-$(printf %s "$repo" | sha256sum | cut -c1-12)
+docker volume create --label meshnet-lab="$repo" "$volume" >/dev/null
 
 # Less than --privileged: no devices of this computer except the one for virtual cards.
 # SYS_ADMIN and the three "unconfined" are what making network namespaces needs.
@@ -52,7 +57,7 @@ lab() { # lab [DOCKER OPTION...] -- COMMAND...
         --volume "$toolchain:/opt/rust:ro" --env PATH=/opt/rust/bin:/usr/sbin:/usr/bin:/sbin:/bin \
         --volume "$cargo_home/registry:/opt/cargo/registry:ro" --env CARGO_HOME=/opt/cargo \
         --env CARGO_NET_OFFLINE=true \
-        --volume meshnet-lab-target:/target --env CARGO_TARGET_DIR=/target \
+        --volume "$volume:/target" --env CARGO_TARGET_DIR=/target \
         "${options[@]}" meshnet-lab "$@"
 }
 
