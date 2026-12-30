@@ -53,6 +53,8 @@ The local one matters because many routers refuse to send a packet out and strai
 
 **When is it sent?** As soon as the list is known or changes, whenever the relay connects, and every 10 seconds in case one got lost. If the peer's list changes, we also repeat ours, because it may have just started and missed it.
 
+**When is the public address forgotten?** We ask the STUN server every 20 seconds, and more often while it does not answer. After a minute without an answer the address leaves the list, and [`meshnet diagnose`](09-status-and-diagnose.md) no longer names it: it may belong to a network that we have left. A direct path in use stays, because the probes prove it.
+
 **Why is a list safe to accept?** It has the same kind of tag as a probe, so only the peer can make it, and only for us. It has a growing number, so an old list is refused. But even a genuine list is only a *suggestion*. We ping the addresses, and the path moves only if one answers. A lie on the list costs a few pings, never your traffic.
 
 A bad peer could still list other people's addresses, to make *us* bother them. Therefore:
@@ -237,6 +239,8 @@ Expect 64 passes: 16 for formats and signatures, 26 for path logic, 10 for the r
 | A peer listing 960 different addresses in 10 minutes made us probe 135 of them, 1,350 small packets in all | Same |
 | A removed peer is neither heard nor probed, including packets already waiting | Test over local connections, Windows and Linux |
 | No flapping: a path going 4 s up, 4 s down for 10 minutes caused 2 switches; 5% random loss for 10 minutes caused none after the first | Simulated network and clock, Windows and Linux |
+| A public address that the STUN server no longer confirms is forgotten after 60 to 90 seconds, and comes back with the next answer | Real sockets and a simulated clock, Linux |
+| A STUN server or a device that listens on `[::]` serves IPv4 too and calls those addresses by their plain names | Real sockets and a simulated clock, Linux |
 | STUN reads the official samples (RFC 5769) and survives damaged input | Tests, Windows and Linux |
 | Relay refuses unknown devices, false identities, forbidden pairs and oversized frames; a stalled device does not delay others | Tests over local connections, Windows and Linux |
 | A device that sends and never reads costs the relay little memory (125 MB of pings, less than 40 MB), and holds one connection, not several | Tests over local connections, Linux; before the repair it cost as much memory as it sent |
@@ -264,7 +268,7 @@ Expect 64 passes: 16 for formats and signatures, 26 for path logic, 10 for the r
 - The relay limits connections and frame size, but not bandwidth. Its list of pairs is fixed at start.
 - If the relay connection dies silently, we may need up to 30 seconds to notice.
 - Probing costs each side roughly 470 bytes per second per direct peer, about 40 MB a day. Too much for phones or large networks.
-- IPv6 paths are untested.
+- IPv6 paths are untested. A device that listens on `[::]` can be reached by IPv4 on Linux, but it does not offer its IPv4 addresses to its peers, nor try those on their lists. Use `0.0.0.0` for IPv4.
 - After a device restarted with its clock set back, someone who recorded its earlier pings can play them once more. That can push the path back to the relay for some seconds, not move it anywhere else. If the clocks of *both* devices were set back, the [tunnel](04-engine.md#a-clock-that-was-set-back) has a harder time.
 
 ## Where is the code?
