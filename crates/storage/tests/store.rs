@@ -49,7 +49,8 @@ impl Folder {
             server_key: &Identity::from_bytes([7; 32]),
             admin_token_hash: [1; 32],
         };
-        Store::create(&self.file(), network, at(0)).unwrap()
+        Store::create(&self.file(), network, at(0)).unwrap();
+        Store::open(&self.file()).unwrap()
     }
 
     /// Around our own code, as a mistake in it would be.
@@ -104,7 +105,7 @@ type Everything = (Overview, Vec<Device>, Vec<Rule>, Vec<AuditEntry>, [u8; 32]);
 
 fn everything(store: &Store) -> Everything {
     (
-        store.overview().unwrap(),
+        store.overview(at(0)).unwrap(),
         store.devices(None).unwrap(),
         store.rules().unwrap(),
         store.audit(None, 10_000).unwrap(),
@@ -292,9 +293,13 @@ fn a_full_network_leaves_nothing_half_done() {
         Refusal::NoAddress(full) if full.next_free == Some(at(11 + LEASE))
     ));
     assert_eq!(everything(&store), before);
+    // What the admin reads agrees with what an approval would find.
+    let resting = |store: &Store, now| store.overview(now).unwrap().resting_addresses;
+    assert_eq!(resting(&store, at(10 + LEASE)), 1);
+    assert_eq!(resting(&store, at(11 + LEASE)), 0);
     let second = approve(&mut store, at(11 + LEASE)).unwrap();
     assert_eq!(second.address, ip(2));
-    assert_eq!(store.overview().unwrap().resting_addresses, 0);
+    assert_eq!(resting(&store, at(10)), 0);
 
     let small = NewNetwork {
         name: &"small".parse().unwrap(),
@@ -395,7 +400,10 @@ fn without_an_audit_entry_nothing_changes() {
             "token",
             Box::new(|s| s.replace_admin_token([9; 32], at(1)).is_err()),
         ),
-        ("restored", Box::new(|s| s.declare_restored(at(1)).is_err())),
+        (
+            "restored",
+            Box::new(|s| s.declare_restored([9; 32], at(1)).is_err()),
+        ),
     ];
     for (what, attempt) in &attempts {
         assert!(attempt(&mut store), "{what} should fail");
@@ -462,6 +470,10 @@ fn the_schema_itself_refuses_a_wrong_network() {
         // History.
         "DELETE FROM audit".into(),
         "UPDATE audit SET actor = 'nobody'".into(),
+        "UPDATE OR REPLACE audit SET id = 1 WHERE id = 2".into(),
+        "INSERT OR REPLACE INTO audit (id, at, actor, action, detail, version)
+         VALUES (3, 0, 'nobody', 'nothing happened', '', 1)".into(),
+        "REPLACE INTO audit SELECT * FROM audit".into(),
         "INSERT INTO network SELECT 2, name, prefix, server_secret, admin_token_hash, version, generation, lease_seconds, older_leases_end, stun_server, relay FROM network".into(),
     ] {
         assert!(db.execute_batch(&wrong).is_err(), "{wrong}");
@@ -623,7 +635,8 @@ fn settings_reach_every_device_and_a_restored_backup_starts_a_new_generation() {
         );
     }
 
-    store.declare_restored(at(0)).unwrap();
+    store.declare_restored([9; 32], at(0)).unwrap();
+    assert_eq!(store.admin_token_hash().unwrap(), [9; 32]);
     let restored = snapshot(&mut store, &device);
     assert_ne!(restored.generation, new.generation);
     assert_eq!(restored.version, new.version + 1);
@@ -638,7 +651,15 @@ fn files_that_are_not_ours_are_left_alone() {
     assert!(matches!(Store::open(&folder.file()), Err(Error::NoNetwork)));
     fs::remove_file(folder.file()).unwrap();
 
+    // What an interrupted `create` may leave is in nobody's way.
+    for helper in ["", "-wal", "-shm", "-journal"] {
+        fs::write(folder.0.join(format!("control.unfinished{helper}")), "x").unwrap();
+    }
     let store = folder.create("10.77.0.0/24");
+    for file in fs::read_dir(&folder.0).unwrap() {
+        let name = file.unwrap().file_name().into_string().unwrap();
+        assert!(name.starts_with("control.db"), "{name} was left behind");
+    }
     let network = NewNetwork {
         name: &"other".parse().unwrap(),
         prefix: "10.78.0.0/24".parse().unwrap(),
@@ -649,7 +670,7 @@ fn files_that_are_not_ours_are_left_alone() {
         Store::create(&folder.file(), network, at(0)),
         Err(Error::Create(_))
     ));
-    assert_eq!(store.overview().unwrap().name.as_str(), "home");
+    assert_eq!(store.overview(at(0)).unwrap().name.as_str(), "home");
     #[cfg(unix)]
     for file in fs::read_dir(&folder.0).unwrap() {
         use std::os::unix::fs::PermissionsExt;
@@ -665,6 +686,10 @@ fn files_that_are_not_ours_are_left_alone() {
     assert!(matches!(
         Store::open(&folder.file()),
         Err(Error::NewerProgram)
+    ));
+    assert!(matches!(
+        Store::open_beside(&folder.file()),
+        Err(Error::OtherProgram)
     ));
 }
 

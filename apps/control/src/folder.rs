@@ -2,11 +2,10 @@
 //!
 //! - `control.db`: the network, the server's own secret key, the audit log.
 //! - `control.toml`: settings, for a person to edit.
-//! - `control.lock`: held by the running server.
+//! - `control.lock`: held by whoever needs the folder alone, such as the running server.
 
 use std::{
     fs::{self, File, TryLockError},
-    io,
     net::SocketAddr,
     path::{Path, PathBuf},
     time::SystemTime,
@@ -14,7 +13,7 @@ use std::{
 
 use meshnet_control_domain::{DeviceName, Identity, Prefix, snapshot::Relay};
 use meshnet_engine::{Config, ConfigError, Connection};
-use meshnet_storage::{Error, LEASES, NewNetwork, Settings, Store};
+use meshnet_storage::{LEASES, NewNetwork, Settings, Store};
 use serde::Deserialize;
 use toml::{Table, Value};
 
@@ -54,8 +53,8 @@ struct RawControlFile {
 
 pub struct Folder(PathBuf);
 
-/// Proof that no other server uses the folder. The system lets go of it when the program
-/// ends, however it ends.
+/// Proof that nobody else uses the folder. The system lets go of it when the program ends,
+/// however it ends.
 pub struct Lock {
     _file: File,
 }
@@ -75,6 +74,24 @@ impl Folder {
             .create(&self.0)
             .map_err(|error| format!("cannot create {}: {error}", self.0.display()))?;
 
+        let _lock = self.lock()?;
+        let database = self.database();
+        if database.exists() {
+            return Err(format!(
+                "{} already exists; nothing was changed. If you do not have its admin token,\n\
+                 make a new one with: meshnet-control new-admin-token",
+                database.display()
+            ));
+        }
+        // The settings first and the database last, each complete or not there at all. So
+        // whenever we are interrupted: either there is a network, or `init` can be repeated.
+        let settings = self.settings_file();
+        if !settings.exists() {
+            let unfinished = settings.with_extension("unfinished");
+            fs::write(&unfinished, FIRST_SETTINGS)
+                .and_then(|()| fs::rename(&unfinished, &settings))
+                .map_err(|error| format!("cannot write {}: {error}", settings.display()))?;
+        }
         let token = AdminToken::generate();
         let network = NewNetwork {
             name,
@@ -82,34 +99,42 @@ impl Folder {
             server_key: &Identity::generate(),
             admin_token_hash: token.hash(),
         };
-        let database = self.database();
-        Store::create(&database, network, SystemTime::now()).map_err(|error| match error {
-            Error::Create(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                format!("{} already exists; nothing was changed", database.display())
-            }
-            error => error.to_string(),
-        })?;
-        let settings = self.settings_file();
-        if !settings.exists() {
-            fs::write(&settings, FIRST_SETTINGS)
-                .map_err(|error| format!("cannot write {}: {error}", settings.display()))?;
-        }
+        Store::create(&database, network, SystemTime::now()).map_err(|error| error.to_string())?;
         Ok(token)
     }
 
-    pub fn open(&self) -> Result<Store, String> {
+    /// For whoever needs the folder alone. The lock comes first: opening may change the
+    /// database, and another server that is running would no longer understand it.
+    ///
+    /// Keep the lock for as long as the store.
+    pub fn open(&self) -> Result<(Lock, Store), String> {
+        let database = self.existing_database()?;
+        let lock = self.lock()?;
+        let store =
+            Store::open(&database).map_err(|error| format!("{}: {error}", database.display()))?;
+        Ok((lock, store))
+    }
+
+    /// For a small change next to a server that may be running.
+    pub fn open_beside(&self) -> Result<Store, String> {
+        let database = self.existing_database()?;
+        Store::open_beside(&database).map_err(|error| format!("{}: {error}", database.display()))
+    }
+
+    fn existing_database(&self) -> Result<PathBuf, String> {
         let database = self.database();
-        if !database.exists() {
-            return Err(format!(
+        if database.exists() {
+            Ok(database)
+        } else {
+            Err(format!(
                 "there is no network in {}. Create one with: meshnet-control init",
                 self.0.display()
-            ));
+            ))
         }
-        Store::open(&database).map_err(|error| format!("{}: {error}", database.display()))
     }
 
     /// Two servers on one database would not notice each other's changes.
-    pub fn lock(&self) -> Result<Lock, String> {
+    fn lock(&self) -> Result<Lock, String> {
         let path = self.0.join("control.lock");
         let describe = |error| format!("cannot use {}: {error}", path.display());
         let file = File::create(&path).map_err(describe)?;
@@ -227,6 +252,24 @@ mod tests {
             .replace("# relay", "relay");
         let settings = parse(&text).unwrap().settings;
         assert!(settings.stun_server.is_some() && settings.relay.is_some());
+    }
+
+    /// Opening can change the database. Under a running server of an older version, that
+    /// would be the end of it.
+    #[test]
+    fn a_folder_in_use_is_not_even_looked_at() {
+        let path = std::env::temp_dir().join(format!("ct6-folder-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        let folder = Folder::new(&path);
+        let prefix = "10.77.0.0/24".parse().unwrap();
+        folder.init(&"home".parse().unwrap(), prefix).unwrap();
+        let lock = folder.lock().unwrap();
+        fs::write(folder.database(), "whoever opens this, fails").unwrap();
+        let error = |folder: &Folder| folder.open().err().unwrap();
+        assert!(error(&folder).contains("is running with"));
+        drop(lock);
+        assert!(error(&folder).contains("control.db: the database"));
+        fs::remove_dir_all(&path).unwrap();
     }
 
     #[test]

@@ -12,7 +12,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU16, Ordering::Relaxed},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use common::{
@@ -81,7 +81,16 @@ impl Running {
     fn start(folder: &Path, more: &[&str]) -> Self {
         let mut arguments = vec!["run", folder.to_str().unwrap()];
         arguments.extend(more);
-        let mut child = program(&arguments).stdout(Stdio::piped()).spawn().unwrap();
+        let complaints = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(folder.join("stderr.txt"))
+            .unwrap();
+        let mut child = program(&arguments)
+            .stdout(Stdio::piped())
+            .stderr(complaints)
+            .spawn()
+            .unwrap();
         let lines = BufReader::new(child.stdout.take().unwrap()).lines();
         let join = lines
             .map(|line| line.unwrap())
@@ -325,7 +334,7 @@ async fn commands_beside_a_running_server() {
     let again = refusal(&["init", path, "other", "10.78.0.0/24"]);
     assert!(again.contains("already exists; nothing was changed"));
 
-    let mut server = Running::start(&folder.0, &[]);
+    let server = Running::start(&folder.0, &[]);
     for command in ["run", "restored"] {
         assert!(refusal(&[command, path]).contains("is running with"));
     }
@@ -334,39 +343,125 @@ async fn commands_beside_a_running_server() {
     let status = "/v1/admin/status";
     assert_eq!(server.admin(&old, "GET", status, "").await.0, 401);
     assert_eq!(server.admin(new.trim(), "GET", status, "").await.0, 200);
-    let new = new.trim();
+}
 
-    // A copy of the folder from a quiet moment, one removal later, and back to the copy.
-    let mut device = server.join(new, "a").await;
-    server.join(new, "b").await;
+/// The admin puts an old copy of the folder back. In between, the token was replaced and a
+/// device removed.
+#[tokio::test]
+async fn an_old_backup_is_noticed_and_brings_no_old_token_back() {
+    const DATABASE: [&str; 2] = ["control.db", "control.db-wal"];
+    let folder = TestFolder::new("backup");
+    let path = folder.0.to_str().unwrap();
+    let stolen = init(&folder.0);
+    let mut server = Running::start(&folder.0, &[]);
+    let (mut a, mut c) = (
+        server.join(&stolen, "a").await,
+        server.join(&stolen, "c").await,
+    );
+    let lost = server.join(&stolen, "lost").await;
     server.kill();
-    let backup = fs::read(folder.0.join("control.db")).unwrap();
     // The program was killed, so the latest changes may still be in SQLite's other file.
-    let wal = fs::read(folder.0.join("control.db-wal")).unwrap();
+    let backup = DATABASE.map(|file| fs::read(folder.0.join(file)).unwrap());
+
+    let present = text(&output(&["new-admin-token", path]).stdout);
     server = Running::start(&folder.0, &[]);
-    server.admin(new, "DELETE", "/v1/admin/devices/2", "").await;
-    device.client.address = server.address.clone();
-    let held = device.snapshot().await.position();
+    let page = format!("/v1/admin/devices/{}", lost.id);
+    let (status, _) = server.admin(present.trim(), "DELETE", &page, "").await;
+    assert_eq!(status, 200);
+    a.client.address = server.address.clone();
+    let held = a.snapshot().await.position();
     server.kill();
-    fs::write(folder.0.join("control.db"), backup).unwrap();
-    fs::write(folder.0.join("control.db-wal"), wal).unwrap();
+    for (file, content) in DATABASE.iter().zip(backup) {
+        fs::write(folder.0.join(file), content).unwrap();
+    }
     let _ = fs::remove_file(folder.0.join("control.db-shm"));
 
-    // The device refuses to go back, until the admin says that it is meant.
+    // `restored` was forgotten. The first device that names its version gives it away.
     server = Running::start(&folder.0, &[]);
-    device.client.address = server.address.clone();
-    let error = device.client.news(Some(held)).await.unwrap_err();
-    assert!(error.to_string().contains("older than the version"));
+    (a.client.address, c.client.address) = (server.address.clone(), server.address.clone());
+    let warnings = || fs::read_to_string(folder.0.join("stderr.txt")).unwrap();
+    let ahead = async || {
+        let status = server.admin(&stolen, "GET", "/v1/admin/status", "").await.1;
+        status["devices_ahead"].clone()
+    };
+    c.snapshot().await; // says nothing about what it had
+    assert_eq!((ahead().await, warnings()), (json!([]), String::new()));
+    for _ in 0..2 {
+        let error = a.client.news(Some(held)).await.unwrap_err().to_string();
+        assert!(error.contains("server_went_back"), "{error}");
+    }
+    assert_eq!(ahead().await, json!([a.id]));
+    let warning = warnings();
+    assert_eq!(warning.matches("WARNING: a (device 1)").count(), 1);
+    assert!(warning.contains("meshnet-control restored"), "{warning}");
+    // A device cannot raise the alarm with a version of some other life of the server.
+    let mut other = held;
+    other.generation = meshnet_control_domain::Generation::random();
+    assert!(matches!(
+        c.client.news(Some(other)).await,
+        Ok(News::Snapshot(..))
+    ));
+    assert_eq!(ahead().await, json!([a.id]));
     server.kill();
+
+    // Now the admin says it. Every earlier token is worthless, also the one that the
+    // backup brought back.
     let restored = output(&["restored", path]);
-    let members = text(&restored.stdout);
-    assert!(members.contains("device 2 b"), "{members}");
+    assert!(text(&restored.stderr).contains("device 3 lost"));
+    let fresh = text(&restored.stdout);
     server = Running::start(&folder.0, &[]);
-    device.client.address = server.address.clone();
-    let News::Snapshot(news, _) = device.client.news(Some(held)).await.unwrap() else {
+    for (token, expected) in [
+        (stolen.as_str(), 401),
+        (present.trim(), 401),
+        (fresh.trim(), 200),
+    ] {
+        let (status, _) = server.admin(token, "GET", "/v1/admin/status", "").await;
+        assert_eq!(status, expected);
+    }
+    a.client.address = server.address.clone();
+    let News::Snapshot(news, _) = a.client.news(Some(held)).await.unwrap() else {
         panic!("no snapshot");
     };
     assert_ne!(news.generation, held.generation);
+}
+
+/// Killed at any moment, `init` leaves either a network that runs or a folder in which it
+/// can be repeated.
+#[test]
+fn init_can_be_killed_at_any_moment() {
+    const ROUNDS: u32 = 40;
+    let whole = {
+        let folder = TestFolder::new("init-whole");
+        let started = Instant::now();
+        init(&folder.0);
+        started.elapsed()
+    };
+    let mut complete = 0;
+    for round in 0..ROUNDS {
+        let folder = TestFolder::new(&format!("init-{round}"));
+        let path = folder.0.to_str().unwrap();
+        let mut child = program(&["init", path, "home", "10.77.0.0/24"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(whole * 5 / 4 * round / ROUNDS);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        if folder.0.join("control.db").exists() {
+            complete += 1;
+            let again = refusal(&["init", path, "home", "10.77.0.0/24"]);
+            assert!(again.contains("meshnet-control new-admin-token"), "{again}");
+            assert!(output(&["new-admin-token", path]).status.success());
+        } else {
+            assert!(refusal(&["run", path]).contains("Create one with"));
+            let again = output(&["init", path, "home", "10.77.0.0/24"]);
+            assert!(again.status.success(), "{}", text(&again.stderr));
+        }
+        listen_on(&folder.0, "127.0.0.1:0");
+        Running::start(&folder.0, &[]);
+    }
+    println!("{complete} of {ROUNDS} were complete already");
 }
 
 #[test]

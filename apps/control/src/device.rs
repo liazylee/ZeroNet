@@ -1,7 +1,7 @@
 //! What a device may ask: "let me in" and "what is new?"
 //! The contract is `contracts/device-sync/README.md`.
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use axum::{
     Json, Router,
@@ -19,15 +19,23 @@ use meshnet_control_domain::{
     request::{self, Asked},
 };
 use serde::Deserialize;
-use tokio::time::{Instant, timeout_at};
+use tokio::time::{sleep, timeout};
 
 use crate::{
-    guard::Stale,
+    guard::{AHEAD, BEHIND, MOST_REQUESTS, Stale},
     server::{Failure, Params, Shared, parse, read_body},
 };
 
 /// The server's signature over the exact bytes of the body.
 const SIGNATURE: &str = "meshnet-signature";
+
+/// How long news are held back, counted from the moment they were noticed. Many changes
+/// often come together. Without this, each would cost every device an answer and a new
+/// question, and soon the guard would find that they ask too often.
+const GATHER: Duration = Duration::from_millis(500);
+
+// So a device that follows the network stays far below that limit, whatever the admin does.
+const _: () = assert!((BEHIND + AHEAD) / (GATHER.as_millis() as u64) < MOST_REQUESTS as u64);
 
 pub(crate) fn routes() -> Router<Shared> {
     Router::new()
@@ -118,8 +126,8 @@ struct After {
     after: Option<String>,
 }
 
-/// Answers at once if the device has something else than the present version. Otherwise it
-/// waits for a change, and says "nothing new" in the end.
+/// A device that has nothing gets the present state at once. Otherwise the answer comes when
+/// there is something else than what it has, or "nothing new" after a while.
 async fn snapshot(
     State(server): State<Shared>,
     Params(After { after }): Params<After>,
@@ -129,27 +137,34 @@ async fn snapshot(
         .map(|text| text.parse())
         .transpose()
         .map_err(Failure::bad_request)?;
-    let deadline = Instant::now() + server.longest_wait;
     let Proof { device, nonce, .. } = request.proof;
-    let mut version = server.version.subscribe();
-    loop {
-        // Every time anew: the device may have been removed while it waited.
-        let snapshot = server
-            .store(move |store| store.snapshot(device, nonce, SystemTime::now()))
-            .await?;
-        if held != Some(snapshot.position()) {
-            let signed = snapshot.sign(&server.key);
-            let headers = [
-                (CONTENT_TYPE.as_str(), "application/json".to_owned()),
-                (SIGNATURE, signed.signature.to_string()),
-            ];
-            return Ok((headers, signed.document).into_response());
+    // Reads anew each time: the device may have been removed while it waited.
+    let look = || server.store(move |store| store.snapshot(device, nonce, SystemTime::now()));
+    let mut snapshot = look().await?;
+
+    if let Some(held) = held {
+        let here = snapshot.position();
+        if held.generation == here.generation && held.version > here.version {
+            return Err(server.went_back(&snapshot.device, held.version, here.version));
         }
-        // Not "wake me at the next change": one could have come since we looked. This compares
-        // first, so it returns at once if we are already behind.
-        let news = version.wait_for(|version| *version != snapshot.version);
-        if !matches!(timeout_at(deadline, news).await, Ok(Ok(_))) {
-            return Ok(StatusCode::NO_CONTENT.into_response());
+        if held == here {
+            let mut version = server.version.subscribe();
+            // Not "wake me at the next change": one could have come since we looked. This
+            // compares first, so it returns at once if we are already behind.
+            let news = version.wait_for(|version| *version != held.version);
+            if !matches!(timeout(server.longest_wait, news).await, Ok(Ok(_))) {
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
         }
+        // Never prolonged, however much still happens.
+        sleep(GATHER).await;
+        snapshot = look().await?;
     }
+
+    let signed = snapshot.sign(&server.key);
+    let headers = [
+        (CONTENT_TYPE.as_str(), "application/json".to_owned()),
+        (SIGNATURE, signed.signature.to_string()),
+    ];
+    Ok((headers, signed.document).into_response())
 }

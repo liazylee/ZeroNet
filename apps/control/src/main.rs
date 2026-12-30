@@ -23,7 +23,8 @@ const USAGE: &str = "usage:
   meshnet-control new-admin-token <folder>
                                    the old token stops working at once
   meshnet-control restored <folder>
-                                   after putting a backup back: devices will accept it";
+                                   after putting a backup back: devices will accept it, and
+                                   there is a new admin token";
 
 /// The dangerous option names the danger.
 const NO_ENCRYPTION: &str = "--listen-without-encryption";
@@ -87,9 +88,10 @@ fn warn_about_permissions() {
 #[tokio::main]
 async fn run(path: &Path, without_encryption: bool) -> Result<(), String> {
     let folder = Folder::new(path);
-    let mut store = folder.open()?;
-    let _lock = folder.lock()?;
-    let overview = store.overview().map_err(|error| error.to_string())?;
+    let (_lock, mut store) = folder.open()?;
+    let overview = store
+        .overview(SystemTime::now())
+        .map_err(|error| error.to_string())?;
     let file = folder.read_settings(overview.prefix)?;
     if !file.is_private() && !without_encryption {
         return Err(format!(
@@ -133,7 +135,7 @@ async fn run(path: &Path, without_encryption: bool) -> Result<(), String> {
 }
 
 fn new_admin_token(path: &Path) -> Result<(), String> {
-    let mut store = Folder::new(path).open()?;
+    let mut store = Folder::new(path).open_beside()?;
     let token = AdminToken::generate();
     store
         .replace_admin_token(token.hash(), SystemTime::now())
@@ -144,19 +146,22 @@ fn new_admin_token(path: &Path) -> Result<(), String> {
 }
 
 fn restored(path: &Path) -> Result<(), String> {
-    let folder = Folder::new(path);
-    let mut store = folder.open()?;
-    let _lock = folder.lock()?;
+    let (_lock, mut store) = Folder::new(path).open()?;
+    let token = AdminToken::generate();
     store
-        .declare_restored(SystemTime::now())
+        .declare_restored(token.hash(), SystemTime::now())
         .map_err(|error| error.to_string())?;
+    show(&token);
+    eprintln!("No earlier one works any more, also not the one from the time of the backup.\n");
     let members = store
         .devices(Some(DeviceState::Approved))
         .map_err(|error| error.to_string())?;
-    say("Devices will accept this older state. Whoever was removed after the backup was made is a");
-    say("member again. Start the server where no device can reach it, and remove those first:");
+    eprintln!(
+        "Devices will accept this older state. Whoever was removed after the backup was made is a\n\
+         member again. Start the server where no device can reach it, and remove those first:"
+    );
     for device in members {
-        say(&format!("  {} {}", device.id, device.name));
+        eprintln!("  {} {}", device.id, device.name);
     }
     Ok(())
 }

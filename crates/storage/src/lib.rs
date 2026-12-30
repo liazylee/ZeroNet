@@ -17,7 +17,7 @@ mod settings;
 mod snapshot;
 
 use std::{
-    fs::OpenOptions,
+    fs::{self, OpenOptions},
     io,
     path::Path,
     str::FromStr,
@@ -75,10 +75,12 @@ pub enum Error {
     PrefixTooSmall(#[from] PoolTooSmall),
     #[error("the database was made by a newer version of this program")]
     NewerProgram,
-    #[error(
-        "the database holds no network. If `init` was interrupted, delete the folder and repeat it"
-    )]
+    #[error("the database holds no network")]
     NoNetwork,
+    #[error(
+        "the database was last used by another version of this program. Use that one, or start the server once with this one"
+    )]
+    OtherProgram,
 }
 
 /// Every reason to say no, in words for the admin.
@@ -140,17 +142,32 @@ enum Actor {
 }
 
 impl Store {
-    /// Makes a new database with a new network. The file must not exist.
-    pub fn create(file: &Path, new: NewNetwork<'_>, now: SystemTime) -> Result<Self, Error> {
+    /// Makes a new database with a new network. The file must not exist, and appears only
+    /// when it is complete: until then it has another name. The caller makes sure that
+    /// nobody else does the same at the same moment.
+    pub fn create(file: &Path, new: NewNetwork<'_>, now: SystemTime) -> Result<(), Error> {
         Pool::new(new.prefix)?;
+        if file.exists() {
+            return Err(Error::Create(io::ErrorKind::AlreadyExists.into()));
+        }
+        let unfinished = file.with_extension("unfinished");
+        // Left behind if we were interrupted here before. Nobody was told of it.
+        for helper in ["", "-wal", "-shm", "-journal"] {
+            match fs::remove_file(file.with_extension(format!("unfinished{helper}"))) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(Error::Create(error));
+                }
+                _ => {}
+            }
+        }
         // SQLite would make it readable for everybody. Its helper files copy this mode.
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
         std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        options.open(file).map_err(Error::Create)?;
+        options.open(&unfinished).map_err(Error::Create)?;
 
-        let mut db = Connection::open(file)?;
+        let mut db = Connection::open(&unfinished)?;
         schema::prepare(&db)?;
         schema::migrate(&mut db, schema::MIGRATIONS, |tx| {
             let defaults = Settings::default();
@@ -175,17 +192,35 @@ impl Store {
             };
             audit::write(tx, &change, now)
         })?;
-        Ok(Self { db })
+        // Brings everything into the one file that is renamed. `open` turns it back.
+        db.pragma_update(None, "journal_mode", "DELETE")?;
+        db.close().map_err(|(_, error)| error)?;
+        fs::rename(&unfinished, file).map_err(Error::Create)
     }
 
+    /// Opens an existing database, and brings it to the form that this program expects. So
+    /// nobody else may be using it: a running server would no longer understand it.
     pub fn open(file: &Path) -> Result<Self, Error> {
-        let mut db =
-            Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        schema::prepare(&db)?;
-        if db.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))? == 0 {
+        let mut store = Self::connect(file)?;
+        schema::migrate(&mut store.db, schema::MIGRATIONS, |_| Ok(()))?;
+        Ok(store)
+    }
+
+    /// Opens a database that a server may be using at the moment, and leaves its form alone.
+    pub fn open_beside(file: &Path) -> Result<Self, Error> {
+        let store = Self::connect(file)?;
+        if schema::steps_done(&store.db)? != schema::MIGRATIONS.len() {
+            return Err(Error::OtherProgram);
+        }
+        Ok(store)
+    }
+
+    fn connect(file: &Path) -> Result<Self, Error> {
+        let db = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        if schema::steps_done(&db)? == 0 {
             return Err(Error::NoNetwork);
         }
-        schema::migrate(&mut db, schema::MIGRATIONS, |_| Ok(()))?;
+        schema::prepare(&db)?;
         Ok(Self { db })
     }
 
@@ -202,8 +237,7 @@ impl Store {
         Ok(self.network("version")?)
     }
 
-    pub fn overview(&self) -> Result<Overview, Error> {
-        let count = |sql: &str| self.db.query_row(sql, [], |row| row.get(0));
+    pub fn overview(&self, now: SystemTime) -> Result<Overview, Error> {
         let mut devices = DeviceState::ALL.map(|state| (state, 0));
         for (state, number) in &mut devices {
             *number = self.db.query_row(
@@ -221,8 +255,15 @@ impl Store {
             },
             settings: settings::read(&self.db)?,
             devices,
-            rules: count("SELECT count(*) FROM rule")?,
-            resting_addresses: count("SELECT count(*) FROM resting_address")?,
+            rules: self
+                .db
+                .query_row("SELECT count(*) FROM rule", [], |row| row.get(0))?,
+            // An address whose rest has ended stays in the table until it is given out.
+            resting_addresses: self.db.query_row(
+                "SELECT count(*) FROM resting_address WHERE free_at > ?1",
+                [seconds(now)],
+                |row| row.get(0),
+            )?,
         })
     }
 
@@ -242,17 +283,24 @@ impl Store {
 
     /// To be called after a backup was put back. Devices refuse a version lower than the
     /// one they have, until the generation says that this is meant.
-    pub fn declare_restored(&mut self, now: SystemTime) -> Result<(), Error> {
+    ///
+    /// The admin token must change too. The one in the backup may have been replaced since,
+    /// perhaps because somebody had stolen it, and nothing here would tell.
+    pub fn declare_restored(
+        &mut self,
+        admin_token_hash: [u8; 32],
+        now: SystemTime,
+    ) -> Result<(), Error> {
         self.change(now, |tx| {
             let generation = Generation::random();
             tx.execute(
-                "UPDATE network SET generation = ?1",
-                [generation.to_string()],
+                "UPDATE network SET generation = ?1, admin_token_hash = ?2",
+                params![generation.to_string(), admin_token_hash],
             )?;
             let change = Change {
                 actor: Actor::Console,
                 action: "backup restored",
-                detail: format!("new generation {generation}"),
+                detail: format!("new generation {generation}, new admin token"),
                 for_devices: true,
             };
             Ok(((), Some(change)))

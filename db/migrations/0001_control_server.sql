@@ -93,3 +93,9 @@ BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
 CREATE TRIGGER audit_is_never_shortened
 BEFORE DELETE ON audit
 BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;
+
+-- INSERT OR REPLACE takes the old row away without asking the two triggers above.
+CREATE TRIGGER audit_is_never_replaced
+BEFORE INSERT ON audit
+WHEN NEW.id IN (SELECT id FROM audit)
+BEGIN SELECT RAISE(ABORT, 'the audit log is append-only'); END;

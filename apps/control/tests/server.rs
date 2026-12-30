@@ -194,6 +194,54 @@ async fn no_change_slips_between_two_questions() {
     assert_eq!(b.snapshot().await.rules.len(), 60);
 }
 
+/// The admin works through a long list, or a program does. Every device is woken by every
+/// change, and must not be told to be quiet just when the last change matters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_hundreds_of_changes_a_removal_is_still_heard_at_once() {
+    let server = TestServer::start("burst", "10.77.0.0/24");
+    let (laptop, mut desk) = (server.join("laptop").await, server.join("desk").await);
+    server.allow(&laptop, &desk, "ping").await;
+    let mut held = desk.snapshot().await.position();
+    let mut client = desk.client.clone();
+    let follow = tokio::spawn(async move {
+        let mut snapshots = 0;
+        loop {
+            match client.news(Some(held)).await {
+                Ok(News::Snapshot(news, _)) => {
+                    snapshots += 1;
+                    held = news.position();
+                    if news.peers.is_empty() {
+                        return (Instant::now(), snapshots);
+                    }
+                }
+                Ok(News::Nothing) => {}
+                other => panic!("after {snapshots} snapshots: {other:?}"),
+            }
+        }
+    });
+    let started = Instant::now();
+    let rule = |port| server.allow(&laptop, &desk, format!("udp/{port}").leak());
+    for ports in (1..=400).collect::<Vec<u16>>().chunks(4) {
+        let [a, b, c, d] = ports else { unreachable!() };
+        tokio::join!(rule(a), rule(b), rule(c), rule(d));
+    }
+    let page = format!("/v1/admin/devices/{}", laptop.id);
+    server.admin("DELETE", &page, Value::Null).await;
+    let removed = Instant::now();
+    let (heard, snapshots) = follow.await.unwrap();
+    let late = heard.saturating_duration_since(removed);
+    println!(
+        "401 changes in {:?}: {snapshots} snapshots, removal heard after {late:?}",
+        removed - started
+    );
+    assert!(late < Duration::from_secs(2), "{late:?}");
+    let most = (heard - started).as_millis() / 500 + 1;
+    assert!(
+        snapshots <= most,
+        "{snapshots} snapshots, expected {most} at most"
+    );
+}
+
 #[tokio::test]
 async fn requests_that_are_not_genuine_and_fresh_are_refused() {
     let server = TestServer::start("forged", "10.77.0.0/24");
@@ -333,7 +381,7 @@ async fn every_admin_page_needs_the_token() {
     // Replaced by a command next to the running server.
     let new = AdminToken::generate();
     meshnet_control::folder::Folder::new(&server.folder.0)
-        .open()
+        .open_beside()
         .unwrap()
         .replace_admin_token(new.hash(), std::time::SystemTime::now())
         .unwrap();
@@ -405,6 +453,7 @@ async fn approvals_at_the_same_time_and_a_full_network() {
 async fn nonsense_gets_a_polite_answer() {
     let server = TestServer::start("nonsense", "10.77.0.0/24");
     let too_long = "x".repeat(20_000);
+    let behind_a_gateway = r#"{"source":1,"destination":"192.168.10.50","service":"tcp"}"#;
     for (method, target, body, status) in [
         ("GET", "/", "", 404),
         ("GET", "/v1/admin/devices?state=lost", "", 400),
@@ -442,6 +491,7 @@ async fn nonsense_gets_a_polite_answer() {
             404,
         ),
         ("POST", "/v1/admin/rules", &too_long, 413),
+        ("POST", "/v1/admin/rules", behind_a_gateway, 400),
     ] {
         let body = Some(body).filter(|body| !body.is_empty());
         let authorization = format!("Bearer {}", server.token.expose());
@@ -458,6 +508,9 @@ async fn nonsense_gets_a_polite_answer() {
         if status != 200 {
             let error = answer.error().unwrap();
             assert!(!error.error.is_empty() && !error.message.is_empty());
+            // What a snapshot cannot carry yet is refused in plain words.
+            let names_gateway = error.message.contains("behind a gateway");
+            assert_eq!(names_gateway, body == Some(behind_a_gateway));
         }
     }
 }

@@ -1,8 +1,10 @@
 //! Joins the web server to the database.
 
 use std::{
+    collections::BTreeSet,
     error::Error,
     fmt::Display,
+    io::Write,
     sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant, SystemTime},
 };
@@ -14,7 +16,7 @@ use axum::{
     http::{StatusCode, request::Parts},
     response::{IntoResponse, Response},
 };
-use meshnet_control_domain::{ErrorAnswer, Identity};
+use meshnet_control_domain::{DeviceId, ErrorAnswer, Identity, snapshot::Device};
 use meshnet_storage::{self as storage, Refusal, Store};
 use serde::de::DeserializeOwned;
 use tokio::{
@@ -40,6 +42,8 @@ pub struct Server {
     /// Signs the snapshots.
     pub(crate) key: Identity,
     pub(crate) longest_wait: Duration,
+    /// Members that have a newer version than this database ever had.
+    ahead: Mutex<BTreeSet<DeviceId>>,
 }
 
 impl Server {
@@ -52,6 +56,7 @@ impl Server {
             key: store.server_key()?,
             store: Arc::new(AsyncMutex::new(store)),
             longest_wait,
+            ahead: Mutex::default(),
         }))
     }
 
@@ -100,10 +105,44 @@ impl Server {
         }
     }
 
+    /// `device` has proved who it is, and names a version that this server never gave out.
+    /// Said aloud once for each device.
+    pub(crate) fn went_back(&self, device: &Device, theirs: u64, ours: u64) -> Failure {
+        let is_new = self.lock_ahead().insert(device.id);
+        if is_new {
+            complain(&format!(
+                "WARNING: {} ({}) has version {theirs} of this network, but this database is only at {ours}.\n\
+                 Somebody has probably put an older backup back. Then devices that were removed since are\n\
+                 members again, and the others refuse to go back. Stop the server now, and run:\n  \
+                 meshnet-control restored <folder>",
+                device.name, device.id
+            ));
+        }
+        Failure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_went_back",
+            "this server has an older state than you. Keep yours, and ask again later. The admin has to act",
+        )
+    }
+
+    pub(crate) fn devices_ahead(&self) -> Vec<u64> {
+        self.lock_ahead().iter().map(|id| id.0).collect()
+    }
+
+    fn lock_ahead(&self) -> std::sync::MutexGuard<'_, BTreeSet<DeviceId>> {
+        self.ahead.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub(crate) fn guard(&self) -> std::sync::MutexGuard<'_, Guard> {
         // Every update is a single map operation, so the memory is always intact.
         self.guard.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// For the person who runs the server. Nobody may be reading it. `eprintln!` would panic
+/// then, and take the answer to somebody's request with it.
+fn complain(line: &str) {
+    let _ = writeln!(std::io::stderr(), "{line}");
 }
 
 /// Any answer that is not a success. Always JSON, always with a word for programs and a
@@ -142,7 +181,7 @@ impl Failure {
 
     /// The cause goes to our own log. It is nobody else's business.
     fn internal(cause: &dyn Error) -> Self {
-        eprintln!("internal error: {cause}");
+        complain(&format!("internal error: {cause}"));
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",

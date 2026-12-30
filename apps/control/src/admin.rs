@@ -13,6 +13,7 @@ use axum::{
 use meshnet_control_domain::{DeviceId, DeviceState, snapshot::Relay};
 use meshnet_storage::{AuditEntry, Device, Rule};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::server::{Body, Failure, Id, Params, Shared};
@@ -100,10 +101,15 @@ struct StatusAnswer {
     lease_seconds: u32,
     stun_server: Option<String>,
     relay: Option<Relay>,
+    /// Members with a newer version than this server knows. If there are any, an old backup
+    /// was put back and `restored` was forgotten.
+    devices_ahead: Vec<u64>,
 }
 
 async fn status(State(server): State<Shared>) -> Result<Json<StatusAnswer>, Failure> {
-    let overview = server.store(|store| store.overview()).await?;
+    let overview = server
+        .store(|store| store.overview(SystemTime::now()))
+        .await?;
     Ok(Json(StatusAnswer {
         network: overview.name.to_string(),
         prefix: overview.prefix.to_string(),
@@ -119,6 +125,7 @@ async fn status(State(server): State<Shared>) -> Result<Json<StatusAnswer>, Fail
         lease_seconds: overview.settings.lease_seconds,
         stun_server: overview.settings.stun_server.map(|a| a.to_string()),
         relay: overview.settings.relay,
+        devices_ahead: server.devices_ahead(),
     }))
 }
 
@@ -260,8 +267,19 @@ async fn rules(State(server): State<Shared>) -> Result<Json<Rules>, Failure> {
 #[serde(deny_unknown_fields)]
 struct NewRule {
     source: u64,
-    destination: u64,
+    destination: Value,
     service: String,
+}
+
+/// An agent's own config can also name a machine behind a gateway. A snapshot cannot carry
+/// that yet, so say it, instead of only "expected a number".
+fn device_number(destination: &Value) -> Result<DeviceId, Failure> {
+    destination.as_u64().map(DeviceId).ok_or_else(|| {
+        Failure::bad_request(
+            "destination must be the number of a device. This server does not know networks behind a \
+             gateway yet; rules about them are only possible in the agents' own config files",
+        )
+    })
 }
 
 async fn add_rule(
@@ -269,7 +287,7 @@ async fn add_rule(
     Body(new): Body<NewRule>,
 ) -> Result<Response, Failure> {
     let service = new.service.parse().map_err(Failure::bad_request)?;
-    let (source, destination) = (DeviceId(new.source), DeviceId(new.destination));
+    let (source, destination) = (DeviceId(new.source), device_number(&new.destination)?);
     let (rule, is_new) = server
         .store(move |store| store.add_rule(source, destination, service, SystemTime::now()))
         .await?;

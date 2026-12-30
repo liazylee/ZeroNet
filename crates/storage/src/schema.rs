@@ -18,6 +18,10 @@ pub(crate) fn prepare(db: &Connection) -> rusqlite::Result<()> {
     // The default in this mode is to let the last changes go in a power failure. A device
     // that was removed could come back that way.
     db.pragma_update(None, "synchronous", "FULL")?;
+    // On macOS the usual request leaves the data in the drive's own memory. These ask for
+    // more there, and mean nothing elsewhere.
+    db.pragma_update(None, "fullfsync", true)?;
+    db.pragma_update(None, "checkpoint_fullfsync", true)?;
     db.pragma_update(None, "foreign_keys", true)
 }
 
@@ -28,7 +32,7 @@ pub(crate) fn migrate<T>(
     then: impl FnOnce(&Transaction<'_>) -> Result<T, Error>,
 ) -> Result<T, Error> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let done: usize = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let done = steps_done(&tx)?;
     if done > migrations.len() {
         return Err(Error::NewerProgram);
     }
@@ -41,6 +45,11 @@ pub(crate) fn migrate<T>(
     let result = then(&tx)?;
     tx.commit()?;
     Ok(result)
+}
+
+/// How many migrations have run on this file.
+pub(crate) fn steps_done(db: &Connection) -> rusqlite::Result<usize> {
+    db.pragma_query_value(None, "user_version", |row| row.get(0))
 }
 
 #[cfg(test)]
@@ -67,6 +76,8 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(setting("synchronous"), 2.into(), "FULL");
+        assert_eq!(setting("fullfsync"), 1.into());
+        assert_eq!(setting("checkpoint_fullfsync"), 1.into());
         assert_eq!(setting("journal_mode"), "wal".to_owned().into());
         assert_eq!(setting("foreign_keys"), 1.into());
         drop(db);
