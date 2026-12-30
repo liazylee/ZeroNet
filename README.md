@@ -1,59 +1,91 @@
-# MeshNet 项目规划与技术调研
+# MeshNet
 
-**私有化虚拟组网与边缘设备远程接入**　|　PRD V1.0　|　方案 0.1　|　M0 待评审
+A self-hosted mesh VPN, written in Rust and built from the ground up to learn how the technology works.
 
-目标是让远程设备安全访问另一台计算机，或经现场网关访问未安装客户端的 IP 设备。常态优先直连，无法直连时走自建中继。管理员可审批、限权、撤销并查看实际生效结果。
+MeshNet aims to let remote computers reach each other as if they shared one private network. Devices connect directly when they can and fall back to a relay you run yourself when they cannot. Every packet is encrypted and checked against explicit access rules.
 
-**当前交付**　原始需求、16 份方案与管理文档、未来工程目录。预留工程目录仅含 Git 占位文件，尚未编写产品代码、初始化构建工程或执行网络实验。技术候选与时限建议均待评审。
+> **Status: work in progress.** The core libraries and the relay work and are tested, but there is **no usable VPN program yet**. The code has not had a security audit. Do not use it to protect anything real.
 
-> **Status: building.** MeshNet is a learning project. What is built and how it works: [docs/README.md](docs/README.md). The plan below (Chinese) describes what is designed but not built yet; where it says no code exists, that was true of planning-v0.1.
+## What is built
 
-## 从这里开始
+| Feature | What it does | State |
+|---|---|---|
+| [Encrypted tunnel](docs/features/01-encrypted-tunnel.md) | WireGuard tunnels to many peers, using [boringtun](https://github.com/cloudflare/boringtun) | Library; live demo on Linux |
+| [Finding a path](docs/features/02-finding-a-path.md) | STUN, UDP hole punching, and automatic fallback to a relay | Library and relay server; live demo on Linux with simulated routers |
+| [Addresses and access rules](docs/features/03-addresses-and-access.md) | Virtual address assignment, route conflict detection, default-deny firewall | Library |
+| [Engine](docs/features/04-engine.md) | Joins identity, access rules and tunnel, so no packet skips a check | Library, tested in memory |
+| Agent | The background program: virtual network card, engine and path finder together | In progress |
 
-- 想先看项目布局，读 [15 完整项目目录](docs/TODO/15-完整项目目录.md) 和 [02 系统架构与模块边界](docs/TODO/02-系统架构与模块边界.md)。
-- 想走一遍用户操作，读 [11 端到端业务流程](docs/TODO/11-端到端业务流程.md) 和 [06 子网网关与路由冲突](docs/TODO/06-子网网关与路由冲突.md)。
-- 想决定先做什么，读 [01 技术调研与选型](docs/TODO/01-技术调研与选型.md)、[14 决策风险与变更记录](docs/TODO/14-决策风险与变更记录.md) 和 [12 开发顺序与验证计划](docs/TODO/12-开发顺序与验证计划.md)。
+Planned: a control server, a web admin interface, subnet gateways for devices that cannot run a client, and installers. macOS is a target platform, but nothing has been run on it yet.
 
-## 评审重点
+## How it fits together
 
-1. 三端都必须支持网关与后台自启。第一轮重点验证 macOS 系统扩展和 Windows 现有 NAT 共存，Linux 用作对照。
-2. 管理员批准子网发布后，只有获得访问规则且本地无冲突的设备才能使用。验收同时核对网关是否真正拒绝未授权流量。
-3. 控制端断线时，离线使用上限决定撤销最坏延迟。A16 的具体时间和容量指标尚未确定。A21 已明确要求连续运行至少 72 小时。
+```text
+        Device A                                            Device B
+  +------------------+                                +------------------+
+  | virtual card     |                                | virtual card     |
+  |       |          |                                |       |          |
+  | engine           |                                | engine           |
+  |  rules + tunnel  |                                |  rules + tunnel  |
+  |       |          |                                |       |          |
+  | path finder      |======= direct (UDP) ===========| path finder      |
+  +-------+----------+                                +-------+----------+
+          |                +------------------+               |
+          +----------------|  relay  +  STUN  |---------------+
+             fallback      +------------------+    fallback
+```
 
-## 文档索引
+- **The receiver decides.** Each device checks incoming packets against its own copy of the rules, so a compromised sender cannot grant itself access.
+- **Identity is a key, not an address.** A device can change networks without changing who it is.
+- **The relay cannot read traffic.** It only forwards encrypted packets between pairs it has been told to allow. It can see which devices communicate.
 
-| 分组 | 文档 | 评审问题 |
-| --- | --- | --- |
-| 基线与架构 | [00 需求基线与范围](docs/TODO/00-需求基线与范围.md) | 哪些是 P0，哪些后置或排除 |
-| 基线与架构 | [01 技术调研与选型](docs/TODO/01-技术调研与选型.md) | 有哪些一手依据，候选方案如何比较 |
-| 基线与架构 | [02 系统架构与模块边界](docs/TODO/02-系统架构与模块边界.md) | 14 个部件落到哪个程序和共享库 |
-| 模块方案 | [03 身份授权与安全](docs/TODO/03-身份授权与安全.md) | 谁有权限，断控、过期和撤销怎么处理 |
-| 模块方案 | [04 虚拟网卡与隧道引擎](docs/TODO/04-虚拟网卡与隧道引擎.md) | 三端如何接收和送出 IP 包 |
-| 模块方案 | [05 节点发现与中继](docs/TODO/05-节点发现与中继.md) | 发现、直连、回退和回切怎样配合 |
-| 模块方案 | [06 子网网关与路由冲突](docs/TODO/06-子网网关与路由冲突.md) | 免改现场的回程如何工作，冲突何时阻断 |
-| 模块方案 | [07 控制服务与数据模型](docs/TODO/07-控制服务与数据模型.md) | 状态存在哪里，如何避免重号和审批冲突 |
-| 模块方案 | [08 接口与同步协议](docs/TODO/08-接口与同步协议.md) | 管理、设备、本地与中继如何交互 |
-| 模块方案 | [09 后台服务与管理入口](docs/TODO/09-后台服务与管理入口.md) | 后台状态、CLI 和六个管理页面如何对应 |
-| 模块方案 | [10 安装部署与运维](docs/TODO/10-安装部署与运维.md) | 如何安装、备份、升级、恢复和清理 |
-| 流程与管理 | [11 端到端业务流程](docs/TODO/11-端到端业务流程.md) | 入网、网关、恢复、撤权和退出如何走通 |
-| 流程与管理 | [12 开发顺序与验证计划](docs/TODO/12-开发顺序与验证计划.md) | 各阶段的先后顺序及交付证据是什么 |
-| 流程与管理 | [13 验收矩阵与交付清单](docs/TODO/13-验收矩阵与交付清单.md) | 如何核验 A01 至 A23 和 18 项未来交付物 |
-| 流程与管理 | [14 决策风险与变更记录](docs/TODO/14-决策风险与变更记录.md) | 哪些事项有明确依据，哪些还要确认 |
-| 流程与管理 | [15 完整项目目录](docs/TODO/15-完整项目目录.md) | 实际目录在哪里，各目录未来放什么 |
+## Getting started
 
-## 版本追踪
+You need a recent stable [Rust toolchain](https://rustup.rs/) with support for the 2024 edition.
 
-项目采用本地 Git 仓库，主分支为 main。标签 planning-v0.1 标记首版规划，后续按需求或决策分次提交。Markdown 为维护原件，HTML 为该版阅读快照。
+```sh
+git clone https://github.com/liazylee/ZeroNet.git
+cd ZeroNet
+cargo test --workspace
+```
 
-| 目的 | 在项目根目录执行 |
+See the engine allow and refuse packets between three simulated devices:
+
+```sh
+cargo run -p meshnet-engine --example decisions
+```
+
+Follow a laptop reaching one machine on a factory network:
+
+```sh
+cargo run -p meshnet-policy --example site_access
+```
+
+These examples run in memory and change nothing on your system. The live tunnel and hole-punching demos need Linux and root; each [feature page](docs/features/) gives the commands and expected output.
+
+## Project layout
+
+| Path | Contents |
 |---|---|
-| 查看当前改动 | `git status --short` |
-| 查看提交和标签 | `git log --oneline --decorate --graph --all` |
-| 对比首版规划与当前工作区的已跟踪文档 | `git diff planning-v0.1 -- README.md docs/` |
-| 追踪单份文档的修改 | `git log --follow -p -- docs/TODO/06-子网网关与路由冲突.md` |
+| `crates/tunnel` | Encrypted tunnel |
+| `crates/connectivity` | STUN, path probing, relay client |
+| `crates/ipam` | Address pool and route conflict detection |
+| `crates/policy` | Access rules and stateful firewall |
+| `crates/engine` | Applies identity and rules to every packet |
+| `apps/relay` | Relay and STUN server |
+| `apps/agent` | Background program (in progress) |
+| `docs/` | Feature guides and the original design |
+| `records/decisions/` | Options compared before building, and why one was chosen |
 
-## 基线与维护
+Directories holding only a `.gitkeep` are reserved for planned work.
 
-[原始 PRD V1.0](docs/source/PRD-v1.0.md) 与收到的附件逐字节一致。后续修改保留原件，先更新决策和需求追踪，再同步模块方案与验收矩阵。
+## Documentation
 
-原件 SHA-256　`c6a40b3e860bf60d995cf39e92b6bda4e7890eb46353fbd71226008d66ece774`
+- [Documentation index](docs/README.md): start here.
+- [Feature guides](docs/features/): how each part works, how to try it, and what is still unproven. No networking background needed.
+- [Decision records](records/decisions/): the alternatives considered.
+- [Original design](docs/TODO/) and [requirements](docs/source/PRD-v1.0.md), in Chinese. These describe the full plan, much of which is not built.
+
+## License
+
+No license has been chosen yet, so all rights are reserved by default.

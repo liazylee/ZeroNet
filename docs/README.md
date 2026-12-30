@@ -37,3 +37,7 @@ A feature is finished only when its page is, and its commands have been run as w
 Two traps found during research:
 - A simulated router must **drop** uninvited incoming packets in its `input` chain, or hole punching fails for a reason real routers don't have.
 - This kernel has no `netem`. Packet loss can be made with an nft rule (`numgen random mod 100 < 5 drop`); delay must be injected in our own test code.
+
+## The original plan
+
+The tag `planning-v0.1` marks the first version of the plan. `docs/source/PRD-v1.0.md` is a byte-for-byte copy of the PRD as received; its SHA-256 is `c6a40b3e860bf60d995cf39e92b6bda4e7890eb46353fbd71226008d66ece774`. Change the design in `docs/TODO/`, never the original.
