@@ -70,22 +70,27 @@ pub fn render(mesh: &Mesh, lans: &[Lan], guarded: &[&CardName]) -> String {
     for Lan { card: lan, prefix } in lans {
         let way = format!(r#"oifname "{lan}" ip saddr {network} ip daddr {prefix} counter"#);
         let _ = writeln!(accept, r#"        iifname "{card}" {way} accept"#);
-        // This would also hide somebody who only claims a virtual address, so the first rule
-        // below drops them. Testing `iifname` here instead needs kernel 5.5.
         let _ = writeln!(hide, "        {way} masquerade");
     }
     let mut guard = String::new();
     for lan in guarded {
         let _ = writeln!(guard, r#"        iifname "{lan}" counter drop"#);
     }
-    // The policy must be "accept": the chain sees all forwarded packets of this computer,
-    // not only ours. It runs before the usual ones (priority 0), so that its counters also
-    // show packets that another firewall drops afterwards.
+    // Virtual addresses come out of the mesh card, where the engine has checked them, or from
+    // this computer itself. Anybody else only claims to have one. This is decided first of
+    // all, so it protects what we forward, and also the programs on this computer.
+    //
+    // The policies must be "accept": the chains see all packets of this computer, not only
+    // ours. `forward` runs before the usual ones (priority 0), so that its counters also show
+    // packets that another firewall drops afterwards.
     format!(
         r#"{EMPTY}table ip meshnet {{
+    chain prerouting {{
+        type filter hook prerouting priority raw; policy accept;
+        iifname != {{ "{card}", "lo" }} ip saddr {network} counter drop
+    }}
     chain forward {{
         type filter hook forward priority filter - 5; policy accept;
-        iifname != "{card}" ip saddr {network} counter drop
 {accept}        oifname "{card}" ct state established,related counter accept
         iifname "{card}" counter drop
         oifname "{card}" counter drop
@@ -119,9 +124,12 @@ mod tests {
         let expected = r#"table ip meshnet
 delete table ip meshnet
 table ip meshnet {
+    chain prerouting {
+        type filter hook prerouting priority raw; policy accept;
+        iifname != { "meshnet0", "lo" } ip saddr 10.77.0.0/24 counter drop
+    }
     chain forward {
         type filter hook forward priority filter - 5; policy accept;
-        iifname != "meshnet0" ip saddr 10.77.0.0/24 counter drop
         iifname "meshnet0" oifname "eth0" ip saddr 10.77.0.0/24 ip daddr 192.168.10.0/24 counter accept
         iifname "meshnet0" oifname "eth1.7" ip saddr 10.77.0.0/24 ip daddr 172.16.5.8/32 counter accept
         oifname "meshnet0" ct state established,related counter accept
