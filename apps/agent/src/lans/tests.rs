@@ -9,6 +9,7 @@ use super::*;
 #[derive(Default)]
 struct State {
     networks: Vec<LocalNetwork>,
+    routes: BTreeSet<Prefix>,
     asked: Vec<String>,
     said: Vec<String>,
     fails: Option<&'static str>,
@@ -62,12 +63,20 @@ impl System for Fake {
         })
     }
 
+    fn own_routes(&mut self) -> io::Result<BTreeSet<Prefix>> {
+        Ok(self.with(|state| state.routes.clone()))
+    }
+
     fn add_route(&mut self, to: Prefix) -> io::Result<()> {
-        self.ask("add", to.to_string())
+        self.ask("add", to.to_string())?;
+        self.with(|state| state.routes.insert(to));
+        Ok(())
     }
 
     fn remove_route(&mut self, to: Prefix) -> io::Result<()> {
-        self.ask("remove", to.to_string())
+        self.ask("remove", to.to_string())?;
+        self.with(|state| state.routes.remove(&to));
+        Ok(())
     }
 
     fn exclude(&mut self, addresses: Vec<RangeInclusive<IpAddr>>) {
@@ -212,6 +221,30 @@ fn the_computers_own_network_goes_first_whenever_it_appears() {
         lookout.look().unwrap();
         assert_eq!(fake.asked()[1], "add 192.168.10.0/24");
     }
+}
+
+#[test]
+fn a_route_that_somebody_deletes_is_put_back() {
+    let fake = Fake::default();
+    fake.is_in(&[HOME]);
+    let mut lookout = lookout(&fake, config(&[], &[LAN]));
+    lookout.look().unwrap();
+    fake.asked();
+    fake.said();
+    fake.with(|state| state.routes.clear());
+    lookout.look().unwrap();
+    // Its addresses were excluded all the time.
+    assert_eq!(fake.asked(), ["add 192.168.10.0/24", "forward "]);
+    assert_eq!(
+        fake.said(),
+        ["192.168.10.0/24: another program had deleted the route. It is back"]
+    );
+    // One that is not wanted any more needs no removing.
+    fake.with(|state| state.routes.clear());
+    lookout.config = config(&[], &[]);
+    lookout.look().unwrap();
+    assert_eq!(fake.asked(), ["exclude 10.77.0.0", "forward "]);
+    assert_eq!(fake.said(), [""; 0]);
 }
 
 #[test]

@@ -27,7 +27,7 @@ use tokio::sync::oneshot;
 
 use crate::{
     card,
-    local_networks::{LocalNetwork, local_networks},
+    local_networks::{LocalNetwork, local_networks, routes_into},
 };
 
 pub const LOOK_EVERY: Duration = Duration::from_secs(5);
@@ -36,6 +36,8 @@ pub const LOOK_EVERY: Duration = Duration::from_secs(5);
 pub trait System: Send + 'static {
     /// Without those behind the virtual card.
     fn local_networks(&mut self) -> io::Result<Vec<LocalNetwork>>;
+    /// Everything that is sent into the virtual card at the moment.
+    fn own_routes(&mut self) -> io::Result<BTreeSet<Prefix>>;
     /// Sends packets for these addresses into the virtual card.
     fn add_route(&mut self, to: Prefix) -> io::Result<()>;
     fn remove_route(&mut self, to: Prefix) -> io::Result<()>;
@@ -150,14 +152,16 @@ impl<S: System, F: Fn(String)> Lookout<S, F> {
         let mut now = BTreeMap::new();
         let publishes = !self.config.device().publishes.is_empty();
         let others_publish = self.config.peers().iter().any(|p| !p.publishes.is_empty());
-        let networks = if publishes || others_publish {
-            self.system.local_networks()
+        let system = &mut self.system;
+        let seen = if publishes || others_publish || !self.routes.is_empty() {
+            let networks = system.local_networks();
+            networks.and_then(|networks| Ok((networks, system.own_routes()?)))
         } else {
-            Ok(Vec::new())
+            Ok((Vec::new(), BTreeSet::new()))
         };
-        let result = match networks {
-            Ok(networks) => {
-                self.look_at_routes(&networks, &mut now);
+        let result = match seen {
+            Ok((networks, own_routes)) => {
+                self.look_at_routes(&networks, &own_routes, &mut now);
                 self.look_at_forwarding(&networks, &mut now)
             }
             Err(error) => {
@@ -183,7 +187,12 @@ impl<S: System, F: Fn(String)> Lookout<S, F> {
         }
     }
 
-    fn look_at_routes(&mut self, networks: &[LocalNetwork], now: &mut BTreeMap<Topic, String>) {
+    fn look_at_routes(
+        &mut self,
+        networks: &[LocalNetwork],
+        own_routes: &BTreeSet<Prefix>,
+        now: &mut BTreeMap<Topic, String>,
+    ) {
         let me = self.config.device().id;
         let mut wanted = BTreeMap::new();
         for peer in self.config.peers() {
@@ -203,6 +212,11 @@ impl<S: System, F: Fn(String)> Lookout<S, F> {
             }
         }
 
+        let (there, deleted) = std::mem::take(&mut self.routes)
+            .into_iter()
+            .partition(|route| own_routes.contains(route));
+        self.routes = there;
+        let deleted: BTreeSet<_> = deleted;
         // Take away the route, and only then let encrypted packets go there.
         let system = &mut self.system;
         self.routes.retain(|&prefix| {
@@ -230,6 +244,11 @@ impl<S: System, F: Fn(String)> Lookout<S, F> {
             let line = match result {
                 Ok(()) => {
                     self.routes.insert(prefix);
+                    if deleted.contains(&prefix) {
+                        (self.say)(format!(
+                            "{prefix}: another program had deleted the route. It is back"
+                        ));
+                    }
                     format!("{prefix}: the way there is through {gateway}")
                 }
                 Err(error) => format!("{prefix}: cannot add the route: {error}"),
@@ -385,6 +404,10 @@ impl ThisComputer {
 impl System for ThisComputer {
     fn local_networks(&mut self) -> io::Result<Vec<LocalNetwork>> {
         local_networks(card::NAME)
+    }
+
+    fn own_routes(&mut self) -> io::Result<BTreeSet<Prefix>> {
+        routes_into(card::NAME)
     }
 
     fn add_route(&mut self, to: Prefix) -> io::Result<()> {
