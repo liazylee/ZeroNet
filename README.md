@@ -88,4 +88,4 @@ Directories holding only a `.gitkeep` are reserved for planned work.
 
 ## License
 
-No license has been chosen yet, so all rights are reserved by default.
+[MIT](LICENSE)
