@@ -452,12 +452,12 @@ impl System for ThisComputer {
 
 fn route(to: Prefix) -> Route {
     let net = to.net();
-    // If this computer joins a network with the same addresses, the system prefers the one
-    // with the lower number at once, and we take ours away at the next look.
-    const LAST_CHOICE: u32 = 5000;
     let route = Route::new(net.network().into(), net.prefix_len()).with_if_name(card::NAME.into());
+    // If this computer joins a network with the same addresses, the system prefers the one
+    // with the lower number at once, and we take ours away at the next look. macOS has no
+    // such number.
     #[cfg(any(target_os = "linux", windows))]
-    let route = route.with_metric(LAST_CHOICE);
+    let route = route.with_metric(5000);
     route
 }
 
