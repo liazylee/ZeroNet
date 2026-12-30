@@ -5,6 +5,7 @@ mod common;
 use std::time::Instant;
 
 use common::Device;
+use meshnet_connectivity::{ClientTls, Fingerprint};
 use meshnet_engine::{Config, ConfigError, Engine, KeyFileError};
 
 fn refusal(text: &str) -> String {
@@ -82,7 +83,9 @@ fn errors_name_the_entry() {
 fn a_relay_address_that_cannot_work_is_an_error() {
     let me = Device::new("me", 1).config_text(&[], &[]);
     let with_relay = |address: &str| {
-        format!("{me}[connection]\nrelay = {{ address = \"{address}\", name = \"r\" }}\n")
+        format!(
+            "{me}[connection]\nrelay = {{ address = \"{address}\", name = \"r\", tls = \"none\" }}\n"
+        )
     };
     for good in ["203.0.113.1:8080", "relay.example:8080", "[2001:db8::1]:1"] {
         with_relay(good).parse::<Config>().unwrap();
@@ -105,6 +108,48 @@ fn a_relay_address_that_cannot_work_is_an_error() {
     ] {
         assert_eq!(refusal(&with_relay(bad)), expected);
     }
+}
+
+/// Going without TLS must be somebody's decision. It never follows from a gap or a
+/// typing mistake.
+#[test]
+fn the_config_must_say_how_the_relay_is_protected() {
+    let me = Device::new("me", 1).config_text(&[], &[]);
+    let read = |tls: &str| {
+        format!("{me}[connection]\nrelay = {{ address = \"192.0.2.1:1\", name = \"r\"{tls} }}\n")
+            .parse::<Config>()
+            .map(|config| config.connection().relay.clone().unwrap().tls)
+            .map_err(|error| error.to_string())
+    };
+    let pin = Fingerprint::of(b"a certificate");
+    assert_eq!(
+        read(&format!(", tls = [\"{pin}\"]")),
+        Ok(ClientTls::Pinned(vec![pin]))
+    );
+    assert_eq!(read(", tls = \"none\""), Ok(ClientTls::None));
+    assert_eq!(read(", tls = \"public-ca\""), Ok(ClientTls::PublicCa));
+
+    let missing = read("").unwrap_err();
+    assert!(
+        missing.starts_with("line 9: the relay needs a `tls` entry"),
+        "{missing}"
+    );
+    assert!(missing.contains("tls = [\"sha256:...\"]"), "{missing}");
+    assert_eq!(
+        read(&format!(", tls = \"{pin}\"")),
+        Err(
+            "line 9: invalid value, expected [\"sha256:...\"] with the fingerprint that the \
+             server prints, \"public-ca\", or \"none\""
+                .into()
+        )
+    );
+    assert_eq!(
+        read(", tls = [\"sha256:12\"]"),
+        Err(
+            "line 9: a certificate's fingerprint is \"sha256:\" followed by 64 hexadecimal digits"
+                .into()
+        )
+    );
 }
 
 #[test]

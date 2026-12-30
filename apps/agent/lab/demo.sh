@@ -9,7 +9,8 @@
 #
 # usage: demo.sh          the main story, a cut and packet loss, side by side (about a minute)
 #        demo.sh outage   everything unreachable for two minutes (three to five minutes)
-#        demo.sh speed    throughput of a release build (about a minute)
+#        demo.sh speed    throughput of a release build, with and without TLS to the relay
+#                         (about a minute)
 #
 # Run as root in the lab. Everything it creates starts with "ag5" and is removed
 # at the end, also after Ctrl-C.
@@ -168,6 +169,7 @@ make_internet() { # make_internet NAME
 
     # Keys and configs, as a person would make them.
     local device
+    "$relay" new-certificate "$dir/relay-tls" >"$dir/relay-tls.entry" 2>/dev/null
     for device in laptop server guest; do
         "$agent" keygen "$dir/$device" >"$dir/$device.public" 2>/dev/null
     done
@@ -190,7 +192,7 @@ path_key_file = "path.key"
 [connection]
 listen = "0.0.0.0:41000"
 stun_server = "203.0.113.1:3478"
-relay = { address = "203.0.113.1:8080", name = "lab-relay" }
+relay = { address = "203.0.113.1:8080", name = "lab-relay", $(cat "$dir/relay-tls.entry") }
 EOF
 }
 peer() {
@@ -202,20 +204,22 @@ rule() { # rule WHOSE_CONFIG SOURCE SERVICE: SOURCE may use SERVICE on server
 }
 both_allow() { rule laptop laptop "$1"; rule server laptop "$1"; }
 
-start_relay() {
+start_relay() { # start_relay [--no-tls]
     local id_laptop id_server id_guest
     id_laptop=$(awk -F'"' '/path_id/ {print $2}' "$dir/laptop.public")
     id_server=$(awk -F'"' '/path_id/ {print $2}' "$dir/server.public")
     id_guest=$(awk -F'"' '/path_id/ {print $2}' "$dir/guest.public")
     # STUN gets one exact address, or it may answer from the wrong card.
-    in_ns net "$relay" --stun 203.0.113.1:3478 --name lab-relay \
+    local protection=(--tls "$dir/relay-tls")
+    [ $# = 0 ] || protection=("$1")
+    in_ns net "$relay" "${protection[@]}" --stun 203.0.113.1:3478 --name lab-relay \
         --allow "$id_laptop:$id_server" --allow "$id_guest:$id_server" >"$dir/relay.log" 2>&1 &
-    wait_for 5 '^relay' "$dir/relay.log"
+    wait_for 5 '^relay = ' "$dir/relay.log"
 }
 start_agents() {
     local device
     for device in "$@"; do
-        "$agent" check "$dir/$device/agent.toml" >/dev/null
+        "$agent" check "$dir/$device/agent.toml" >"$dir/check.log" 2>&1 || fail "the config of $device"
         in_ns "$device" "$agent" run "$dir/$device/agent.toml" >"$dir/$device.log" 2>&1 &
     done
     for device in "$@"; do wait_for 5 'ready:' "$dir/$device.log"; done
@@ -450,25 +454,51 @@ outage() {
     cat "$dir/laptop.log"
 }
 
+relay_cpu_ms() { # processor time used by the relay so far
+    local pid
+    for pid in $(ip netns pids "$net-net"); do
+        [ "$(cat "/proc/$pid/comm")" != meshnet-relay ] || awk '{print ($14 + $15) * 10}' "/proc/$pid/stat"
+    done
+}
+measure() { # measure NAME: both ways, and how busy that kept the relay
+    local cpu clock
+    cpu=$(relay_cpu_ms) clock=$(uptime_ms)
+    in_ns laptop iperf3 -c 10.77.0.3 -t 5 -O 1 >"$dir/up"
+    in_ns laptop iperf3 -c 10.77.0.3 -t 5 -O 1 -R >"$dir/down"
+    cpu=$((($(relay_cpu_ms) - cpu) * 100 / ($(uptime_ms) - clock)))
+    awk -v name="$1" -v cpu="$cpu" '/receiver/ {rate[FILENAME ~ /up$/] = $7 " " $8}
+        END {printf "%-18s laptop to server %s, server to laptop %s, relay busy %d%% of one core\n", name, rate[1], rate[0], cpu}' "$dir/up" "$dir/down"
+}
 speed() {
     make_internet speed
     both_allow tcp/5201
     direct is cut
-    start_relay
-    start_agents laptop server
     in_ns server iperf3 -s >/dev/null &
-    wait_for 10 'session ready' "$dir/laptop.log"
-    sleep 1
-    local path
-    for path in relay direct; do
-        if [ "$path" = direct ]; then
-            direct works
-            wait_for_direct
+    # By turns, so that whatever else this computer is doing hits both alike.
+    local way entry
+    for way in with without with without; do
+        if [ "$way" = with ]; then
+            entry=$(cat "$dir/relay-tls.entry")
+            start_relay
+        else
+            entry='tls = "none"'
+            start_relay --no-tls
         fi
-        in_ns laptop iperf3 -c 10.77.0.3 -t 10 -O 1 >"$dir/up"
-        in_ns laptop iperf3 -c 10.77.0.3 -t 10 -O 1 -R >"$dir/down"
-        awk -v path="$path" '/receiver/ {printf "%-6s  %-16s %s %s\n", path, FILENAME ~ /up$/ ? "laptop to server" : "server to laptop", $7, $8}' "$dir/up" "$dir/down"
+        sed -i "s/tls = .* }$/$entry }/" "$dir/laptop/agent.toml" "$dir/server/agent.toml"
+        start_agents laptop server
+        wait_for 10 'session ready' "$dir/laptop.log"
+        wait_for 10 'path is relay' "$dir/laptop.log"
+        measure "relay, $way TLS"
+        stop_agents laptop server >/dev/null
+        signal TERM meshnet-relay net
+        until [ -z "$(relay_cpu_ms)" ]; do sleep 0.05; done
     done
+    start_relay
+    sed -i "s/tls = .* }$/$(cat "$dir/relay-tls.entry") }/" "$dir/laptop/agent.toml" "$dir/server/agent.toml"
+    direct works
+    start_agents laptop server
+    wait_for_direct
+    measure direct
     stop_agents laptop server
 }
 

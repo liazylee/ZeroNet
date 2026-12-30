@@ -445,7 +445,7 @@ fn what_can_be_wrong_with_published_networks() {
             "[connection]: 192.168.10.10:3478 lies inside 192.168.10.0/24, which is reached through the tunnel, so it cannot be the way to build the tunnel",
         ),
         (
-            connection("relay = { address = \"192.168.10.10:80\", name = \"r\" }"),
+            connection("relay = { address = \"192.168.10.10:80\", name = \"r\", tls = \"none\" }"),
             "[connection]: 192.168.10.10:80 lies inside 192.168.10.0/24, which is reached through the tunnel, so it cannot be the way to build the tunnel",
         ),
         (

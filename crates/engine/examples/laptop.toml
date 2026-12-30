@@ -12,7 +12,8 @@ path_key_file = "path.key"            # secret: our postal address on the relay
 [connection]                          # for the agent program; the engine ignores it
 listen = "0.0.0.0:41000"              # local UDP port
 stun_server = "203.0.113.1:3478"      # tells us what our public address is
-relay = { address = "203.0.113.1:8080", name = "relay.example" }
+# The relay itself prints this line when it starts. "tls" is how we recognise it.
+relay = { address = "203.0.113.1:8080", name = "relay.example", tls = ["sha256:80fdbee8fdaafb5ed877aeb72720910ce411e50d63af59e355f82a2b07492b20"] }
 
 [[peers]]                             # one block for each other device
 name = "server"

@@ -36,7 +36,7 @@ You run the agent on `laptop`. `server` is already running, behind another route
 1. **Read everything first.** The config and the two secret keys are read and checked. A mistake ends the program before it has touched your system.
 2. **Open a UDP port**, for the encrypted traffic.
 3. **Create the virtual card** and give it the address `10.77.0.2`. The system also learns one new **route**: "packets for `10.77.0.0/24` go into this card". Only those. Your other traffic keeps its normal way out.
-4. **Look for the server.** The agent logs in to the relay. Both devices tell each other, through it, where they might be reached directly, and start testing those addresses. The log says `relay: connected`.
+4. **Look for the server.** The agent connects to the relay, checks that it is [the right one](08-relay-tls.md), and logs in. Both devices tell each other, through it, where they might be reached directly, and start testing those addresses. The log says `relay: connected`.
 5. **Shake hands.** Within two seconds, or as soon as there is a path, one side sends the first message of a **handshake**. Both prove who they are and agree on fresh keys: `server: encrypted session ready`.
 6. **You type `ping 10.77.0.3`.** The system looks at its routes and puts the packet into the virtual card. There is no cable behind that card. There is our reader task, which puts the packet in the queue.
 7. **The loop takes it.** The engine asks: whose address is this, and may we ping them? Yes, so it encrypts the packet for `server`, and the path finder sends it by the best way known at that moment. In the first seconds that is the relay.
@@ -76,7 +76,7 @@ One loop that owns the engine, and the tun-rs library for the card: compared in 
 - **Look at the file instead of asking the system to report changes.** Those reports differ per system, and many editors replace the file instead of changing it. Reading one small file twice a second costs nothing.
 - **Reading the card is a task of its own.** On Windows, interrupting a read halfway can lose a packet, and a loop that listens to five things at once interrupts constantly.
 - **The card hides behind two functions**, "receive" and "send". Tests put a fake card there, so the real loop is tested without administrator rights.
-- **Few log lines.** Path changes, reloads and counters. Never single packets, since anyone who sends us rubbish could then fill the disk. Counters are printed only when packets were dropped, and less and less often if that goes on.
+- **Few log lines.** Path changes, reloads and counters. Never single packets, since anyone who sends us rubbish could then fill the disk. Counters are printed only when packets were dropped, and less and less often if that goes on. Lines about the relay are [limited too](08-relay-tls.md#3-what-did-we-choose-and-what-did-we-reject).
 - **On Windows, `wintun.dll` is loaded only from the program's own folder.** A DLL runs with all our rights. Searching for it could find somebody else's.
 
 ### A trap we fell into
@@ -181,14 +181,15 @@ wsl -d MeshNetLab -u root -- bash apps/agent/lab/demo.sh speed
 
 **`outage`** stops everything, relay included, for two minutes. In two runs the first ping was answered 1.8 to 6.4 seconds after the internet came back, both with programs trying all the while and with nobody trying. In the second run a download that had been under way also finished intact, after a pause of 122 seconds. In the first, our copier had been told to give up after 120.
 
-**`speed`** measures a release build with `iperf3`, 10 seconds each way:
+**`speed`** measures a release build with `iperf3`, 5 seconds each way. From seven runs:
 
-| Path | Laptop to server | Server to laptop |
+| Path | Median | Lowest and highest |
 |---|---|---|
-| relay | 1.54 Gbit/s | 1.54 Gbit/s |
-| direct | 862 Mbit/s | 858 Mbit/s |
+| relay | 1.0 Gbit/s | 0.3 to 1.5 |
+| relay, without [TLS](08-relay-tls.md) | 1.4 Gbit/s | 0.5 to 1.8 |
+| direct | 840 Mbit/s | 660 to 920 |
 
-These are **lab numbers, not a promise**: a second run gave about 1.7 Gbit/s and 910 Mbit/s, on one fast computer (Intel i9-12900KS), where the "internet" is memory. On a real network the relay is a detour and shares its own connection. That direct is *slower* here surprised us. We have not measured why. Our guess: direct UDP costs one system call per packet, while the TCP connection to the relay can carry many packets in one.
+These are **lab numbers, not a promise**: one fast computer (Intel i9-12900KS), busy with other work too, where the "internet" is memory. On a real network the relay is a detour and shares its own connection. That direct is *slower* here surprised us. We have not measured why. Our guess: direct UDP costs one system call per packet, while the TCP connection to the relay can carry many packets in one.
 
 One longer run, 260 seconds at full speed on the direct path, moved 27 GB at about 900 Mbit/s. Session keys are replaced about every two minutes, and the speed did not dip when that happened.
 
@@ -202,7 +203,7 @@ cargo test -p meshnet-agent
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-agent /root/.cargo/bin/cargo test -p meshnet-agent
 ```
 
-Expect 8 passes on Windows and 7 on Linux; the extra one is about the missing `wintun.dll`.
+Expect 16 passes on Windows and 15 on Linux; the extra one is about the missing `wintun.dll`.
 
 ## 5. Two machines by hand
 
@@ -225,12 +226,20 @@ path_id = "3315bb82710aeeb7c7a0161416070f3ab751446baf802716f5df5610a6940d9d"
 **2. On the relay machine**, with its own address on the network card in place of `203.0.113.1`, and the two `path_id`s:
 
 ```bash
-./target/release/meshnet-relay --listen 0.0.0.0:8080 --stun 203.0.113.1:3478 --name my-relay --allow LAPTOP_PATH_ID:SERVER_PATH_ID
+./target/release/meshnet-relay --tls ~/meshnet-relay --listen 0.0.0.0:8080 --stun 203.0.113.1:3478 --name my-relay --allow LAPTOP_PATH_ID:SERVER_PATH_ID
+```
+
+The first time, this makes a certificate in `~/meshnet-relay`. It then prints the line that every device needs:
+
+```text
+relay "my-relay" on tcp 0.0.0.0:8080 with TLS, STUN on udp 203.0.113.1:3478
+the line for every device's config, below [connection]:
+relay = { address = "PUBLIC-ADDRESS-OF-THIS-COMPUTER:8080", name = "my-relay", tls = ["sha256:fd441a2b168ebf806d8bafb8a41048f9d1ac4fc68fce9dd17117efbd0c1081c8"] }
 ```
 
 Its firewall must let in TCP 8080 and UDP 3478.
 
-**3. On `laptop`**, write `~/meshnet/agent.toml`. Every field is explained in [the engine's page](04-engine.md#3-the-config-file). Paste the two lines that **server** printed under `[[peers]]`.
+**3. On `laptop`**, write `~/meshnet/agent.toml`. Every field is explained in [the engine's page](04-engine.md#3-the-config-file). Paste the two lines that **server** printed under `[[peers]]`, and the line that the **relay** printed under `[connection]`, with the relay's address.
 
 ```toml
 [device]
@@ -244,7 +253,7 @@ path_key_file = "path.key"
 [connection]
 listen = "0.0.0.0:41000"
 stun_server = "203.0.113.1:3478"
-relay = { address = "203.0.113.1:8080", name = "my-relay" }
+relay = { address = "203.0.113.1:8080", name = "my-relay", tls = ["sha256:..."] }
 
 [[peers]]
 name = "server"
@@ -272,7 +281,7 @@ sudo ./target/release/meshnet-agent run ~/meshnet/agent.toml
 
 | If you see | Then |
 |---|---|
-| `relay: still not connected` | The relay is not running, its firewall blocks TCP 8080, or its `--name` or `--allow` does not match |
+| `relay: still not connected` | The rest of the line says why. [All reasons](08-relay-tls.md#by-hand) |
 | `relay: connected`, but no `path is` line | The other agent is not running, or a key or `path_id` was copied wrongly |
 | `path is`, but no answer to ping | A missing rule: look at "refused by the rules" on both sides. Or the server's own firewall |
 | `cannot create the virtual card` | Not root, or another agent is running |
@@ -298,7 +307,7 @@ sudo ./target/release/meshnet-agent run ~/meshnet/agent.toml
 
 **What is not safe:**
 
-- **The relay connection has no TLS.** Your data stays encrypted by the tunnel, but anyone on the way sees which devices talk, when and how much, and can disturb the connection.
+- **Not everything is hidden.** The relay connection is protected by [TLS](08-relay-tls.md), but whoever is on the way sees that you use the relay, when and how much. Attempts to connect directly show the device's id.
 - **Whoever can edit the config decides everything.** Protect the file like a key.
 - **Secret keys lie unencrypted on disk.** On Linux only your own user can read them, and `check` and `run` warn if others can. On **Windows they get whatever permissions the folder has**; the program neither sets nor checks them.
 - **The agent runs as root the whole time**, although it needs that only to create the card.

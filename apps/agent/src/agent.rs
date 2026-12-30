@@ -36,6 +36,7 @@ use tokio::{
 use crate::{
     card::Card,
     config_file::Reload,
+    relay_log::RelayLog,
     report::{Losses, Totals},
 };
 
@@ -49,8 +50,6 @@ const REPORT_EVERY: Duration = Duration::from_secs(10);
 const REPORT_SELDOM: Duration = Duration::from_secs(10 * 60);
 /// A path that comes and goes may not cause a handshake each time.
 const RESTORE_GAP: Duration = Duration::from_secs(5);
-/// After this long without the relay, say so.
-const RELAY_PATIENCE: Duration = Duration::from_secs(10);
 
 /// Everything the loop works with. Dropping these undoes them.
 pub struct Parts<C> {
@@ -105,7 +104,7 @@ pub async fn run<C: Card>(
         engine,
         endpoint,
         peers: HashMap::new(),
-        relay: RelayView::new(),
+        relay: RelayLog::new(Instant::now()),
         losses: Losses::default(),
         queue_full,
         reported: Totals::default(),
@@ -171,7 +170,7 @@ struct Agent<C, S> {
     engine: Engine,
     endpoint: Endpoint,
     peers: HashMap<PeerId, PeerView>,
-    relay: RelayView,
+    relay: RelayLog,
     losses: Losses,
     /// Counted by the reader task.
     queue_full: Arc<AtomicU64>,
@@ -192,22 +191,6 @@ struct PeerView {
     restored: bool,
     tell_engine_after: Instant,
     had_session: bool,
-}
-
-struct RelayView {
-    connected: bool,
-    since: Instant,
-    warned: bool,
-}
-
-impl RelayView {
-    fn new() -> Self {
-        Self {
-            connected: false,
-            since: Instant::now(),
-            warned: false,
-        }
-    }
 }
 
 impl<C: Card, S: Fn(String)> Agent<C, S> {
@@ -292,28 +275,13 @@ impl<C: Card, S: Fn(String)> Agent<C, S> {
         let Some(peer) = self.peers.values().next() else {
             return; // The path finder only tells us about the relay through a peer.
         };
+        let Some(relay) = &self.engine.config().connection().relay else {
+            return;
+        };
         let connected = peer.status.borrow().relay_connected;
-        if connected != self.relay.connected {
-            self.relay = RelayView {
-                connected,
-                ..RelayView::new()
-            };
-            let state = if connected {
-                "connected"
-            } else {
-                "connection lost, trying again"
-            };
-            (self.say)(format!("relay: {state}"));
-        } else if let Some(relay) = &self.engine.config().connection().relay
-            && !connected
-            && !self.relay.warned
-            && now - self.relay.since >= RELAY_PATIENCE
-        {
-            self.relay.warned = true;
-            (self.say)(format!(
-                "relay: still not connected to {}. Is it running, is its name {:?}, and does it allow this device?",
-                relay.address, relay.name
-            ));
+        let problem = self.endpoint.relay_problem();
+        if let Some(line) = self.relay.look(now, &relay.address, connected, problem) {
+            (self.say)(format!("relay: {line}"));
         }
     }
 

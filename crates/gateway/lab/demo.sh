@@ -160,6 +160,7 @@ make_internet() { # make_internet NAME
     for device in laptop tablet guest gateway; do
         "$agent" keygen "$dir/$device" >"$dir/$device.public" 2>/dev/null
     done
+    "$relay" new-certificate "$dir/relay-tls" >"$dir/relay.entry" 2>/dev/null
     write_config gateway 10 10 'publishes = ["192.168.10.0/24"]'
     { peer laptop 1 2; peer tablet 2 3; peer guest 3 4
       rule laptop 192.168.10.50 tcp/8000
@@ -198,7 +199,7 @@ ${4:-}
 [connection]
 listen = "0.0.0.0:41000"
 stun_server = "203.0.113.1:3478"
-relay = { address = "203.0.113.1:8080", name = "lab-relay" }
+relay = { address = "203.0.113.1:8080", name = "lab-relay", $(cat "$dir/relay.entry") }
 CONFIG
 }
 peer() { # peer NAME ID LAST_NUMBER_OF_ADDRESS [MORE]
@@ -227,8 +228,8 @@ start_relay() {
         allow+=(--allow "$id:$gateway")
     done
     # STUN gets one exact address, or it may answer from the wrong card.
-    in_ns net "$relay" --stun 203.0.113.1:3478 --name lab-relay "${allow[@]}" >"$dir/relay.log" 2>&1 &
-    hears 5 relay '^relay'
+    in_ns net "$relay" --tls "$dir/relay-tls" --stun 203.0.113.1:3478 --name lab-relay "${allow[@]}" >"$dir/relay.log" 2>&1 &
+    hears 5 relay '^relay = '
 }
 start_agents() {
     local device

@@ -10,7 +10,7 @@ use std::{
     str::FromStr,
 };
 
-use meshnet_connectivity::PeerId;
+use meshnet_connectivity::{ClientTls, PeerId};
 use meshnet_policy::{Destination, DeviceId, Prefix, PrefixError, Service, ServiceError};
 use meshnet_tunnel::PublicKey;
 use serde::Deserialize;
@@ -51,12 +51,13 @@ pub struct Connection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawRelay")]
 pub struct Relay {
     /// `host:port`
     pub address: String,
     /// The name the relay knows itself by.
     pub name: String,
+    pub tls: ClientTls,
 }
 
 /// One other device. These fields together are its identity.
@@ -184,6 +185,31 @@ struct RawDevice {
     path_key_file: PathBuf,
     #[serde(default)]
     publishes: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRelay {
+    address: String,
+    name: String,
+    tls: Option<ClientTls>,
+}
+
+impl TryFrom<RawRelay> for Relay {
+    type Error = &'static str;
+
+    /// Going without TLS must be written down. It never follows from saying nothing.
+    fn try_from(raw: RawRelay) -> Result<Self, Self::Error> {
+        Ok(Self {
+            address: raw.address,
+            name: raw.name,
+            tls: raw.tls.ok_or(
+                "the relay needs a `tls` entry. Copy it from the line that the relay prints when it \
+                 starts: tls = [\"sha256:...\"]. Or write tls = \"public-ca\" if it has a \
+                 certificate from a public authority, or tls = \"none\" to go without protection",
+            )?,
+        })
+    }
 }
 
 #[derive(Deserialize)]
