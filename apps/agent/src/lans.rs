@@ -1,0 +1,435 @@
+//! LANs behind gateways: the routes to those of others, and the way into our own.
+//!
+//! This has a thread of its own, because asking the system can take a while and the loop
+//! that carries packets must not wait. The loop hands over each new config *after* the
+//! engine has it. So access is taken away there first, and what happens here only decides
+//! whether permitted packets find their way.
+//!
+//! Every few seconds everything is compared with the networks this computer is in at that
+//! moment. A laptop changes its Wi-Fi, a cable is pulled, another program changes rules.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    net::IpAddr,
+    ops::RangeInclusive,
+    sync::mpsc::{self, RecvTimeoutError},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+use meshnet_connectivity::Excluder;
+use meshnet_engine::{Config, DeviceId, Prefix};
+use meshnet_gateway::{Gateway, Lan, Mesh, Places, Report, SystemNft};
+use meshnet_ipam::{Claim, NetworkId, User, conflicts};
+use route_manager::{Route, RouteManager};
+use tokio::sync::oneshot;
+
+use crate::{
+    card,
+    local_networks::{LocalNetwork, local_networks},
+};
+
+pub const LOOK_EVERY: Duration = Duration::from_secs(5);
+
+/// The operating system, small enough to fake in a test.
+pub trait System: Send + 'static {
+    /// Without those behind the virtual card.
+    fn local_networks(&mut self) -> io::Result<Vec<LocalNetwork>>;
+    /// Sends packets for these addresses into the virtual card.
+    fn add_route(&mut self, to: Prefix) -> io::Result<()>;
+    fn remove_route(&mut self, to: Prefix) -> io::Result<()>;
+    /// Encrypted packets never go to these addresses. In force when this returns.
+    fn exclude(&mut self, addresses: Vec<RangeInclusive<IpAddr>>);
+    /// Passes packets on between the virtual card and exactly these LANs.
+    fn forward(&mut self, lans: &[Lan]) -> Result<Report, String>;
+    /// Puts everything back that `forward` changed.
+    fn stop(&mut self) -> Result<(), String>;
+}
+
+/// A running thread. Dropping this ends it too, but does not wait for it.
+pub struct Lans {
+    orders: mpsc::Sender<Order>,
+    thread: JoinHandle<()>,
+}
+
+enum Order {
+    Use(Box<Config>),
+    Stop,
+}
+
+/// Returns after the first look. It is an error if this device publishes something and
+/// cannot forward at all; a LAN that is not there right now is not.
+pub async fn start<S: System>(
+    system: S,
+    config: Config,
+    every: Duration,
+    say: impl Fn(String) + Send + 'static,
+) -> Result<Lans, String> {
+    let (orders, queue) = mpsc::channel();
+    let (ready, first_look) = oneshot::channel();
+    let work = move || {
+        let mut lookout = Lookout {
+            system,
+            say,
+            config,
+            routes: BTreeSet::new(),
+            excluded: BTreeSet::new(),
+            said: BTreeMap::new(),
+        };
+        let first = lookout.look();
+        if first.is_err() {
+            lookout.stop();
+            let _ = ready.send(first);
+            return;
+        }
+        let _ = ready.send(first);
+        loop {
+            match queue.recv_timeout(every) {
+                Ok(Order::Use(config)) => lookout.config = *config,
+                Err(RecvTimeoutError::Timeout) => {}
+                Ok(Order::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+            }
+            // An error has been said, and the next look tries again.
+            let _ = lookout.look();
+        }
+        lookout.stop();
+    };
+    let thread = thread::Builder::new()
+        .name("lans".into())
+        .spawn(work)
+        .map_err(|error| error.to_string())?;
+    first_look
+        .await
+        .map_err(|_| "the thread for LANs ended unexpectedly")??;
+    Ok(Lans { orders, thread })
+}
+
+impl Lans {
+    /// Call this once the engine uses `config`.
+    pub fn config_changed(&self) -> impl Fn(&Config) + Send + 'static {
+        let orders = self.orders.clone();
+        // If the thread is gone, there is nothing left to tell.
+        move |config| drop(orders.send(Order::Use(Box::new(config.clone()))))
+    }
+
+    /// Call this after the virtual card is gone, so that the rules guard what is forwarded
+    /// until the last moment. The routes left with the card.
+    pub async fn stop(self) {
+        let _ = self.orders.send(Order::Stop);
+        let _ = tokio::task::spawn_blocking(move || self.thread.join()).await;
+    }
+}
+
+/// What a line of the log is about. Each is said again only when it changes.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Topic {
+    Networks,
+    Route(Prefix),
+    Published(Prefix),
+    Forwarding,
+    OtherFirewalls,
+}
+
+struct Lookout<S, F> {
+    system: S,
+    say: F,
+    config: Config,
+    /// Installed by us.
+    routes: BTreeSet<Prefix>,
+    /// Told to the path finder, besides the virtual network.
+    excluded: BTreeSet<Prefix>,
+    said: BTreeMap<Topic, String>,
+}
+
+impl<S: System, F: Fn(String)> Lookout<S, F> {
+    fn look(&mut self) -> Result<(), String> {
+        let mut now = BTreeMap::new();
+        let publishes = !self.config.device().publishes.is_empty();
+        let others_publish = self.config.peers().iter().any(|p| !p.publishes.is_empty());
+        let networks = if publishes || others_publish {
+            self.system.local_networks()
+        } else {
+            Ok(Vec::new())
+        };
+        let result = match networks {
+            Ok(networks) => {
+                self.look_at_routes(&networks, &mut now);
+                self.look_at_forwarding(&networks, &mut now)
+            }
+            Err(error) => {
+                // Everything stays as it is until we know more.
+                now = self.said.clone();
+                let line = format!("cannot find out which networks this computer is in: {error}");
+                now.insert(Topic::Networks, line);
+                Ok(())
+            }
+        };
+        for (topic, line) in &now {
+            if self.said.get(topic) != Some(line) {
+                (self.say)(line.clone());
+            }
+        }
+        self.said = now;
+        result
+    }
+
+    fn stop(&mut self) {
+        if let Err(error) = self.system.stop() {
+            (self.say)(format!("could not put forwarding back as it was: {error}"));
+        }
+    }
+
+    fn look_at_routes(&mut self, networks: &[LocalNetwork], now: &mut BTreeMap<Topic, String>) {
+        let me = self.config.device().id;
+        let mut wanted = BTreeMap::new();
+        for peer in self.config.peers() {
+            for &prefix in &peer.publishes {
+                match clash(prefix, peer.id, me, networks) {
+                    None => {
+                        wanted.insert(prefix, &peer.name);
+                    }
+                    Some(own) => {
+                        let line = format!(
+                            "{prefix}: not reachable through {}, because this computer is itself in {own}. Its own network goes first",
+                            peer.name
+                        );
+                        now.insert(Topic::Route(prefix), line);
+                    }
+                }
+            }
+        }
+
+        // Take away the route, and only then let encrypted packets go there.
+        let system = &mut self.system;
+        self.routes.retain(|&prefix| {
+            wanted.contains_key(&prefix)
+                || system.remove_route(prefix).is_err_and(|error| {
+                    let line = format!("{prefix}: cannot remove the route: {error}");
+                    now.insert(Topic::Route(prefix), line);
+                    true
+                })
+        });
+        // The other way round for new ones, or the tunnel would run inside itself.
+        let excluded: BTreeSet<_> = wanted.keys().chain(&self.routes).copied().collect();
+        if excluded != self.excluded {
+            let network = [self.config.device().network];
+            let ranges = network.iter().chain(&excluded).copied().map(range);
+            system.exclude(ranges.collect());
+            self.excluded = excluded;
+        }
+        for (prefix, gateway) in wanted {
+            let result = if self.routes.contains(&prefix) {
+                Ok(())
+            } else {
+                system.add_route(prefix)
+            };
+            let line = match result {
+                Ok(()) => {
+                    self.routes.insert(prefix);
+                    format!("{prefix}: the way there is through {gateway}")
+                }
+                Err(error) => format!("{prefix}: cannot add the route: {error}"),
+            };
+            now.insert(Topic::Route(prefix), line);
+        }
+    }
+
+    fn look_at_forwarding(
+        &mut self,
+        networks: &[LocalNetwork],
+        now: &mut BTreeMap<Topic, String>,
+    ) -> Result<(), String> {
+        let mut lans = Vec::new();
+        for (prefix, way) in ways(&self.config, networks) {
+            let line = match way {
+                Ok(way) => {
+                    let cards: Vec<_> = way.iter().map(|lan| lan.card.to_string()).collect();
+                    lans.extend(way);
+                    format!("{prefix}: published, on the card {}", cards.join(" and "))
+                }
+                Err(why) => format!("{prefix}: NOT published: {why}"),
+            };
+            now.insert(Topic::Published(prefix), line);
+        }
+        let report = match self.system.forward(&lans) {
+            Ok(report) => report,
+            Err(error) => {
+                now.insert(Topic::Forwarding, format!("cannot forward: {error}"));
+                return Err(error);
+            }
+        };
+        if report.restored {
+            (self.say)("another program had removed the forwarding rules. They are back".into());
+        }
+        let mesh = card::NAME.parse().expect("an ordinary name");
+        let line = match report.blockers {
+            Ok(blockers) if blockers.is_empty() => {
+                if !lans.is_empty() && self.said.contains_key(&Topic::OtherFirewalls) {
+                    (self.say)("no other firewall stops what we forward any more".into());
+                }
+                return Ok(());
+            }
+            Ok(blockers) => {
+                let describe = |blocker: &meshnet_gateway::Blocker| {
+                    let commands = blocker.fix(&mesh, &lans).join("\n    ");
+                    format!(
+                        "{blocker} drops everything we forward. To let it through, run as root:\n    {commands}"
+                    )
+                };
+                let all: Vec<_> = blockers.iter().map(describe).collect();
+                all.join("\n")
+            }
+            Err(error) => format!("cannot tell whether other firewalls block us: {error}"),
+        };
+        now.insert(Topic::OtherFirewalls, line);
+        Ok(())
+    }
+}
+
+const NETWORK: NetworkId = NetworkId(1);
+
+/// The own network that a route to `prefix` behind `gateway` would hide.
+fn clash(
+    prefix: Prefix,
+    gateway: DeviceId,
+    me: DeviceId,
+    networks: &[LocalNetwork],
+) -> Option<Prefix> {
+    let user = User::PublishedRoute {
+        network: NETWORK,
+        gateway,
+    };
+    let own: Vec<_> = networks
+        .iter()
+        .map(|network| Claim {
+            prefix: network.prefix,
+            user: User::LocalLan(me),
+        })
+        .collect();
+    let found = conflicts(&Claim { prefix, user }, &own);
+    found.first().map(|conflict| conflict.existing.prefix)
+}
+
+/// The cards that lead to each network this device publishes, or why there is none.
+pub fn ways(config: &Config, networks: &[LocalNetwork]) -> Vec<(Prefix, Result<Vec<Lan>, String>)> {
+    let me = config.device().id;
+    // Behind a router of ours it would be somebody else's network.
+    let attached: Vec<_> = networks.iter().filter(|n| n.attached).cloned().collect();
+    let way = |prefix: Prefix| {
+        let cards: BTreeSet<_> = attached
+            .iter()
+            .filter(|network| network.prefix.net().contains(&prefix.net()))
+            .filter_map(|network| network.interface.as_deref())
+            .collect();
+        if cards.is_empty() {
+            return Err(match clash(prefix, me, me, &attached) {
+                Some(lan) => format!(
+                    "this computer is only in {lan}. A gateway can publish its own network or a part of it, not more"
+                ),
+                None => "this computer is not in that network right now".into(),
+            });
+        }
+        cards
+            .into_iter()
+            .map(|card| {
+                let card = card.parse().map_err(|error| format!("{error}"))?;
+                Ok(Lan { card, prefix })
+            })
+            .collect()
+    };
+    let publishes = &config.device().publishes;
+    publishes.iter().map(|&p| (p, way(p))).collect()
+}
+
+/// From the first to the last address.
+pub fn range(prefix: Prefix) -> RangeInclusive<IpAddr> {
+    let net = prefix.net();
+    net.network().into()..=net.broadcast().into()
+}
+
+/// The computer this program runs on.
+pub struct ThisComputer {
+    excluder: Excluder,
+    gateway: Option<Gateway<SystemNft>>,
+}
+
+impl ThisComputer {
+    /// Puts back what a killed agent left behind. Create the virtual card first: that
+    /// fails if another agent is running, and then nothing must be put back.
+    pub fn new(
+        config: &Config,
+        excluder: Excluder,
+        say: impl Fn(String),
+    ) -> Result<Self, meshnet_gateway::Error> {
+        let mut gateway = None;
+        if cfg!(target_os = "linux") {
+            let mesh = Mesh {
+                card: card::NAME.parse().expect("an ordinary name"),
+                network: config.device().network,
+            };
+            let (opened, leftovers) = Gateway::open(SystemNft, Places::system(), mesh)?;
+            if leftovers {
+                say("the last run was killed. What it had changed is put back".into());
+            }
+            gateway = Some(opened);
+        }
+        Ok(Self { excluder, gateway })
+    }
+}
+
+impl System for ThisComputer {
+    fn local_networks(&mut self) -> io::Result<Vec<LocalNetwork>> {
+        local_networks(card::NAME)
+    }
+
+    fn add_route(&mut self, to: Prefix) -> io::Result<()> {
+        RouteManager::new()?.add(&route(to))
+    }
+
+    fn remove_route(&mut self, to: Prefix) -> io::Result<()> {
+        // What the systems say when there is no such route.
+        const GONE: i32 = if cfg!(windows) { 1168 } else { 3 };
+        match RouteManager::new()?.delete(&route(to)) {
+            Err(error) if error.raw_os_error() == Some(GONE) => Ok(()),
+            result => result,
+        }
+    }
+
+    fn exclude(&mut self, addresses: Vec<RangeInclusive<IpAddr>>) {
+        // An error means that the path finder has stopped, and we are about to.
+        let _ = self.excluder.set(addresses);
+    }
+
+    fn forward(&mut self, lans: &[Lan]) -> Result<Report, String> {
+        match &mut self.gateway {
+            Some(gateway) => gateway.publish(lans).map_err(|error| error.to_string()),
+            None if lans.is_empty() => Ok(Report {
+                restored: false,
+                blockers: Ok(Vec::new()),
+            }),
+            None => Err("a gateway needs Linux so far. Remove `publishes` from [device]".into()),
+        }
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        match &mut self.gateway {
+            Some(gateway) => gateway.withdraw().map_err(|error| error.to_string()),
+            None => Ok(()),
+        }
+    }
+}
+
+fn route(to: Prefix) -> Route {
+    let net = to.net();
+    // If this computer joins a network with the same addresses, the system prefers the one
+    // with the lower number at once, and we take ours away at the next look.
+    const LAST_CHOICE: u32 = 5000;
+    let route = Route::new(net.network().into(), net.prefix_len()).with_if_name(card::NAME.into());
+    #[cfg(any(target_os = "linux", windows))]
+    let route = route.with_metric(LAST_CHOICE);
+    route
+}
+
+#[cfg(test)]
+mod tests;

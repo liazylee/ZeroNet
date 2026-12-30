@@ -1,0 +1,337 @@
+//! A pretend computer, which writes down what is asked of it, in order.
+
+use std::sync::{Arc, Mutex};
+
+use meshnet_gateway::{Blocker, foreign::Owner};
+
+use super::*;
+
+#[derive(Default)]
+struct State {
+    networks: Vec<LocalNetwork>,
+    asked: Vec<String>,
+    said: Vec<String>,
+    fails: Option<&'static str>,
+    blockers: Vec<Blocker>,
+}
+
+#[derive(Clone, Default)]
+struct Fake(Arc<Mutex<State>>);
+
+impl Fake {
+    fn with<T>(&self, change: impl FnOnce(&mut State) -> T) -> T {
+        change(&mut self.0.lock().unwrap())
+    }
+
+    fn ask(&self, what: &str, detail: String) -> io::Result<()> {
+        self.with(|state| {
+            state.asked.push(format!("{what} {detail}"));
+            match state.fails {
+                Some(fails) if fails == what => Err(io::Error::other("no")),
+                _ => Ok(()),
+            }
+        })
+    }
+
+    /// Since the last call.
+    fn asked(&self) -> Vec<String> {
+        self.with(|state| std::mem::take(&mut state.asked))
+    }
+
+    fn said(&self) -> Vec<String> {
+        self.with(|state| std::mem::take(&mut state.said))
+    }
+
+    fn is_in(&self, networks: &[(&str, &str, bool)]) {
+        let networks = networks
+            .iter()
+            .map(|(prefix, card, attached)| LocalNetwork {
+                prefix: prefix.parse().unwrap(),
+                interface: Some((*card).into()),
+                attached: *attached,
+            });
+        self.with(|state| state.networks = networks.collect());
+    }
+}
+
+impl System for Fake {
+    fn local_networks(&mut self) -> io::Result<Vec<LocalNetwork>> {
+        self.with(|state| match state.fails {
+            Some("networks") => Err(io::Error::other("no")),
+            _ => Ok(state.networks.clone()),
+        })
+    }
+
+    fn add_route(&mut self, to: Prefix) -> io::Result<()> {
+        self.ask("add", to.to_string())
+    }
+
+    fn remove_route(&mut self, to: Prefix) -> io::Result<()> {
+        self.ask("remove", to.to_string())
+    }
+
+    fn exclude(&mut self, addresses: Vec<RangeInclusive<IpAddr>>) {
+        let first = addresses.iter().map(|range| range.start().to_string());
+        let _ = self.ask("exclude", first.collect::<Vec<_>>().join(" "));
+    }
+
+    fn forward(&mut self, lans: &[Lan]) -> Result<Report, String> {
+        let lans: Vec<_> = lans
+            .iter()
+            .map(|lan| format!("{} on {}", lan.prefix, lan.card))
+            .collect();
+        self.ask("forward", lans.join(", "))
+            .map_err(|error| error.to_string())?;
+        Ok(Report {
+            restored: false,
+            blockers: Ok(self.with(|state| state.blockers.clone())),
+        })
+    }
+
+    fn stop(&mut self) -> Result<(), String> {
+        self.ask("stop", String::new())
+            .map_err(|error| error.to_string())
+    }
+}
+
+/// `own` is published by this device, `theirs` by its peer "gate".
+fn config(own: &[&str], theirs: &[&str]) -> Config {
+    let key = "3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08=";
+    let id = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394";
+    format!(
+        "[device]\nname = \"me\"\nid = 1\naddress = \"10.77.0.2\"\nnetwork = \"10.77.0.0/24\"\n\
+         tunnel_key_file = \"a\"\npath_key_file = \"b\"\npublishes = {own:?}\n\
+         [[peers]]\nname = \"gate\"\nid = 2\naddress = \"10.77.0.3\"\ntunnel_key = \"{key}\"\n\
+         path_id = \"{id}\"\npublishes = {theirs:?}\n"
+    )
+    .parse()
+    .unwrap()
+}
+
+fn lookout(fake: &Fake, config: Config) -> Lookout<Fake, impl Fn(String) + use<>> {
+    let listener = fake.clone();
+    Lookout {
+        system: fake.clone(),
+        say: move |line| listener.with(|state| state.said.push(line)),
+        config,
+        routes: BTreeSet::new(),
+        excluded: BTreeSet::new(),
+        said: BTreeMap::new(),
+    }
+}
+
+const LAN: &str = "192.168.10.0/24";
+const HOME: (&str, &str, bool) = ("192.168.1.0/24", "wlan0", true);
+
+/// A route into the tunnel must never exist while encrypted packets may still use it.
+#[test]
+fn addresses_are_excluded_before_the_route_exists_and_until_it_is_gone() {
+    let fake = Fake::default();
+    fake.is_in(&[HOME]);
+    let mut lookout = lookout(&fake, config(&[], &[LAN]));
+    lookout.look().unwrap();
+    assert_eq!(
+        fake.asked(),
+        [
+            "exclude 10.77.0.0 192.168.10.0",
+            "add 192.168.10.0/24",
+            "forward "
+        ]
+    );
+    assert_eq!(
+        fake.said(),
+        ["192.168.10.0/24: the way there is through gate"]
+    );
+    lookout.look().unwrap();
+    assert_eq!(fake.asked(), ["forward "], "nothing twice");
+
+    lookout.config = config(&[], &["192.168.11.0/24"]);
+    lookout.look().unwrap();
+    assert_eq!(
+        fake.asked(),
+        [
+            "remove 192.168.10.0/24",
+            "exclude 10.77.0.0 192.168.11.0",
+            "add 192.168.11.0/24",
+            "forward "
+        ]
+    );
+
+    // While the old route is stuck, its addresses stay excluded.
+    fake.with(|state| state.fails = Some("remove"));
+    lookout.config = config(&[], &[]);
+    lookout.look().unwrap();
+    assert_eq!(fake.asked(), ["remove 192.168.11.0/24", "forward "]);
+    fake.with(|state| state.fails = None);
+    lookout.look().unwrap();
+    assert_eq!(
+        fake.asked(),
+        ["remove 192.168.11.0/24", "exclude 10.77.0.0", "forward "]
+    );
+}
+
+#[test]
+fn the_computers_own_network_goes_first_whenever_it_appears() {
+    let fake = Fake::default();
+    fake.is_in(&[HOME, (LAN, "eth0", true)]);
+    let mut lookout = lookout(&fake, config(&[], &[LAN, "192.168.11.0/24"]));
+    lookout.look().unwrap();
+    // The other network works, and the gateway can be reached directly in the own one.
+    assert_eq!(
+        fake.asked(),
+        [
+            "exclude 10.77.0.0 192.168.11.0",
+            "add 192.168.11.0/24",
+            "forward "
+        ]
+    );
+    let why = "192.168.10.0/24: not reachable through gate, because this computer is itself in 192.168.10.0/24. Its own network goes first";
+    assert_eq!(fake.said()[0], why);
+
+    fake.is_in(&[HOME]);
+    lookout.look().unwrap();
+    assert_eq!(
+        fake.asked(),
+        [
+            "exclude 10.77.0.0 192.168.10.0 192.168.11.0",
+            "add 192.168.10.0/24",
+            "forward "
+        ]
+    );
+    assert_eq!(
+        fake.said(),
+        ["192.168.10.0/24: the way there is through gate"]
+    );
+
+    // A part of it, or something around it, through another VPN: just the same.
+    for other in ["192.168.10.128/25", "192.168.0.0/16"] {
+        fake.is_in(&[HOME, (other, "tun7", false)]);
+        lookout.look().unwrap();
+        assert_eq!(fake.asked()[0], "remove 192.168.10.0/24");
+        fake.is_in(&[HOME]);
+        lookout.look().unwrap();
+        assert_eq!(fake.asked()[1], "add 192.168.10.0/24");
+    }
+}
+
+#[test]
+fn a_gateway_publishes_only_the_network_it_is_in() {
+    let fake = Fake::default();
+    let (half, wide) = ("192.168.10.0/25", "172.16.0.0/16");
+    let behind_router = "10.9.0.0/16";
+    let mut lookout = lookout(&fake, config(&[half, wide, behind_router], &[]));
+    fake.is_in(&[
+        (LAN, "eth0", true),
+        (LAN, "wlan0", true),
+        ("172.16.5.0/24", "eth1", true),
+        ("10.9.0.0/16", "eth0", false),
+    ]);
+    lookout.look().unwrap();
+    assert_eq!(
+        fake.asked(),
+        ["forward 192.168.10.0/25 on eth0, 192.168.10.0/25 on wlan0"]
+    );
+    assert_eq!(
+        fake.said(),
+        [
+            "10.9.0.0/16: NOT published: this computer is not in that network right now",
+            "172.16.0.0/16: NOT published: this computer is only in 172.16.5.0/24. A gateway can publish its own network or a part of it, not more",
+            "192.168.10.0/25: published, on the card eth0 and wlan0",
+        ]
+    );
+    // It leaves the network, and the packets must not go to the next one.
+    fake.is_in(&[HOME]);
+    lookout.look().unwrap();
+    assert_eq!(fake.asked(), ["forward "]);
+    assert_eq!(fake.said().len(), 2);
+}
+
+#[test]
+fn problems_are_said_once_and_tried_again() {
+    let fake = Fake::default();
+    fake.is_in(&[HOME, ("192.168.20.0/24", "eth0", true)]);
+    let mut lookout = lookout(&fake, config(&["192.168.20.0/24"], &[LAN]));
+    fake.with(|state| state.fails = Some("add"));
+    for _ in 0..2 {
+        lookout.look().unwrap();
+        assert!(fake.asked().contains(&"add 192.168.10.0/24".to_owned()));
+    }
+    fake.with(|state| state.fails = Some("forward"));
+    for _ in 0..2 {
+        assert_eq!(lookout.look(), Err("no".into()));
+    }
+    // Without knowing the networks, nothing is changed.
+    fake.asked();
+    fake.with(|state| state.fails = Some("networks"));
+    for _ in 0..2 {
+        lookout.look().unwrap();
+    }
+    assert_eq!(fake.asked(), [""; 0]);
+    assert_eq!(
+        fake.said(),
+        [
+            "192.168.10.0/24: cannot add the route: no",
+            "192.168.20.0/24: published, on the card eth0",
+            "192.168.10.0/24: the way there is through gate",
+            "cannot forward: no",
+            "cannot find out which networks this computer is in: no",
+        ]
+    );
+
+    fake.with(|state| {
+        state.fails = None;
+        state.blockers = vec![Blocker {
+            family: "ip".into(),
+            table: "filter".into(),
+            chain: "FORWARD".into(),
+            owner: Owner::Ufw,
+        }];
+    });
+    for _ in 0..2 {
+        lookout.look().unwrap();
+    }
+    fake.with(|state| state.blockers.clear());
+    for _ in 0..2 {
+        lookout.look().unwrap();
+    }
+    assert_eq!(
+        fake.said(),
+        [
+            "ufw (table ip filter, chain FORWARD) drops everything we forward. To let it through, run as root:\n    ufw route allow in on meshnet0 out on eth0",
+            "no other firewall stops what we forward any more",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_thread_follows_the_config_and_puts_everything_back_at_the_end() {
+    let start = |fake: &Fake, own: &[&str], every| {
+        let listener = fake.clone();
+        let say = move |line| listener.with(|state| state.said.push(line));
+        start(fake.clone(), config(own, &[]), every, say)
+    };
+    let fake = Fake::default();
+    fake.is_in(&[HOME]);
+    let never = Duration::from_secs(1000);
+    let lans = start(&fake, &[], never).await.unwrap();
+    assert_eq!(fake.asked(), ["forward "], "before `start` returns");
+    let changed = lans.config_changed();
+    changed(&config(&["192.168.1.0/24"], &[]));
+    lans.stop().await; // although `changed` still exists
+    assert_eq!(fake.asked(), ["forward 192.168.1.0/24 on wlan0", "stop "]);
+
+    // It also looks by itself.
+    let lans = start(&fake, &["192.168.1.0/24"], Duration::from_millis(1))
+        .await
+        .unwrap();
+    while fake.with(|state| state.asked.len()) < 3 {
+        tokio::task::yield_now().await;
+    }
+    lans.stop().await;
+    fake.asked();
+
+    fake.with(|state| state.fails = Some("forward"));
+    let failed = start(&fake, &["192.168.1.0/24"], never).await;
+    assert_eq!(failed.err(), Some("no".into()));
+    assert_eq!(fake.asked(), ["forward 192.168.1.0/24 on wlan0", "stop "]);
+}

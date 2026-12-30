@@ -14,6 +14,8 @@ use meshnet_agent::{
     card,
     config_file::{self, LOOK_EVERY},
     keygen,
+    lans::{self, ThisComputer},
+    local_networks::local_networks,
 };
 use meshnet_connectivity::{Endpoint, EndpointConfig, PathConfig, RelayConfig};
 use meshnet_engine::{Config, Engine, Keys, PeerChanges};
@@ -115,19 +117,30 @@ fn check(file: &Path) -> Result<(), String> {
         summary(&config),
         keygen::peer_entry(keys.tunnel.public_key(), keys.path.id())
     );
+    // Only a hint: the file may be meant for another computer, or for another day.
+    let networks = local_networks(card::NAME).unwrap_or_default();
+    for (prefix, way) in lans::ways(&config, &networks) {
+        if let Err(why) = way {
+            eprintln!("warning: {prefix} would not be published: {why}");
+        }
+    }
     Ok(())
 }
 
 fn summary(config: &Config) -> String {
     let device = config.device();
-    format!(
+    let mut text = format!(
         "{} is {} in {}, peers: {}, rules: {}",
         device.name,
         device.address,
         device.network,
         config.peers().len(),
         config.rules().len()
-    )
+    );
+    for prefix in &device.publishes {
+        text += &format!(", gateway to {prefix}");
+    }
+    text
 }
 
 #[tokio::main]
@@ -151,7 +164,6 @@ async fn run(file: &Path) -> Result<(), String> {
 
     // If any step below fails, returning drops what the earlier ones made.
     let connection = config.connection();
-    let network = config.device().network.net();
     let endpoint = Endpoint::bind(EndpointConfig {
         bind: connection.listen,
         identity: keys.path,
@@ -162,12 +174,15 @@ async fn run(file: &Path) -> Result<(), String> {
         }),
         path: PathConfig::default(),
         // A path to a peer that leads through the tunnel would lead nowhere.
-        exclude: vec![network.network().into()..=network.broadcast().into()],
+        exclude: vec![lans::range(config.device().network)],
     })
     .await
     .map_err(|error| format!("cannot use udp {}: {error}", connection.listen))?;
     let listening = endpoint.local_address();
     let card = Arc::new(card::create(config.device())?);
+    let computer = ThisComputer::new(&config, endpoint.excluder(), say)
+        .map_err(|error| format!("cannot put back what a killed run left behind: {error}"))?;
+    let lans = lans::start(computer, config.clone(), lans::LOOK_EVERY, say).await?;
     say(format!(
         "ready: {}; card {}, udp {listening}",
         summary(&config),
@@ -182,9 +197,11 @@ async fn run(file: &Path) -> Result<(), String> {
         first_peers,
         endpoint,
         reloads: reload_queue,
+        config_changed: Box::new(lans.config_changed()),
     };
     let (totals, result) = agent::run(parts, say, stop).await;
     watcher.abort();
+    lans.stop().await;
     say(format!("total {totals}"));
     say(format!("stopped, card {} removed", card::NAME));
     result.map_err(|failure| failure.to_string())

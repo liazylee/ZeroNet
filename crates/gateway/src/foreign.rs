@@ -5,7 +5,7 @@
 //! rules say. The way out is a rule in *their* chain. We name it and do not add it: their
 //! rules are theirs, and are rewritten whenever they restart.
 
-use std::fmt;
+use std::{collections::BTreeSet, fmt};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -147,8 +147,7 @@ impl Blocker {
         } = self;
         match self.owner {
             Owner::Ufw => {
-                let mut cards: Vec<_> = lans.iter().map(|lan| &lan.card).collect();
-                cards.dedup();
+                let cards: BTreeSet<_> = lans.iter().map(|lan| &lan.card).collect();
                 let allow = |card| format!("ufw route allow in on {mesh} out on {card}");
                 cards.into_iter().map(allow).collect()
             }
