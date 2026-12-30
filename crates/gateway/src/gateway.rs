@@ -4,6 +4,7 @@
 //! number, `tag`, that the kernel keeps for whoever needs one and does not use itself. So
 //! the note cannot outlive the card, or be taken for a note about another one. Whoever
 //! finds such a note at the start knows that the last run was killed, and puts things back.
+//! Only the note for all cards together can come from elsewhere, see [`Gateway::withdraw`].
 //!
 //! ```text
 //! publish:   note --> rules --> forwarding on
