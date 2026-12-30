@@ -305,9 +305,11 @@ impl<C: Card, S: Fn(String)> Agent<C, S> {
             && now - self.relay.since >= RELAY_PATIENCE
         {
             self.relay.warned = true;
+            let problem = self.endpoint.relay_problem();
+            let why = problem.as_deref().unwrap_or("no answer yet");
             (self.say)(format!(
-                "relay: still not connected to {}. Is it running, is its name {:?}, and does it allow this device?",
-                relay.address, relay.name
+                "relay: still not connected to {}: {why}",
+                relay.address
             ));
         }
     }

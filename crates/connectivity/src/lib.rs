@@ -19,6 +19,7 @@ pub mod stun;
 
 pub use endpoint::{Dropped, Endpoint, EndpointConfig, Received, RelayConfig, SendError};
 pub use identity::{Identity, PeerId};
+pub use meshnet_tls::{ClientTls, Fingerprint};
 pub use path::{PathConfig, PathStatus, Reason, Route};
 pub use probe::ProbeKey;
 

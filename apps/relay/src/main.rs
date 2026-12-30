@@ -1,45 +1,143 @@
-//! `meshnet-relay --listen ADDR --stun ADDR --name NAME --allow ID:ID ...`
+//! `meshnet-relay --tls FOLDER --listen ADDR --stun ADDR --name NAME --allow ID:ID ...`
 //!
 //! Runs the relay and a STUN server, the two services a device needs on the
 //! public internet. Prints traffic totals whenever they change.
 
-use std::{error::Error, net::SocketAddr, time::Duration};
+use std::{error::Error, net::SocketAddr, path::Path, process::ExitCode, time::Duration};
 
 use meshnet_connectivity::{PeerId, stun};
 use meshnet_relay::{Config, Relay};
+use meshnet_tls::{Acceptor, Certificate, Fingerprint, LOOK_EVERY};
 use tokio::net::{TcpListener, UdpSocket};
 
+const USAGE: &str = "usage:
+  meshnet-relay --tls <folder> | --no-tls    one of these two is needed
+      [--listen <address:port>]              for the relay, 0.0.0.0:8080 if left out
+      [--stun <address:port>]                0.0.0.0:3478 if left out
+      [--name <name>]                        \"relay\" if left out
+      [--allow <path_id>:<path_id>] ...      two devices that may talk to each other
+  meshnet-relay new-certificate <folder>     make a certificate, but start nothing
+
+--tls takes the certificate from the folder, and makes one there the first time.";
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+async fn main() -> ExitCode {
+    let arguments: Vec<_> = std::env::args().skip(1).collect();
+    let result = match &arguments[..] {
+        [command, folder] if command == "new-certificate" => new_certificate(Path::new(folder)),
+        _ => run(arguments).await,
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// For changing certificates: devices must know the new one before the relay shows it.
+fn new_certificate(folder: &Path) -> Result<(), Box<dyn Error>> {
+    let certificate = Certificate::make(folder)?;
+    println!("{}", tls_entry(certificate.fingerprint()));
+    // Not on standard output, so that the line above can go straight to a file.
+    eprintln!(
+        "Certificate and secret key written to {}. The line above is public, the key is not.",
+        folder.display()
+    );
+    Ok(())
+}
+
+fn tls_entry(fingerprint: Fingerprint) -> String {
+    format!("tls = [\"{fingerprint}\"]")
+}
+
+async fn run(arguments: Vec<String>) -> Result<(), Box<dyn Error>> {
     let mut listen: SocketAddr = "0.0.0.0:8080".parse()?;
     let mut stun_address: SocketAddr = "0.0.0.0:3478".parse()?;
     let mut name = String::from("relay");
     let mut pairs = Vec::new();
-    let mut arguments = std::env::args().skip(1);
+    let mut tls_folder = None;
+    let mut no_tls = false;
+    let mut arguments = arguments.into_iter();
     while let Some(flag) = arguments.next() {
-        let value = arguments
-            .next()
-            .ok_or_else(|| format!("{flag} needs a value"))?;
+        if flag == "--no-tls" {
+            no_tls = true;
+            continue;
+        }
+        let mut value = || {
+            let value = arguments.next();
+            value.ok_or_else(|| format!("{flag} needs a value\n{USAGE}"))
+        };
         match flag.as_str() {
-            "--listen" => listen = value.parse()?,
-            "--stun" => stun_address = value.parse()?,
-            "--name" => name = value,
+            "--tls" => tls_folder = Some(value()?),
+            "--listen" => listen = value()?.parse()?,
+            "--stun" => stun_address = value()?.parse()?,
+            "--name" => name = value()?,
             "--allow" => {
+                let value = value()?;
                 let (a, b) = value.split_once(':').ok_or("--allow takes two ids: A:B")?;
                 pairs.push((a.parse()?, b.parse()?));
             }
-            _ => return Err(format!("unknown option {flag}").into()),
+            _ => return Err(format!("unknown option {flag}\n{USAGE}").into()),
         }
     }
+    let certificate = match (tls_folder, no_tls) {
+        (Some(folder), false) => Some(Certificate::load_or_make(Path::new(&folder))?),
+        (None, true) => None,
+        _ => return Err(format!("say either --tls <folder> or --no-tls\n{USAGE}").into()),
+    };
 
     let listener = TcpListener::bind(listen).await?;
     let stun_socket = UdpSocket::bind(stun_address).await?;
-    println!("relay \"{name}\" on ws://{listen} (no TLS), STUN on udp {stun_address}");
+    announce(&name, listen, stun_address, certificate.as_ref());
 
     let relay = Relay::new(Config::new(name, pairs.clone()));
     tokio::spawn(report(relay.clone(), pairs));
     tokio::spawn(stun::serve(stun_socket));
-    relay.serve(listener).await
+    let acceptor = match certificate {
+        None => Acceptor::plain(),
+        Some(certificate) => {
+            let acceptor = Acceptor::tls(&certificate);
+            tokio::spawn(async move {
+                let say = |line| println!("{line}");
+                certificate.watch(LOOK_EVERY, say).await;
+            });
+            acceptor
+        }
+    };
+    relay.serve(listener, acceptor).await
+}
+
+/// Says what is running, and the line that every device needs in its config.
+fn announce(
+    name: &str,
+    listen: SocketAddr,
+    stun_address: SocketAddr,
+    certificate: Option<&Certificate>,
+) {
+    let (how, tls) = match certificate {
+        Some(certificate) => ("with TLS", tls_entry(certificate.fingerprint())),
+        None => ("WITHOUT TLS", "tls = \"none\"".into()),
+    };
+    println!("relay \"{name}\" on tcp {listen} {how}, STUN on udp {stun_address}");
+    let address = if listen.ip().is_unspecified() {
+        format!("PUBLIC-ADDRESS-OF-THIS-COMPUTER:{}", listen.port())
+    } else {
+        listen.to_string()
+    };
+    println!("the line for every device's config, below [connection]:");
+    println!("relay = {{ address = \"{address}\", name = {name:?}, {tls} }}");
+    match certificate {
+        None => println!(
+            "Anyone on the way sees which devices talk and when, and can take over a connection."
+        ),
+        Some(certificate) if certificate.has_issuer() => println!(
+            "This certificate comes with its issuer's. If that is a public authority, write\n\
+             tls = \"public-ca\" instead: the fingerprint changes with every renewal."
+        ),
+        Some(_) => {}
+    }
 }
 
 async fn report(relay: Relay, pairs: Vec<(PeerId, PeerId)>) {

@@ -31,6 +31,8 @@ use tokio::{
 };
 use tokio_tungstenite::tungstenite::Bytes;
 
+use meshnet_tls::ClientTls;
+
 use crate::{
     addresses::{self, AddressRules},
     identity::{Identity, PeerId},
@@ -53,10 +55,12 @@ const LOCAL_ADDRESS_CHECK: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct RelayConfig {
-    /// `host:port`. Plain `ws://` for now; there is no TLS.
+    /// `host:port`
     pub address: String,
     /// Must match the name the relay was started with.
     pub name: String,
+    /// How to recognise the relay.
+    pub tls: ClientTls,
 }
 
 #[derive(Debug, Clone)]
@@ -140,6 +144,7 @@ pub struct Endpoint {
     received: mpsc::Receiver<(Weak<()>, Received)>,
     public_address: watch::Receiver<Option<SocketAddr>>,
     offered_addresses: watch::Receiver<Vec<SocketAddr>>,
+    relay_problem: watch::Receiver<Option<String>>,
     drops: Arc<DropCounters>,
 }
 
@@ -154,6 +159,7 @@ impl Endpoint {
         let (offered_sender, offered_addresses) = watch::channel(Vec::new());
         let (relay_queue, relay_outgoing) = mpsc::channel(QUEUE);
         let (relay_sender, relay_events) = mpsc::channel(QUEUE);
+        let (problem_sender, relay_problem) = watch::channel(None);
         let drops = Arc::<DropCounters>::default();
         if let Some(relay) = config.relay {
             tokio::spawn(relay_client::run(
@@ -161,6 +167,7 @@ impl Endpoint {
                 config.identity.clone(),
                 relay_outgoing,
                 relay_sender.clone(),
+                problem_sender,
             ));
         }
         let driver = Driver {
@@ -194,6 +201,7 @@ impl Endpoint {
             received,
             public_address,
             offered_addresses,
+            relay_problem,
             drops,
         })
     }
@@ -211,6 +219,12 @@ impl Endpoint {
     /// own on the local network. Peers are told automatically.
     pub fn offered_addresses(&self) -> watch::Receiver<Vec<SocketAddr>> {
         self.offered_addresses.clone()
+    }
+
+    /// Why the last attempt to log in to the relay failed, in words for people. `None`
+    /// before the first failure and after every success.
+    pub fn relay_problem(&self) -> Option<String> {
+        self.relay_problem.borrow().clone()
     }
 
     /// Starts looking for a path to `peer`. The returned watch always holds the
