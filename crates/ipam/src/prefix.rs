@@ -44,6 +44,11 @@ impl Prefix {
     pub fn contains(self, address: Ipv4Addr) -> bool {
         self.0.contains(&address)
     }
+
+    /// Whether any address is in both.
+    pub fn overlaps(self, other: Self) -> bool {
+        self.0.contains(&other.0) || other.0.contains(&self.0)
+    }
 }
 
 impl FromStr for Prefix {

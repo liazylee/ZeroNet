@@ -12,6 +12,8 @@ pub struct Device {
     pub ip: Ipv4Addr,
     pub tunnel: PrivateKey,
     pub path: Identity,
+    /// Networks it is the gateway to.
+    pub publishes: Vec<&'static str>,
 }
 
 pub type Rule<'a> = (&'a str, &'a str, &'a str);
@@ -24,6 +26,15 @@ impl Device {
             ip: Ipv4Addr::new(10, 77, 0, 10 + id),
             tunnel: PrivateKey::generate(),
             path: Identity::generate(),
+            publishes: Vec::new(),
+        }
+    }
+
+    /// The same device as a gateway.
+    pub fn publishing(&self, publishes: &[&'static str]) -> Self {
+        Self {
+            publishes: publishes.to_vec(),
+            ..self.clone()
         }
     }
 
@@ -33,20 +44,31 @@ impl Device {
 
     pub fn as_peer(&self) -> String {
         format!(
-            "[[peers]]\nname = {:?}\nid = {}\ntunnel_key = \"{}\"\npath_id = \"{}\"\naddress = \"{}\"\n",
+            "[[peers]]\nname = {:?}\nid = {}\ntunnel_key = \"{}\"\npath_id = \"{}\"\naddress = \"{}\"\n{}",
             self.name,
             self.id,
             self.tunnel.public_key(),
             self.path_id(),
-            self.ip
+            self.ip,
+            self.publishes_line()
         )
+    }
+
+    fn publishes_line(&self) -> String {
+        match &self.publishes[..] {
+            [] => String::new(),
+            publishes => format!("publishes = {publishes:?}\n"),
+        }
     }
 
     pub fn config_text(&self, peers: &[&Device], rules: &[Rule]) -> String {
         let mut text = format!(
             "[device]\nname = {:?}\nid = {}\naddress = \"{}\"\nnetwork = \"10.77.0.0/24\"\n\
-             tunnel_key_file = \"tunnel.key\"\npath_key_file = \"path.key\"\n",
-            self.name, self.id, self.ip
+             tunnel_key_file = \"tunnel.key\"\npath_key_file = \"path.key\"\n{}",
+            self.name,
+            self.id,
+            self.ip,
+            self.publishes_line()
         );
         for peer in peers {
             text += &peer.as_peer();

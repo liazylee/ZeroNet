@@ -906,6 +906,8 @@ version = "0.1.0"
 dependencies = [
  "meshnet-connectivity",
  "meshnet-engine",
+ "meshnet-gateway",
+ "meshnet-ipam",
  "route_manager",
  "tokio",
  "tun-rs",
@@ -935,6 +937,16 @@ dependencies = [
  "serde",
  "thiserror",
  "toml",
+]
+
+[[package]]
+name = "meshnet-gateway"
+version = "0.1.0"
+dependencies = [
+ "meshnet-ipam",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

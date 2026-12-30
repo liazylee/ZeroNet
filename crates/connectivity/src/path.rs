@@ -60,6 +60,8 @@ pub enum Reason {
     DirectProven { probes: u32 },
     /// The direct path stopped answering.
     DirectSilent { for_: Duration },
+    /// The direct address may not be used any more.
+    DirectExcluded,
 }
 
 impl fmt::Display for Reason {
@@ -69,6 +71,9 @@ impl fmt::Display for Reason {
             Self::DirectProven { probes } => write!(f, "{probes} direct probes in a row answered"),
             Self::DirectSilent { for_ } => {
                 write!(f, "direct path silent for {} ms", for_.as_millis())
+            }
+            Self::DirectExcluded => {
+                f.write_str("the direct address now lies behind the tunnel itself")
             }
         }
     }
@@ -256,6 +261,21 @@ impl PathMachine {
         let mut candidate = known.unwrap_or_else(|| Candidate::new(route, now, &self.config));
         candidate.only_listed = false;
         self.candidates.push(candidate);
+    }
+
+    /// Forgets every address that `usable` refuses. If the path led to one of them, it is
+    /// the relay from now on. The peer's next list brings back what became usable again.
+    pub fn retain_addresses(&mut self, usable: impl Fn(SocketAddr) -> bool) {
+        let keep = |route: Route| match route {
+            Route::Relay => true,
+            Route::Direct(address) => usable(address),
+        };
+        self.candidates.retain(|candidate| keep(candidate.route));
+        self.outgoing.retain(|(route, _)| keep(*route));
+        if !keep(self.current) {
+            self.current = Route::Relay;
+            self.reason = Reason::DirectExcluded;
+        }
     }
 
     /// Where the peer can try to reach us. Sent over the relay at once if it

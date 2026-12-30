@@ -7,6 +7,7 @@ members = [
     "crates/ipam",
     "crates/policy",
     "crates/engine",
+    "crates/gateway",
     "apps/relay",
     "apps/agent",
 ]

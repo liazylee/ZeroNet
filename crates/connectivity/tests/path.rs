@@ -337,6 +337,31 @@ fn a_changed_address_is_passed_on_and_replaces_the_old_one() {
     );
 }
 
+/// A route into the tunnel appears that covers Bob's address, and goes away again.
+#[test]
+fn an_address_that_may_not_be_used_any_more_is_left_at_once() {
+    let mut network = Network::introduced_by_relay(|_| true);
+    network.run_until(ms(10_000));
+    assert_eq!(network.alice(), Route::Direct(address(1)));
+
+    let now = network.now;
+    let alice = &mut network.machines[0];
+    alice.handle_timeout(now + ms(500)); // A probe is waiting to be sent.
+    alice.retain_addresses(|other| other != address(1));
+    assert_eq!(alice.status().route, Route::Relay);
+    assert_eq!(alice.status().reason, Reason::DirectExcluded);
+    let now = now + ms(6_000);
+    alice.handle_timeout(now);
+    while let Some((route, _)) = alice.poll_transmit() {
+        assert_eq!(route, Route::Relay);
+    }
+
+    // The simulation does not exclude anything, so Bob's next list brings it back.
+    network.now = now;
+    network.run_until(ms(35_000));
+    assert_eq!(network.alice(), Route::Direct(address(1)));
+}
+
 /// Alice alone, with the test playing Bob and the attacker.
 struct Bench {
     now: Instant,

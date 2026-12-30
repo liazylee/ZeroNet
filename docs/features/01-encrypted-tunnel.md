@@ -147,7 +147,7 @@ cargo test -p meshnet-tunnel
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-tunnel /root/.cargo/bin/cargo test -p meshnet-tunnel
 ```
 
-Both should end with `test result: ok. 16 passed; 0 failed; 1 ignored` (followed by an empty documentation test section). The ignored test waits 95 real seconds for the tunnel to give up; add `-- --ignored` to run it.
+Both should end with `test result: ok. 17 passed; 0 failed; 1 ignored` (followed by an empty documentation test section). The ignored test waits 95 real seconds for the tunnel to give up; add `-- --ignored` to run it.
 
 ## What works, what doesn't, what is unproven
 

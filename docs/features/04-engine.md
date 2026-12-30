@@ -35,7 +35,7 @@ Security depends on how they are joined. If the rules are told a wrong name, or 
 You are on `laptop` and open a web page on `server`. The engine gets a packet: from `10.77.0.2`, to `10.77.0.3`, TCP port 443.
 
 1. **Can we read it?** IPv6 and damaged packets are dropped and counted.
-2. **Whose address is `10.77.0.3`?** The config says `server`. An address nobody has ends the journey here.
+2. **Whose address is `10.77.0.3`?** The config says `server`. An address nobody has ends the journey here. An address behind a [gateway](07-subnet-gateway.md) belongs to that gateway.
 3. **May `laptop` use TCP port 443 on `server`?** Rule 1 says yes. The engine also remembers this conversation, so that the answer can get back in.
 4. **Encrypt it** with a key that only `server` shares, and say where to send it: to `server`'s *path id*.
 
@@ -44,7 +44,7 @@ You are on `laptop` and open a web page on `server`. The engine gets a packet: f
 `server` receives bytes. It knows nothing about them yet.
 
 1. **Decrypt.** This works only if the bytes were made with `laptop`'s tunnel key. That is the proof of who sent them, and the only proof the engine accepts.
-2. **Is the inside honest?** The packet must come from `laptop`'s own address, and be meant for *us*. Otherwise `laptop` could pretend to be someone else, or use us to reach another machine.
+2. **Is the inside honest?** The packet must come from `laptop`'s own address, or from a network that `laptop` is the gateway to. And it must be meant for *us*, or for a network that *we* publish. Otherwise `laptop` could pretend to be someone else, or use us to reach another machine.
 3. **May `laptop` use TCP port 443 on us?** `server` looks in **its own** copy of the rules.
 4. **Deliver** to the virtual card, where the web server is waiting.
 
@@ -108,6 +108,7 @@ address = "10.77.0.2"                 # its address inside the virtual network
 network = "10.77.0.0/24"              # the whole virtual network
 tunnel_key_file = "tunnel.key"        # secret: proves who we are. Only the file's name goes here
 path_key_file = "path.key"            # secret: our postal address on the relay
+# publishes = ["192.168.20.0/24"]     # only on a gateway: the network beside it that others may reach
 
 [connection]                          # for the agent program; the engine ignores it
 listen = "0.0.0.0:41000"              # local UDP port
@@ -123,6 +124,14 @@ path_id = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
 address = "10.77.0.3"
 static_addresses = ["198.51.100.7:41000"]    # optional: where it can be reached directly
 
+[[peers]]
+name = "factory"
+id = 3
+tunnel_key = "ig3jfp4YI55lmQcOaaV+gBW2BPP2QrD4JHTlO5wD4Bk="
+path_id = "a8737430719bda5093126e25ca1b58ad3a1b975eeb3fed76c776ca45c8231963"
+address = "10.77.0.4"
+publishes = ["192.168.10.0/24"]       # it is the gateway to these machines. This alone permits nothing
+
 [[rules]]                             # anything not listed is forbidden
 source = "laptop"
 destination = "server"
@@ -132,12 +141,18 @@ service = "tcp/443"                   # also: "tcp/8000-8100", "udp/53", "tcp", 
 source = "laptop"
 destination = "server"
 service = "ping"
+
+[[rules]]
+source = "laptop"
+destination = "192.168.10.50"         # one machine behind the gateway, or a block: "192.168.10.0/28"
+service = "tcp/443"
 ```
 
-Rules name devices, not addresses. The same list of rules can be used on every device; rules between two others are ignored. Something misspelled is an error, not a surprise later:
+Rules name devices, not addresses. The exception is a machine behind a [gateway](07-subnet-gateway.md): it is no device, so a rule names its address, which must lie in exactly one published network. The same list of rules can be used on every device; rules between two others are ignored. Something misspelled is an error, not a surprise later:
 
 ```text
 rule 2: no device is named "sever"
+rule 3: 192.168.11.50/32 is neither a device nor inside a network that a device publishes
 peer "server": 10.78.0.3 is outside the network 10.77.0.0/24
 peer "backup": the tunnel key is already used by peer "server"
 ```
@@ -214,7 +229,7 @@ cargo test -p meshnet-engine
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-engine /root/.cargo/bin/cargo test -p meshnet-engine
 ```
 
-Expect 26 passes on each: 1 for the probe secret, 8 for the config, 17 for the engine. One more is skipped because it waits for the real 90 seconds. To run it, which takes about two and a half minutes, and rarely four:
+Expect 39 passes on each: 1 for the probe secret, 8 for the config, 17 for the engine, 13 for networks behind a gateway. One more is skipped because it waits for the real 90 seconds. To run it, which takes about two and a half minutes, and rarely four:
 
 ```powershell
 cargo test -p meshnet-engine --test engine -- --ignored
@@ -239,7 +254,7 @@ cargo test -p meshnet-engine --test engine -- --ignored
 
 **Does not work yet:**
 
-- **IPv4 only**, and no networks behind a gateway. A config that asks for one is refused.
+- **IPv4 only.**
 - **Network error messages are dropped**, including "your packet is too big".
 - **A few drops are not counted.** The tunnel library keeps at most 256 packets per device while waiting for a handshake, and silently discards the rest.
 - **Replaced keys must be replaced everywhere.** Nothing distributes configs yet; you copy them by hand.
@@ -254,7 +269,7 @@ In reading order:
 1. [`decisions.rs`](../../crates/engine/examples/decisions.rs): the example above, using everything.
 2. [`engine.rs`](../../crates/engine/src/engine.rs): **the heart.** Read `from_tun`, then `from_network`, then `apply`.
 3. [`tests/engine.rs`](../../crates/engine/tests/engine.rs): every attack in the table, tried.
-4. [`config.rs`](../../crates/engine/src/config.rs): what can be wrong in a config.
+4. [`config.rs`](../../crates/engine/src/config.rs) and [`publish.rs`](../../crates/engine/src/publish.rs): what can be wrong in a config.
 5. [`keys.rs`](../../crates/engine/src/keys.rs): the probe secret.
 
 ## 8. Words to know
