@@ -16,7 +16,7 @@ pub use registration::{DeviceName, DeviceState, Fingerprint, Registration, Regis
 pub use request::{Nonce, Proof, RequestError};
 pub use snapshot::{Generation, Position, SignedSnapshot, Snapshot, SnapshotError};
 
-pub use meshnet_connectivity::{Identity, PeerId};
+pub use meshnet_connectivity::{ClientTls, Identity, PeerId};
 pub use meshnet_policy::{DeviceId, Prefix, Service};
 pub use meshnet_tunnel::PublicKey;
 

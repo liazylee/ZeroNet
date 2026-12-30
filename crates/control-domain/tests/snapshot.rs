@@ -1,5 +1,6 @@
 //! What a device accepts as news from its server, and what it refuses.
 
+use meshnet_connectivity::{ClientTls, Fingerprint as TlsFingerprint};
 use meshnet_control_domain::{
     DeviceId, Generation, Identity, Nonce, Position, SignedSnapshot, Snapshot, SnapshotError,
     snapshot::{Device, FORMAT, Network, Peer, Relay, Rule, snapshot_target},
@@ -43,7 +44,7 @@ impl Scene {
             relay: Some(Relay {
                 address: "203.0.113.1:8080".into(),
                 name: "relay".into(),
-                tls: vec!["whatever feature 08 decides".into()],
+                tls: ClientTls::Pinned(vec![TlsFingerprint::of(b"a"), TlsFingerprint::of(b"b")]),
             }),
             peers: vec![Peer {
                 id: DeviceId(2),

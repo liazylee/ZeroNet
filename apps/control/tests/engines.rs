@@ -6,21 +6,40 @@ mod common;
 use std::{fmt::Write, net::Ipv4Addr, time::Instant};
 
 use common::{TestDevice, TestServer};
-use meshnet_control_domain::{DeviceId, Snapshot, snapshot::Relay};
+use meshnet_control::folder::ControlFile;
+use meshnet_control_domain::{DeviceId, Snapshot};
 use meshnet_engine::{Config, DenyReason, DropReason, Engine, PeerId};
 use meshnet_storage::Settings;
+
+const PIN: &str = "sha256:80fdbee8fdaafb5ed877aeb72720910ce411e50d63af59e355f82a2b07492b20";
+
+/// What an admin writes into `control.toml`, or into the config of an agent.
+fn relay(tls: &str) -> String {
+    format!("relay = {{ address = \"203.0.113.1:8080\", name = \"lab-relay\", tls = {tls} }}")
+}
+
+/// The settings of a server with this line in its `control.toml`.
+fn settings(relay: &str) -> Settings {
+    let text = format!(
+        "listen = \"127.0.0.1:0\"\nlease_minutes = 60\nstun_server = \"203.0.113.1:3478\"\n{relay}\n"
+    );
+    ControlFile::parse(&text, "10.77.0.0/24".parse().unwrap())
+        .unwrap()
+        .settings
+}
 
 /// The config file that a device would write from its snapshot.
 fn config(snapshot: &Snapshot) -> Config {
     let mut text = format!(
         "[device]\nname = \"{}\"\nid = {}\naddress = \"{}\"\nnetwork = \"{}\"\n\
          tunnel_key_file = \"tunnel.key\"\npath_key_file = \"path.key\"\n\
-         [connection]\nstun_server = \"{}\"\n",
+         [connection]\nstun_server = \"{}\"\nrelay = {}\n",
         snapshot.device.name,
         snapshot.device.id.0,
         snapshot.device.address,
         snapshot.network.prefix,
         snapshot.stun_server.unwrap(),
+        toml::Value::try_from(snapshot.relay.as_ref().unwrap()).unwrap(),
     );
     let name = |id: DeviceId| {
         let peers = snapshot.peers.iter().map(|peer| (peer.id, &peer.name));
@@ -105,19 +124,10 @@ fn send(from: &mut Node, to: &mut Node, packet: &[u8]) -> Result<Vec<u8>, DropRe
 
 #[tokio::test]
 async fn two_snapshots_make_two_engines_that_talk() {
-    let settings = Settings {
-        stun_server: Some("203.0.113.1:3478".parse().unwrap()),
-        relay: Some(Relay {
-            address: "203.0.113.1:8080".into(),
-            name: "lab-relay".into(),
-            tls: vec!["sha256:00".into(), "sha256:11".into()],
-        }),
-        ..Settings::default()
-    };
+    let settings = settings(&relay(&format!("[\"{PIN}\"]")));
     let server = TestServer::start_with("engines", "10.77.0.0/24", &settings);
     let (mut laptop, mut desk) = (server.join("laptop").await, server.join("desk").await);
     server.allow(&laptop, &desk, "tcp/443").await;
-    assert_eq!(laptop.snapshot().await.relay, settings.relay);
 
     let (mut a, mut b) = (Node::new(&mut laptop).await, Node::new(&mut desk).await);
     let packet = tcp(&a, &b, 443);
@@ -142,4 +152,26 @@ async fn two_snapshots_make_two_engines_that_talk() {
     let sent = a.engine.from_tun(Instant::now(), &packet).unwrap().unwrap();
     let output = b.engine.from_network(Instant::now(), a.path_id, &sent.1);
     assert_eq!(output.to_tun, None);
+}
+
+/// Whatever the admin may write about the relay, the agent reads the same from its snapshot
+/// as it would from its own config file.
+#[tokio::test]
+async fn every_way_to_protect_the_relay_reaches_the_agent_unchanged() {
+    let two_pins = format!("[\"{PIN}\", \"{}\"]", PIN.replace("80fd", "91fe"));
+    for (name, tls) in [
+        ("pins", two_pins.as_str()),
+        ("public-ca", "\"public-ca\""),
+        ("none", "\"none\""),
+    ] {
+        let line = relay(tls);
+        let server = TestServer::start_with(name, "10.77.0.0/24", &settings(&line));
+        let snapshot = server.join("laptop").await.snapshot().await;
+        let own_file = format!(
+            "[device]\nname = \"laptop\"\nid = 1\naddress = \"10.77.0.2\"\nnetwork = \"10.77.0.0/24\"\n\
+             tunnel_key_file = \"tunnel.key\"\npath_key_file = \"path.key\"\n\
+             [connection]\nstun_server = \"203.0.113.1:3478\"\n{line}\n"
+        );
+        assert_eq!(config(&snapshot), own_file.parse().unwrap(), "{tls}");
+    }
 }

@@ -10,7 +10,7 @@ use std::{
 };
 
 use base64::{Engine, prelude::BASE64_STANDARD};
-use meshnet_connectivity::{Identity, PeerId, identity::Purpose};
+use meshnet_connectivity::{ClientTls, Identity, PeerId, identity::Purpose};
 use meshnet_policy::{DeviceId, Prefix, Service};
 use meshnet_tunnel::PublicKey;
 use serde::{Deserialize, Serialize};
@@ -99,6 +99,7 @@ pub struct Rule {
     pub service: Service,
 }
 
+/// How to reach the relay, and how to recognise it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Relay {
@@ -106,8 +107,8 @@ pub struct Relay {
     pub address: String,
     /// The name the relay knows itself by.
     pub name: String,
-    /// How to know that it is the right relay. The server passes this on as it is.
-    pub tls: Vec<String>,
+    /// The same as in a device's own config file.
+    pub tls: ClientTls,
 }
 
 /// One life of the server's database. Drawn anew when a backup was restored, since that

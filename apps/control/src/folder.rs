@@ -7,14 +7,16 @@
 use std::{
     fs::{self, File, TryLockError},
     io,
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
 use meshnet_control_domain::{DeviceName, Identity, Prefix, snapshot::Relay};
+use meshnet_engine::{Config, ConfigError, Connection};
 use meshnet_storage::{Error, LEASES, NewNetwork, Settings, Store};
 use serde::Deserialize;
+use toml::{Table, Value};
 
 use crate::admin::AdminToken;
 
@@ -28,9 +30,10 @@ listen = "127.0.0.1:8070"
 # device can still reach another one that has lost the server. 1440 minutes are a day.
 lease_minutes = 1440
 
-# What every device is told about the way to the others.
+# What every device is told about the way to the others. The relay prints its line itself
+# when it starts. "tls" is how devices recognise it.
 # stun_server = "203.0.113.1:3478"
-# relay = { address = "203.0.113.1:8080", name = "my-relay", tls = [] }
+# relay = { address = "203.0.113.1:8080", name = "my-relay", tls = ["sha256:80fdbee8fdaafb5ed877aeb72720910ce411e50d63af59e355f82a2b07492b20"] }
 "#;
 
 /// `control.toml`, checked.
@@ -45,8 +48,8 @@ pub struct ControlFile {
 struct RawControlFile {
     listen: SocketAddr,
     lease_minutes: u32,
-    stun_server: Option<SocketAddr>,
-    relay: Option<Relay>,
+    stun_server: Option<Value>,
+    relay: Option<Value>,
 }
 
 pub struct Folder(PathBuf);
@@ -137,8 +140,6 @@ impl Folder {
 }
 
 impl ControlFile {
-    /// Whatever is wrong here would be sent to every device, and none could use it. So
-    /// it is checked before.
     pub fn parse(text: &str, network: Prefix) -> Result<Self, String> {
         let raw: RawControlFile = toml::from_str(text).map_err(|error| error.to_string())?;
         let lease_seconds = raw.lease_minutes.saturating_mul(60);
@@ -149,18 +150,17 @@ impl ControlFile {
                 LEASES.end() / 60
             ));
         }
-        if let Some(stun) = raw.stun_server {
-            check_reachable(stun, network).map_err(|error| format!("stun_server: {error}"))?;
-        }
-        if let Some(relay) = &raw.relay {
-            check_relay(relay, network).map_err(|error| format!("relay: {error}"))?;
-        }
+        let connection = read_as_an_agent(raw.stun_server, raw.relay, network)?;
         Ok(Self {
             listen: raw.listen,
             settings: Settings {
                 lease_seconds,
-                stun_server: raw.stun_server,
-                relay: raw.relay,
+                stun_server: connection.stun_server,
+                relay: connection.relay.map(|relay| Relay {
+                    address: relay.address,
+                    name: relay.name,
+                    tls: relay.tls,
+                }),
             },
         })
     }
@@ -171,34 +171,28 @@ impl ControlFile {
     }
 }
 
-fn check_relay(relay: &Relay, network: Prefix) -> Result<(), String> {
-    if relay.name.is_empty() {
-        return Err("the name is empty".into());
-    }
-    if let Ok(address) = relay.address.parse() {
-        return check_reachable(address, network);
-    }
-    let is_host_and_port = relay.address.rsplit_once(':').is_some_and(|(host, port)| {
-        !host.is_empty() && !host.contains(['/', ':']) && port.parse::<u16>().is_ok_and(|p| p > 0)
-    });
-    if is_host_and_port {
-        Ok(())
-    } else {
-        Err("the address must look like host:port, for example 203.0.113.1:8080".into())
-    }
-}
-
-/// The same check as in a device's own config.
-fn check_reachable(address: SocketAddr, network: Prefix) -> Result<(), String> {
-    let ip = address.ip().to_canonical();
-    if address.port() == 0 || ip.is_unspecified() || ip.is_multicast() {
-        return Err(format!("nothing can be sent to {address}"));
-    }
-    match ip {
-        IpAddr::V4(ip) if network.contains(ip) => Err(format!(
-            "{address} lies inside the virtual network, so it cannot be the way to reach it"
-        )),
-        _ => Ok(()),
+/// Lets the agent's own config reader look at the settings that are meant for devices.
+/// Whatever it refuses, every device would refuse, and then have no network at all.
+fn read_as_an_agent(
+    stun_server: Option<Value>,
+    relay: Option<Value>,
+    network: Prefix,
+) -> Result<Connection, String> {
+    let connection: Table = [("stun_server", stun_server), ("relay", relay)]
+        .into_iter()
+        .filter_map(|(name, value)| Some((name.to_owned(), value?)))
+        .collect();
+    let some_device = network.net().hosts().nth(1).expect("`init` made sure");
+    let config = format!(
+        "[device]\nname = \"any\"\nid = 1\naddress = \"{some_device}\"\nnetwork = \"{network}\"\n\
+         tunnel_key_file = \"\"\npath_key_file = \"\"\n\n{}",
+        Table::from_iter([("connection".to_owned(), connection.into())])
+    );
+    match config.parse::<Config>() {
+        Ok(config) => Ok(config.connection().clone()),
+        // Its line number would be about the text above.
+        Err(ConfigError::Syntax { message, .. }) => Err(message),
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -243,29 +237,38 @@ mod tests {
             ))
         };
         assert!(with("").is_ok());
+        let relay = |address: &str, tls: &str| {
+            format!("relay = {{ address = \"{address}\", name = \"r\", tls = {tls} }}")
+        };
         for (line, expected) in [
-            ("stun_server = \"10.77.0.9:3478\"", "inside the virtual"),
-            ("stun_server = \"203.0.113.1:0\"", "nothing can be sent"),
             (
-                "relay = { address = \"x\", name = \"r\", tls = [] }",
-                "host:port",
+                "stun_server = \"10.77.0.9:3478\"".into(),
+                "inside the virtual",
             ),
             (
-                "relay = { address = \"x:1\", name = \"\", tls = [] }",
-                "empty",
+                "stun_server = \"203.0.113.1:0\"".into(),
+                "nothing can be sent",
+            ),
+            ("stun_server = 5".into(), "invalid type"),
+            (relay("x", "\"none\""), "host:port"),
+            (relay("10.77.0.9:1", "\"none\""), "inside the virtual"),
+            // Whether the way to the relay is protected must be written down, and clearly.
+            (
+                "relay = { address = \"x:1\", name = \"r\" }".into(),
+                "the relay needs a `tls` entry",
             ),
             (
-                "relay = { address = \"10.77.0.9:1\", name = \"r\", tls = [] }",
-                "inside",
+                relay("x:1", "[]"),
+                "with the fingerprint that the server prints",
             ),
-            // Whether the way to the relay is protected must be written down.
             (
-                "relay = { address = \"x:1\", name = \"r\" }",
-                "missing field `tls`",
+                relay("x:1", "\"None\""),
+                "with the fingerprint that the server prints",
             ),
-            ("lease = 5", "unknown field"),
+            (relay("x:1", "[\"sha256:12\"]"), "64 hexadecimal digits"),
+            ("lease = 5".into(), "unknown field"),
         ] {
-            let error = with(line).unwrap_err();
+            let error = with(&line).unwrap_err();
             assert!(error.contains(expected), "{line}: {error}");
         }
         for minutes in ["0", "4", "43201", "4294967295"] {

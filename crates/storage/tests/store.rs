@@ -12,7 +12,8 @@ use std::{
 };
 
 use meshnet_control_domain::{
-    DeviceId, DeviceState, Fingerprint, Identity, Nonce, Registration, Snapshot, snapshot::Relay,
+    ClientTls, DeviceId, DeviceState, Fingerprint, Identity, Nonce, Registration, Snapshot,
+    snapshot::Relay,
 };
 use meshnet_storage::{
     AuditEntry, Device, Error, MAX_PENDING, NewNetwork, Overview, Refusal, Rule, Settings, Store,
@@ -598,7 +599,7 @@ fn settings_reach_every_device_and_a_restored_backup_starts_a_new_generation() {
         relay: Some(Relay {
             address: "relay.example:443".into(),
             name: "relay".into(),
-            tls: vec!["sha256:ab".into(), "\"quoted\"".into()],
+            tls: ClientTls::PublicCa,
         }),
     };
     assert!(store.apply_settings(&settings, at(0)).unwrap());
