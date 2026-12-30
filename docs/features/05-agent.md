@@ -89,10 +89,10 @@ In our tests two agents sometimes had a path but no session, for up to a minute.
 
 ### The demo
 
-From PowerShell, in the repository folder. After the first build it takes about half a minute.
+On Linux with Docker, in the repository folder. After the first build it takes about half a minute.
 
-```powershell
-wsl -d MeshNetLab -u root -- bash apps/agent/lab/demo.sh
+```sh
+tests/network-lab/run.sh agent
 ```
 
 It builds three small internets side by side, each with two home routers, and removes them afterwards. `laptop` and `server` are behind different routers; `guest` is directly on the internet. Every device is a separate process with its own card. The programs that use the network are the ordinary `ping` and a small Python file copier.
@@ -176,9 +176,9 @@ What to look for:
 
 Two more situations take longer, so they are separate:
 
-```powershell
-wsl -d MeshNetLab -u root -- bash apps/agent/lab/demo.sh outage
-wsl -d MeshNetLab -u root -- bash apps/agent/lab/demo.sh speed
+```sh
+tests/network-lab/run.sh agent outage
+tests/network-lab/run.sh agent speed
 ```
 
 **`outage`** stops everything, relay included, for two minutes. In two runs the first ping was answered 1.8 to 6.4 seconds after the internet came back, both with programs trying all the while and with nobody trying. In the second run a download that had been under way also finished intact, after a pause of 122 seconds. In the first, our copier had been told to give up after 120.
@@ -197,15 +197,13 @@ One longer run, 260 seconds at full speed on the direct path, moved 27 GB at abo
 
 ### The tests
 
-On Windows, and then in the lab:
+On Linux or Windows:
 
-```powershell
-$env:Path += ";$HOME\.cargo\bin"
+```sh
 cargo test -p meshnet-agent
-wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-agent /root/.cargo/bin/cargo test -p meshnet-agent
 ```
 
-Expect 33 passes on Windows and 31 on Linux. The extra two are about things that only Windows lacks: `wintun.dll`, and the ability to be a gateway.
+Expect 31 passes on Linux and 33 on Windows. The extra two are about things that only Windows lacks: `wintun.dll`, and the ability to be a gateway.
 
 ## 5. Two machines by hand
 

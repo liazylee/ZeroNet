@@ -12,15 +12,17 @@
 #        demo.sh speed    throughput of a release build, with and without TLS to the relay
 #                         (about a minute)
 #
-# Run as root in the lab. Everything it creates starts with "ag5" and is removed
-# at the end, also after Ctrl-C.
+# Run as root in the lab (tests/network-lab/run.sh agent). Everything it creates starts with
+# "ag5" and is removed at the end, also after Ctrl-C.
 set -euo pipefail
 
 mode=${1:-story}
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
+[ "$(id -u)" = 0 ] || { echo "this needs root. Without it: tests/network-lab/run.sh agent"; exit 1; }
 export PATH="$PATH:/root/.cargo/bin"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/target-agent}"
+command -v cargo >/dev/null || { echo "root has no Rust. Use tests/network-lab/run.sh agent instead"; exit 1; }
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/meshnet-target}"
 marker='MESHNET-SECRET!!' # 16 bytes, the most that ping can repeat
 
 exec 9>/run/ag5-demo.lock
@@ -147,6 +149,7 @@ make_internet() { # make_internet NAME
     local ns
     for ns in laptop ra net rb server guest; do
         ip netns add "$net-$ns"
+        ip netns exec "$net-$ns" sysctl -qw net.ipv4.ip_forward=0 # or it does what this computer does
         ip -n "$net-$ns" link set lo up
     done
     connect "$net-laptop" ag5eth 10.1.0.2 "$net-ra" ag5lan 10.1.0.1

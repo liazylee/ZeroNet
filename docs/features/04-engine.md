@@ -174,10 +174,9 @@ Choices made while building:
 
 ## 5. Try it yourself
 
-Run these in PowerShell from the repository root.
+Run these from the repository root.
 
-```powershell
-$env:Path += ";$HOME\.cargo\bin"
+```sh
 cargo run -q -p meshnet-engine --example decisions
 ```
 
@@ -222,16 +221,15 @@ server counted, for packets coming in: Direction {
 
 Look at step 5: the same packet is allowed out and denied in. In step 6 only `server` got the new config, and that was enough.
 
-**The tests**, on Windows and then in the [Linux lab](../README.md#the-test-lab):
+**The tests**, on Linux or Windows:
 
-```powershell
+```sh
 cargo test -p meshnet-engine
-wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-engine /root/.cargo/bin/cargo test -p meshnet-engine
 ```
 
-Expect 39 passes on each: 1 for the probe secret, 8 for the config, 17 for the engine, 13 for networks behind a gateway. One more is skipped because it waits for the real 90 seconds. To run it, which takes about two and a half minutes, and rarely four:
+Expect 39 passes: 1 for the probe secret, 8 for the config, 17 for the engine, 13 for networks behind a gateway. One more is skipped because it waits for the real 90 seconds. To run it, which takes about two and a half minutes, and rarely four:
 
-```powershell
+```sh
 cargo test -p meshnet-engine --test engine -- --ignored
 ```
 

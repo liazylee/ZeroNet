@@ -1,13 +1,14 @@
 """Clients that behave badly, and a steady ping, for demo.sh.
 
-usage: crowd.py SOCKET SECONDS     one client that never reads stays connected; meanwhile
-                                   100 clients at a time ask, wave after wave
+usage: crowd.py SOCKET             one client that never reads stays connected; meanwhile
+                                   100 clients at a time ask, wave after wave, until SIGTERM
        crowd.py SOCKET say TEXT    says TEXT to the agent, then prints what it answers
        crowd.py ping ADDRESS COUNT one ping after the other
 """
 
 import json
 import os
+import signal
 import socket
 import struct
 import sys
@@ -70,19 +71,20 @@ def ping(address, count):
 
 
 def main():
-    place, what = sys.argv[1], sys.argv[2]
+    place, *more = sys.argv[1:]
     if place == "ping":
-        ping(what, int(sys.argv[3]))
+        ping(more[0], int(more[1]))
         return
-    if what == "say":
+    if more:  # say TEXT
         client = connect(place)
-        client.sendall(sys.argv[3].encode())
+        client.sendall(more[1].encode())
         sys.stdout.buffer.write(read(client))
         return
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
     silent = connect(place)
-    end = time.monotonic() + float(what)
     answers, waves = [], 0
-    while time.monotonic() < end:
+    while not stop.is_set():
         start = threading.Barrier(100)
         clients = [threading.Thread(target=ask, args=(place, start, answers)) for _ in range(100)]
         for client in clients:

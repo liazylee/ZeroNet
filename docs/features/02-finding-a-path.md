@@ -112,10 +112,10 @@ Our own small STUN client, path logic and relay, instead of a complete ICE libra
 
 ## Try it yourself
 
-From PowerShell, in the repository folder. The first build takes longer; after that, about 30 seconds.
+On Linux with Docker, in the repository folder. The first build takes longer; after that, about 30 seconds.
 
-```powershell
-wsl -d MeshNetLab -u root -- bash crates/connectivity/lab/demo.sh
+```sh
+tests/network-lab/run.sh connectivity
 ```
 
 It builds four separate little internets and removes them afterwards. Output from a real run; ids, times and ports will differ a little:
@@ -207,14 +207,13 @@ What to look for:
 - **(d)** Both devices share one public address, and this router does not send packets back in. They meet at the local addresses `10.1.0.2` and `10.1.0.3`. Here the programs were told to listen on "any address" (`0.0.0.0`) and found their local one themselves.
 - **"dropped" by the relay** is normal in the first moments: one device was logged in slightly before the other, so its first messages had nobody to go to.
 
-The tests, on Windows and then in the lab:
+The tests, on Linux or Windows:
 
-```powershell
+```sh
 cargo test -p meshnet-connectivity -p meshnet-relay
-wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-connectivity /root/.cargo/bin/cargo test -p meshnet-connectivity -p meshnet-relay
 ```
 
-Expect 64 passes on each: 16 for formats and signatures, 26 for path logic, 10 for the relay and the whole thing together, 12 for its [TLS](08-relay-tls.md).
+Expect 64 passes: 16 for formats and signatures, 26 for path logic, 10 for the relay and the whole thing together, 12 for its [TLS](08-relay-tls.md).
 
 ### Two traps we fell into
 

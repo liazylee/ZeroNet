@@ -59,30 +59,35 @@ A feature is finished only when its page is, and its commands have been run as w
 
 ## The test lab
 
-`MeshNetLab` is an Ubuntu system in WSL2 where we can be root, create virtual network cards, and simulate routers with network namespaces. From PowerShell: `wsl -d MeshNetLab -u root`. The repository is at `/mnt/c/Users/ADMIN/Documents/jobs/MeshNet`; Rust is in `/root/.cargo/bin`.
+The demos create virtual network cards and simulate routers with network namespaces, which needs root. `tests/network-lab/run.sh` gives them that without touching your computer: each runs in a Docker container of its own, without a network and with the repository read-only.
+
+```sh
+tests/network-lab/run.sh                 # all seven, side by side, about a minute after the first build
+tests/network-lab/run.sh agent outage    # one of them, with its option
+tests/network-lab/run.sh shell           # a root shell in the lab
+```
+
+You need Linux, a Rust toolchain from [rustup](https://rustup.rs) and [Docker](https://docs.docker.com/engine/install/). Whoever may use Docker is as powerful as root. The kernel is your own; it loads modules such as `nf_tables`, or WireGuard for `tunnel kernel`, when a demo asks for them.
+
+Without Docker, for example in a virtual machine, root can run the scripts directly. Root itself needs Rust then, and on Ubuntu 24.04 the packages that `tests/network-lab/Dockerfile` lists: `bash apps/agent/lab/demo.sh`. They build into `/root/meshnet-target`, which stays until you delete it.
+
+Until the end of 2026 the lab was an Ubuntu in WSL2 with kernel 5.15, and the outputs on the feature pages are from there unless they say otherwise.
 
 Traps we found:
+- A new network namespace starts with the IPv4 settings of the **computer**, not with the kernel's defaults. Where Docker runs, forwarding is on, so every simulated laptop is a router. Our demos switch it off first. WSL hid this.
 - A simulated router must **drop** uninvited incoming packets in its `input` chain, or hole punching fails for a reason real routers don't have.
-- This kernel has no `netem`. Packet loss can be made with an nft rule (`numgen random mod 100 < 5 drop`); delay must be injected in our own test code.
+- The WSL kernel has no `netem`, so packet loss is made with an nft rule (`numgen random mod 100 < 5 drop`), and delay is injected in our own test code.
 - The clock in WSL can jump. We measured 12.5 seconds ahead for a tenth of a second, every five seconds. Measure time with `/proc/uptime`, not the time of day, and suspect the clock when a test fails once in fifty runs.
 - Network namespaces do not separate processes: `pkill` in one also hits programs in the others.
+- Two fixed durations that should overlap will one day not, on a busy computer. Let one end the other.
 
-## Running everything on another computer
+## Running the tests
 
-**Tests**, on Linux, macOS or Windows, with a stable [Rust](https://rustup.rs) and a C compiler:
+On Linux, macOS or Windows, with a stable [Rust](https://rustup.rs) and a C compiler:
 
 ```sh
 cargo test --workspace
 cargo test --release --workspace -- --ignored   # the slow ones, about four minutes
-```
-
-**Demos**, only on Linux and only as root, best in a virtual machine. They create network namespaces and remove them again. Root itself needs Rust. On Ubuntu 24.04:
-
-```sh
-apt install build-essential nftables iproute2 iputils-ping tcpdump conntrack iperf3 curl openssl python3 python3-cryptography
-for demo in crates/tunnel crates/connectivity crates/gateway apps/relay apps/agent apps/control apps/cli; do
-    bash $demo/lab/demo.sh || echo "FAILED: $demo"
-done
 ```
 
 On macOS nothing has ever been run. The compiler accepts everything for Apple Silicon. `meshnet-agent run` says that it is not supported there.
