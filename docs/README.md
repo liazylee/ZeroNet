@@ -39,7 +39,7 @@ A feature is finished only when its page is, and its commands have been run as w
 Traps we found:
 - A simulated router must **drop** uninvited incoming packets in its `input` chain, or hole punching fails for a reason real routers don't have.
 - This kernel has no `netem`. Packet loss can be made with an nft rule (`numgen random mod 100 < 5 drop`); delay must be injected in our own test code.
-- The clock in WSL can jump. Measure time with `/proc/uptime`, not the time of day.
+- The clock in WSL can jump. We measured 12.5 seconds ahead for a tenth of a second, every five seconds. Measure time with `/proc/uptime`, not the time of day, and suspect the clock when a test fails once in fifty runs.
 - Network namespaces do not separate processes: `pkill` in one also hits programs in the others.
 
 ## The original plan
