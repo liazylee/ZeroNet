@@ -10,7 +10,25 @@ Whoever sends the token that `meshnet-control init` showed:
 authorization: Bearer meshnet-admin-<64 hexadecimal digits>
 ```
 
-Never put it in an address or on a command line, where others can see it. With curl, keep the whole header line in a file that only you can read, and pass `-H @admin.header`. A token in the address (`?token=`) is not accepted.
+Never put it in an address or on a command line, where others can see it. A token in the address (`?token=`) is not accepted.
+
+## Is it the right server?
+
+Whoever gets the token rules the network, so check that before sending it. The server's certificate is `tls.crt` in its folder. It is public: copy it to where you work. It always says `meshnet`, wherever the server runs. With curl, one file that only you can read holds all of this:
+
+```text
+silent
+show-error
+cacert = "admin.crt"
+connect-to = "::203.0.113.1:8070"
+header = "authorization: Bearer meshnet-admin-..."
+```
+
+```sh
+curl -K admin.curl https://meshnet/v1/admin/status
+```
+
+curl trusts nothing but that certificate then. **Never use `-k`:** it sends the token to whoever answers. Each connection carries one request, and the server ends slow ones, see [the other contract](../device-sync/README.md#the-join-line).
 
 ## Pages
 
@@ -66,6 +84,7 @@ An audit entry. `version` is the version of the network after this:
 | 401 | `not_admin` |
 | 404 | `unknown_device`, `unknown_rule`, `no_such_page` |
 | 405 | `wrong_method` |
+| 408 | `too_slow`: the body did not come within 5 seconds |
 | 409 | `wrong_fingerprint`, `wrong_state`, `name_taken`, `tunnel_key_taken`, `no_address` |
 | 413 | `bad_request`: the body is larger than 16 KiB |
 | 500 | `internal`: the server's own log says more |

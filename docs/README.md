@@ -18,7 +18,7 @@ MeshNet is a learning project: build a mesh VPN to understand the technology and
 | 3 | [Addresses and access rules](features/03-addresses-and-access.md) | Decision logic on Windows and Linux; access rules are applied by the engine |
 | 4 | [The engine](features/04-engine.md) | Joins identity, access rules and tunnel; tested in memory on Windows and Linux |
 | 5 | [The agent](features/05-agent.md) | The first program you can run; works in the Linux lab, its network card is untested on Windows |
-| 6 | [The control server](features/06-control-server.md) | Knows who is in the network; runs on Windows and Linux, but only an example program talks to it so far |
+| 6 | [The control server](features/06-control-server.md) | Knows who is in the network, and is protected by TLS; runs on Linux (without TLS also tried on Windows), but only an example program talks to it so far |
 | 7 | [The subnet gateway](features/07-subnet-gateway.md) | Reaches machines that cannot run MeshNet, through a Linux gateway; works in the Linux lab |
 | 8 | [TLS for the relay](features/08-relay-tls.md) | TLS 1.3 with a self-made certificate that every device knows; tested on Windows and Linux, attacked in the Linux lab |
 | 9 | [Asking the running agent](features/09-status-and-diagnose.md) | `meshnet status`, `peers`, `diagnose`, and a warning about networks with the same addresses; works in the Linux lab, a real agent on Windows is untested |
@@ -27,10 +27,9 @@ MeshNet is a learning project: build a mesh VPN to understand the technology and
 
 The next step is to let the agent use the control server. Until then configs are still copied by hand. It needs, in this order:
 
-1. TLS for the control server. The certificate code of the relay (`crates/tls`) was made for both.
-2. Networks behind a gateway in the server's rules and snapshots. It refuses them so far.
-3. An agent that registers, asks for its snapshot instead of reading a file, and stops when the lease has ended.
-4. A relay that hears from the server who may talk to whom, instead of a fixed list.
+1. Networks behind a gateway in the server's rules and snapshots. It refuses them so far.
+2. An agent that registers, asks for its snapshot instead of reading a file, and stops when the lease has ended. The example `apps/control/examples/device.rs` shows the conversation.
+3. A relay that hears from the server who may talk to whom, instead of a fixed list.
 
 Smaller things, each explained on its page:
 
@@ -39,6 +38,7 @@ Smaller things, each explained on its page:
 | UDP answers over 1252 bytes from a machine behind a gateway are lost. This matters for cameras | [07](features/07-subnet-gateway.md) |
 | Direct test messages show the sender's path id to anybody on the way | [08](features/08-relay-tls.md) |
 | Somebody who keeps breaking a connection can fill the agent's log with `path is` and `no path` lines | [08](features/08-relay-tls.md) |
+| Strangers can take all places of the control server for five seconds at a time, again and again | [06](features/06-control-server.md) |
 | If the clocks of two devices were both set back, an attacker with recordings can keep them apart | [04](features/04-engine.md) |
 | No real network card yet on Windows, none at all on macOS; nothing tried on the real internet | [05](features/05-agent.md) |
 | No system service, no installer, no web page | [plan](TODO/12-开发顺序与验证计划.md) |

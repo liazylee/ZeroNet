@@ -1,6 +1,6 @@
 # 06: The control server, one place that knows who is in the network
 
-> **The server works, but nothing real uses it yet.** The [agent](05-agent.md) still reads its config file; learning to ask this server is the next step. The server has **no encryption of its own (TLS)**, so it only listens on its own computer. It was tested on Windows and in the Linux lab, never on the internet.
+> **The server works, but nothing real uses it yet.** The [agent](05-agent.md) still reads its config file; learning to ask this server is the next step. It was tested in the Linux lab, never on the internet. An earlier version without TLS was also tested on Windows.
 
 ## 1. What problem does this solve?
 
@@ -29,10 +29,18 @@ It does **not** carry your data. That still goes directly from device to device,
 ### How a laptop gets in
 
 1. **The laptop has two keys of its own**, as before ([decision 0004](../../records/decisions/0004-device-identity.md)). The secret halves never leave it.
-2. **It introduces itself.** It gets one line from you, `http://...#7a68...`. The part after `#` is the public key of the server, so that nobody else can play the server. It sends its name and its public keys. The server puts it on a waiting list and answers `pending`. The laptop now knows nothing about the network, not even how many devices there are.
+2. **It introduces itself.** It gets one line from you, `https://...#7a68...,sha256:c573...`. The part after `#` is the public key of the server and the fingerprint of its certificate, so that nobody else can play the server. It sends its name and its public keys. The server puts it on a waiting list and answers `pending`. The laptop now knows nothing about the network, not even how many devices there are.
 3. **You compare.** The laptop shows a **fingerprint** on its own screen: `e5f4-9b12-b8ed-5f12-8674`. Your list shows one too. If they are the same, it is really this laptop that waits, and not a stranger who chose the same name. You cannot skip this: the server wants the fingerprint in your approval.
 4. **It becomes a member.** The server picks a free address, `10.77.0.2`. The address, the entry in the log and the new version number are written together, or not at all.
 5. **You allow something**: laptop may use `tcp/443` on `desk`. Only now do the two devices hear of each other. A third device hears nothing.
+
+### Why the line has two keys in it
+
+The laptop's first words already say who it is, and yours contain the admin token. So both must know who listens **before** they speak. That is the work of TLS, as [for the relay](08-relay-tls.md): the server makes a certificate at its first start, and whoever has the line accepts exactly that one. No domain and no certificate authority are needed.
+
+The other key signs the snapshots. A proxy or a certificate authority can stand between device and server, and still nobody but the server itself can say who is in the network.
+
+If somebody copies the line and loses its end, what is left is `https://...#7a68...`. It means "a public authority must confirm the certificate". None ever confirms one that the server made itself, so the laptop gets an error and never a connection with less protection.
 
 ### How a device hears of a change
 
@@ -86,7 +94,10 @@ Whatever the server has confirmed is on the disk. The most important rules are n
 
 ## 3. What did we choose, and what did we reject?
 
-SQLite instead of a database server, signed requests instead of logins, one open question instead of asking all the time: compared in [decision 0006](../../records/decisions/0006-control-server.md). Choices made while building:
+SQLite instead of a database server, signed requests instead of logins, one open question instead of asking all the time: compared in [decision 0006](../../records/decisions/0006-control-server.md). How to recognise the server: [decision 0010](../../records/decisions/0010-control-server-tls.md). Choices made while building:
+
+- **TLS is what happens if you say nothing.** `--listen-without-encryption` switches it off, and the name says what you get. Use it if a proxy on the same computer does the TLS, or to look at what travels.
+- **One connection, one request.** Anybody who finds the server can connect to it. So each connection must have an end: 5 seconds for the TLS handshake, 5 for the head of the request, 5 for the rest. Only a question of a member may stay open longer. If a connection could carry many requests, a client that never reads the answers could keep its place for ever.
 
 - **Only members compete for names and keys.** The first plan was that no two registrations could have the same tunnel key. But public keys are public: a stranger could register yours before you, and lock you out.
 - **An approval works from every state.** You can take back a mistake. A device that returns gets a new address and none of its old rules.
@@ -103,7 +114,7 @@ Our code took care of that with the right order and a comment. When we turned th
 
 ### The demo
 
-On Linux with Docker, in the repository folder. After the first build it takes about six seconds.
+On Linux with Docker, in the repository folder. After the first build it takes about ten seconds.
 
 ```sh
 tests/network-lab/run.sh control
@@ -113,31 +124,27 @@ It runs the real server, uses `curl` as the admin, and a [small example program]
 
 ```text
 --- 1. A new network
-the admin token: meshnet-admin-12098de3... (78 characters, shown once)
-asked to listen for everybody, it says:
-  error: 0.0.0.0:8070 can be reached from other computers, and this server has no encryption yet.
-  Anyone on the way could read the admin token and take over the network. Listen on
-  127.0.0.1, or add --listen-without-encryption if you know that nobody can listen.
+the admin token: meshnet-admin-a537f84b... (78 characters, shown once)
 settings changed: every device will be told
-ready: network home with 10.77.0.0/24, version 2, on http://127.0.0.1:8070
-devices join with http://127.0.0.1:8070#be5b908b398b047705827ff5af7204283dcff9a98a4f8e357933134b570d2bc9
+ready: network home with 10.77.0.0/24, version 2, on https://127.0.0.1:8070
+devices join with https://127.0.0.1:8070#237318dd5e6f8aa7e48be1adbb1705ee2973336e809ca76c422d4f303e5ef1b0,sha256:e7731f6f0932df497aa397da31229df2057684738cb1112104aa218b5ce40844
 --- 2. Two devices ask to join
 device 1 is pending
-  laptop shows on its own screen: e6c1-98d0-cd5e-4806-f975
+  laptop shows on its own screen: ce59-5ba2-b7ba-34ad-b3df
   laptop heard: refused, pending: this device is pending, not approved
 device 2 is pending
-  desk shows on its own screen: 369e-9eb2-84f9-d935-bcad
+  desk shows on its own screen: 3fa3-82cb-6fc4-3ccb-9c82
   desk heard: refused, pending: this device is pending, not approved
 the admin sees:
-  1  laptop  pending  e6c1-98d0-cd5e-4806-f975
-  2  desk    pending  369e-9eb2-84f9-d935-bcad
+  1  laptop  pending  ce59-5ba2-b7ba-34ad-b3df
+  2  desk    pending  3fa3-82cb-6fc4-3ccb-9c82
 --- 3. The admin compares the fingerprints and approves
 a wrong fingerprint: 409 wrong_fingerprint
 laptop: 200, address 10.77.0.2
 desk: 200, address 10.77.0.3
 --- 4. One rule. Both devices are already waiting for news
 the admin gets: {"id":1,"source":1,"destination":2,"service":"tcp/443"}
-both know after 540 ms:
+both know after 560 ms:
   laptop heard: version 6: I am laptop 10.77.0.2; peers: [desk 10.77.0.3]; rules: [laptop -> desk tcp/443]
   desk heard: version 6: I am desk 10.77.0.3; peers: [laptop 10.77.0.2]; rules: [laptop -> desk tcp/443]
   guest heard: version 6: I am guest 10.77.0.4; peers: []; rules: []
@@ -153,37 +160,43 @@ the admin's page, wrong token:  401 not_admin
   as received:            Signature Verified Successfully
   one digit of 443 changed: Signature Verification Failure
 --- 7. kill -9 in the middle of many changes, three times
-  round 1: 151 rules confirmed, 0 of them lost; 1 written but not confirmed in time; file check: ok
-  round 2: 302 rules confirmed, 0 of them lost; 2 written but not confirmed in time; file check: ok
-  round 3: 451 rules confirmed, 0 of them lost; 3 written but not confirmed in time; file check: ok
-  both devices found the server again and have version 460
+  round 1: 154 rules confirmed, 0 of them lost; 0 written but not confirmed in time; file check: ok
+  round 2: 304 rules confirmed, 0 of them lost; 0 written but not confirmed in time; file check: ok
+  round 3: 451 rules confirmed, 0 of them lost; 1 written but not confirmed in time; file check: ok
+  both devices found the server again and have version 458
 --- 8. The laptop is stolen. The admin removes it while both devices wait for news
-both know after 530 ms:
+both know after 570 ms:
   laptop heard: refused, removed: this device is removed, not approved
-  desk heard: version 461: I am desk 10.77.0.3; peers: []; rules: []
+  desk heard: version 459: I am desk 10.77.0.3; peers: []; rules: []
 the next device gets 10.77.0.5, not 10.77.0.2, which rests for a day
 --- 9. A recorded request, and a clock that goes wrong for a while
 a request is recorded on the way:             200 a snapshot
-the clock is 299 s ahead, the same again:     401 repeated
+the clock is 300 s ahead, the same again:     401 repeated
 somebody sets it back, the same again:        401 repeated
 --- 10. The log
-   462  admin     device approved: new-laptop (device 4), fingerprint 7802-89c0-7b20-4bbc-6474, address 10.77.0.5
-   461  device 4  asked to join: new-laptop (device 4), fingerprint 7802-89c0-7b20-4bbc-6474
-   461  admin     device removed: laptop (device 1), address 10.77.0.2, rules: 455
-   460  admin     rule added: rule 455: laptop -> desk udp/35024
+   460  admin     device approved: new-laptop (device 4), fingerprint a18c-6370-3809-872b-bb36, address 10.77.0.5
+   459  device 4  asked to join: new-laptop (device 4), fingerprint a18c-6370-3809-872b-bb36
+   459  admin     device removed: laptop (device 1), address 10.77.0.2, rules: 453
+   458  admin     rule added: rule 453: laptop -> desk udp/33027
   ...
      1  console   network created: home with 10.77.0.0/24
      2  console   settings changed: lease 86400 s, STUN 203.0.113.1:3478, relay 203.0.113.1:8080
-     2  device 1  asked to join: laptop (device 1), fingerprint e6c1-98d0-cd5e-4806-f975
-     2  device 2  asked to join: desk (device 2), fingerprint 369e-9eb2-84f9-d935-bcad
-     3  admin     device approved: laptop (device 1), fingerprint e6c1-98d0-cd5e-4806-f975, address 10.77.0.2
-     4  admin     device approved: desk (device 2), fingerprint 369e-9eb2-84f9-d935-bcad, address 10.77.0.3
-     4  device 3  asked to join: guest (device 3), fingerprint 3bd3-a6c0-cb0f-0449-a310
+     2  device 1  asked to join: laptop (device 1), fingerprint ce59-5ba2-b7ba-34ad-b3df
+     2  device 2  asked to join: desk (device 2), fingerprint 3fa3-82cb-6fc4-3ccb-9c82
+     3  admin     device approved: laptop (device 1), fingerprint ce59-5ba2-b7ba-34ad-b3df, address 10.77.0.2
+     4  admin     device approved: desk (device 2), fingerprint 3fa3-82cb-6fc4-3ccb-9c82, address 10.77.0.3
+     4  device 3  asked to join: guest (device 3), fingerprint cb48-66ef-49aa-fb17-2857
   DELETE FROM audit: the audit log is append-only
   UPDATE audit SET actor = 'nobody': the audit log is append-only
 --- 11. What could somebody on the way read?
-  in 728019 recorded bytes: secret keys 0 times, the admin token 474 times
-  The token is the reason why this server must stay on 127.0.0.1 until it has TLS.
+  with-tls,    2233883 bytes: the admin token 0 times, virtual addresses 0 times, secret keys 0 times
+  without-tls,  20105 bytes: the admin token 1 times, virtual addresses 5 times, secret keys 0 times
+--- 12. Somebody on the way plays the server, with a certificate of their own
+desk says: it shows a certificate that is not in `tls`. Either it was given a new one, or something ...
+the admin's curl: (60) SSL certificate problem: self-signed certificate
+the attacker: 0 connections accepted, 2 refused, 0 bytes read, the admin token 0 times, virtual addresses 0 times
+the same with the fingerprint of the attacker in the join line:
+the attacker: 2 connections accepted, 0 refused, 1607 bytes read, the admin token 0 times, virtual addresses 2 times
 RESULT: PASS
 ```
 
@@ -196,9 +209,10 @@ What to look for:
 - **7: `kill -9`** ends a program without any warning. Six programs were adding rules at that moment. Python then reads the database file directly. A rule that is "written but not confirmed" is normal: the server was killed after writing and before answering.
 - **8: the next device** gets `.5`. The laptop's `.2` rests.
 - **9: the clock.** The server alone is shown a clock that runs five minutes ahead and is then set back.
-- **11: the admin token can be read** on the way. No secret key can.
+- **11: the same search twice.** With TLS it finds nothing. For the second recording the server runs with `--listen-without-encryption`, and one question of the admin is enough to give the token away. No secret key ever travels.
+- **12: the attacker** is a program that shares no code with ours. In the first attempt only the fingerprint stops it. In the second the desk was given the wrong fingerprint, and the attacker reads what the desk asks and gets. So copy the line from the server itself, over a way you trust. Even then the attacker cannot change a snapshot, because the server's own key signs it.
 
-A second run takes about half a minute. There a [device written in Python](../../apps/control/lab/stranger.py), from the contract alone, meets the server; the disk gets full; and four admins and twelve devices do everything at once while the server is killed again and again:
+A second run takes less than a minute. There a [device written in Python](../../apps/control/lab/stranger.py), from the contract alone, meets the server; the disk gets full; a thousand strangers connect and say nothing; and four admins and twelve devices do everything at once while the server is killed again and again:
 
 ```sh
 tests/network-lab/run.sh control stress
@@ -215,14 +229,18 @@ tests/network-lab/run.sh control stress
   ok  with space again it goes on, without a restart
   ok  0 confirmed rules lost, 0 too many
   ok  the file is sound
+--- A thousand strangers connect and say nothing
+  ok  with all places taken, a member is sent away
+  ok  after 5.0 s the strangers are gone, and it gets in
+  ok  the server can still write to its database
 --- Four admins, twelve devices, and kill -9 now and then, for half a minute
-  the admins got: {200: 7075, 409: 840, 201: 3853, 204: 1174, 'no answer': 181, 404: 15}
+  the admins got: {200: 9027, 409: 1227, 201: 4814, 204: 1530, 404: 11, 'no answer': 894}
   ok  the server never failed
   ok  complaints of the devices: []
-  ok  12 members, all inside the network
-  ok  none of the 111 resting addresses is in use
-  ok  5776 log entries, no version missing
-  ok  of 111 addresses given back, 0 were given out again before the lease ended
+  ok  11 members, all inside the network
+  ok  none of the 136 resting addresses is in use
+  ok  7283 log entries, no version missing
+  ok  of 136 addresses given back, 0 were given out again before the lease ended
   ok  the file is sound
 RESULT: PASS
 ```
@@ -248,8 +266,8 @@ token=$(./target/debug/meshnet-control init /tmp/mn-control home 10.77.0.0/24)
 ```
 
 ```text
-ready: network home with 10.77.0.0/24, version 1, on http://127.0.0.1:8070
-devices join with http://127.0.0.1:8070#c7c85f5c0a71364d54c7222ae4c3bd70e00d447eadf0e49edf230fa7410cc6e3
+ready: network home with 10.77.0.0/24, version 1, on https://127.0.0.1:8070
+devices join with https://127.0.0.1:8070#6870eade41eabe90cf34c7e2726bfcb56aaea2a69d50ff9b379d151dccfe5a6f,sha256:427165c638d268606993d6a93aa1d5ab37b0add177df4bc6976fc5d201ca612d
 ```
 
 **Terminal 3, two devices.** Put your own line in place of `JOIN`, in quotes:
@@ -264,16 +282,23 @@ join='JOIN'
 
 ```text
 device 1 is pending
-484b-b286-b33d-b4ab-c39e
+6b12-9649-a554-f5df-e4cf
 device 2 is pending
-7006-1a05-3213-4af3-3b3d
+386d-25ec-bdcb-c73c-a15c
 ```
 
-**Terminal 1 again.** See who waits, and compare:
+**Terminal 1 again.** Tell curl once where the server is, how to recognise it, and who you are. Only you can read that file. Then see who waits, and compare:
 
 ```sh
-api=http://127.0.0.1:8070/v1/admin
-admin() { curl -sS -H "Authorization: Bearer $token" "$@" | python3 -m json.tool; }
+(umask 077; cat > /tmp/mn-admin.curl) <<END
+silent
+show-error
+cacert = "/tmp/mn-control/tls.crt"
+connect-to = "::127.0.0.1:8070"
+header = "authorization: Bearer $token"
+END
+api=https://meshnet/v1/admin
+admin() { curl -K /tmp/mn-admin.curl "$@" | python3 -m json.tool; }
 admin $api/devices | grep -E '"(id|name|state|fingerprint)"'
 ```
 
@@ -281,20 +306,20 @@ admin $api/devices | grep -E '"(id|name|state|fingerprint)"'
             "id": 1,
             "name": "laptop",
             "state": "pending",
-            "fingerprint": "484b-b286-b33d-b4ab-c39e",
+            "fingerprint": "6b12-9649-a554-f5df-e4cf",
             "id": 2,
             "name": "desk",
             "state": "pending",
-            "fingerprint": "7006-1a05-3213-4af3-3b3d",
+            "fingerprint": "386d-25ec-bdcb-c73c-a15c",
 ```
 
-(Other users of the computer can see the arguments of `curl`, and so the token, while it runs. For a real network, keep the header in a file and use `-H @file`, as the demo does.)
+(The certificate says `meshnet` wherever the server runs, so that is the name in the address. To work from another computer, copy `tls.crt` there. It is public.)
 
 Approve both, with the fingerprints that **your** devices showed, and allow something:
 
 ```sh
-admin $api/devices/1/approve -d '{"fingerprint": "484b-b286-b33d-b4ab-c39e"}'
-admin $api/devices/2/approve -d '{"fingerprint": "7006-1a05-3213-4af3-3b3d"}'
+admin $api/devices/1/approve -d '{"fingerprint": "6b12-9649-a554-f5df-e4cf"}'
+admin $api/devices/2/approve -d '{"fingerprint": "386d-25ec-bdcb-c73c-a15c"}'
 admin $api/rules -d '{"source": 1, "destination": 2, "service": "tcp/443"}'
 ```
 
@@ -314,15 +339,30 @@ admin $api/audit | grep -E '"(version|actor|action|detail)"'
 Terminal 3 shows:
 
 ```text
-[  0.01s] version 4: I am desk 10.77.0.3; peers: [laptop 10.77.0.2]; rules: [laptop -> desk tcp/443]
-[  2.03s] version 5: I am desk 10.77.0.3; peers: []; rules: []
+[  0.11s] version 4: I am desk 10.77.0.3; peers: [laptop 10.77.0.2]; rules: [laptop -> desk tcp/443]
+[  2.52s] version 5: I am desk 10.77.0.3; peers: []; rules: []
 ```
 
 Stop both programs with Ctrl-C and clean up:
 
 ```sh
-rm -r /tmp/mn-control /tmp/mn-laptop /tmp/mn-desk
+rm -r /tmp/mn-control /tmp/mn-laptop /tmp/mn-desk /tmp/mn-admin.curl
 ```
+
+### For other computers
+
+Write the address of one network card into `control.toml`, or `0.0.0.0:8070` for all of them, and start the server again:
+
+```text
+ready: network home with 10.77.0.0/24, version 5, on https://0.0.0.0:8070
+devices join with https://<address of this computer>:8070#6870eade...,sha256:427165c6...
+```
+
+The server cannot know which of its addresses the devices can reach, so you fill that in. **We have only tried this on one computer and between simulated networks.** Read [what is not safe](#5-what-works-what-doesnt-what-is-unproven) before you do it on the internet.
+
+`tls.key` and `tls.crt` lie in the server's folder. If one of them is missing, the server does not start, because a new pair would lock out every device. If both are missing, for example in a backup made before there was TLS, it makes a new pair, and every device needs the new line.
+
+**With a public authority**, copy its `privkey.pem` to `tls.key` and its `fullchain.pem` to `tls.crt`, after every renewal too; the server notices within seconds and disconnects nobody. Give devices the line without the comma and what follows, with the name in the certificate as the address. The same goes for a proxy that has such a certificate; then start the server with `--listen-without-encryption` on `127.0.0.1`. **We have tried neither with a real certificate.**
 
 ### The other commands
 
@@ -364,11 +404,11 @@ On Linux or Windows:
 cargo test -p meshnet-control-domain -p meshnet-storage -p meshnet-control
 ```
 
-Expect 60 passes: 13 for what travels, 17 for the database, 30 for the server. One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 526 to 532 milliseconds later, in five rounds. Of that, 500 are the pause in which the server gathers changes. Server and devices ran on the same computer, so this says nothing about a real network.
+Expect 71 passes: 17 for what travels, 17 for the database, 37 for the server. One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 526 to 532 milliseconds later, in five rounds. Of that, 500 are the pause in which the server gathers changes. Server and devices ran on the same computer, so this says nothing about a real network.
 
 ## 5. What works, what doesn't, what is unproven
 
-**Works**, tested on Windows and Linux. Where a server is needed it is the real one, with real connections, all on one computer:
+**Works**, tested on Linux. What does not concern TLS was also tested on Windows. Where a server is needed it is the real one, with real connections, all on one computer:
 
 | Claim | How it was tested |
 |---|---|
@@ -376,6 +416,11 @@ Expect 60 passes: 13 for what travels, 17 for the database, 30 for the server. O
 | A full network leaves nothing half done | Everything stored compared before and after |
 | Without a log entry nothing changes, and a change that breaks in the middle is undone | Each of the 10 kinds of change, with a log that cannot be written; a removal whose last step fails |
 | A device that is not approved, rejected or removed gets no snapshot, also if it was waiting | Real waiting requests |
+| With TLS, neither the admin token nor a virtual address can be read on the way | Linux lab: a recording of a whole story, searched by a program that finds both without TLS |
+| Somebody with another certificate hears nothing, neither from a device nor from `curl` | In memory with our own client; in the lab with an attacker and a client that share no code with ours |
+| Neither side falls back to an open connection, and a join line that lost its end gives no connection | Tests; the line was cut at every single place |
+| A replaced certificate is used without a restart, and open questions are still answered | The real program |
+| Whoever is silent or slow is thrown out, and a member that goes away leaves its place | Clients that stop at five different places, and one that sends a letter now and then. In the lab 1,000 silent strangers, while the server may have no more than 1,024 files open: a member got in after 5 seconds |
 | A forged, changed, repeated or old request is refused, also after a restart, and when the clock is set back | One by one; the restart with `kill -9`; the clock in the demo, with a server that is shown a false one |
 | A snapshot that is changed, for another device, for another question or older is refused | One by one, and with OpenSSL as a second opinion |
 | `kill -9` loses nothing that was confirmed | Six times during several hundred changes, and in both demos |
@@ -389,14 +434,14 @@ Expect 60 passes: 13 for what travels, 17 for the database, 30 for the server. O
 | A snapshot is enough to run a device | Two [engines](04-engine.md) built from two snapshots pass a packet, and stop when the rule is gone |
 | What the admin writes about the relay reaches the device unchanged | Each of the three ways to write `tls`: the config made from a snapshot equals the one from a file |
 
-We also removed or changed 54 single checks in the code, one at a time, and ran the tests again. Each time at least one test failed.
+We also removed or changed 65 single checks in the code, one at a time, and ran the tests again. Each time at least one test failed. Eleven of them are about TLS and the limits.
 
 **What is not safe:**
 
-- **No TLS.** Whoever is on the way can read the admin token and take over the network. The server therefore refuses any address but its own computer's, unless you add `--listen-without-encryption`. For now that means: a server to learn with.
 - **You must trust the server completely.** Whoever controls it can invent a device and approve it.
 - **Anybody who can reach it can fill the waiting list.** It has 100 places. New devices must then wait until you reject some.
-- **Slow clients are not cut off.** Somebody could open very many connections and leave them open.
+- **Strangers can still take all 900 places**, for 5 seconds at a time, again and again. Devices then keep what they have until their lease ends, but hear of no change. There is no limit for each address, because a whole office can be behind one.
+- **A new certificate must be told to every device by hand.** It is rarely needed: whoever could read `tls.key` could read `control.db` beside it, and then only a new network helps.
 - **The server's secret key lies unencrypted in `control.db`.** On Linux only its owner can read the file. On **Windows it gets the permissions of the folder**.
 - **There is one admin.** Whoever has the token can do everything, and the log only says "admin".
 - **The log is protected against our mistakes, not against someone who can write to the file.**
@@ -412,7 +457,7 @@ We also removed or changed 54 single checks in the code, one at a time, and ran 
 - **After a restored backup**, addresses given out since then are unknown to the server, and it may give them to somebody else within the lease.
 - **No web page.**
 
-**Unproven:** macOS (the server has never run there); a power failure (`kill -9` is not one; we only checked that the database is told to wait for the disk each time); more than 300 devices; running for days; a proxy in front of the server.
+**Unproven:** macOS (the server has never run there); a power failure (`kill -9` is not one; we only checked that the database is told to wait for the disk each time); more than 300 devices (more than 900 cannot wait at the same time); running for days; a proxy in front of the server; a certificate from a real authority. No security expert has reviewed this.
 
 ## 6. Where is the code?
 
@@ -423,8 +468,9 @@ In reading order:
 3. [`devices.rs`](../../crates/storage/src/devices.rs): registering, approving, removing. And `change` in [`lib.rs`](../../crates/storage/src/lib.rs): all or nothing.
 4. [`guard.rs`](../../apps/control/src/guard.rs): is this request fresh?
 5. [`device.rs`](../../apps/control/src/device.rs): the question that stays open. Then [`admin.rs`](../../apps/control/src/admin.rs).
-6. [`program.rs`](../../apps/control/tests/program.rs): the server killed in the middle of its work. [`engines.rs`](../../apps/control/tests/engines.rs): two devices made from two snapshots.
-7. [`lab/demo.sh`](../../apps/control/lab/demo.sh): the demo.
+6. [`join.rs`](../../crates/control-domain/src/join.rs): the line for devices. And [`connections.rs`](../../apps/control/src/connections.rs): how long anybody may take. TLS itself is in [`crates/tls`](08-relay-tls.md#6-where-is-the-code).
+7. [`program.rs`](../../apps/control/tests/program.rs): the server killed in the middle of its work. [`engines.rs`](../../apps/control/tests/engines.rs): two devices made from two snapshots. [`tls.rs`](../../apps/control/tests/tls.rs): strangers, impostors and slow clients.
+8. [`lab/demo.sh`](../../apps/control/lab/demo.sh): the demo.
 
 ## 7. Words to know
 
@@ -432,6 +478,7 @@ In reading order:
 |---|---|
 | **Control server** | Knows who is in the network and who may do what. Carries no data |
 | **Register** | A device introduces itself. That alone gives it nothing |
+| **Join line** | Where the server is and how to recognise it, in one line for each device |
 | **Member** | An approved device. It has an address |
 | **Fingerprint** | A short form of a device's public keys, for people to compare |
 | **Signature** | Proof that the owner of a key made exactly this text |

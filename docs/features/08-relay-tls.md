@@ -297,7 +297,7 @@ In reading order:
 6. [`relay_client.rs`](../../crates/connectivity/src/relay_client.rs) and [`apps/relay/src/lib.rs`](../../apps/relay/src/lib.rs): `connect` and `login`, where TLS comes before anything else.
 7. [`apps/relay/lab/attacker.py`](../../apps/relay/lab/attacker.py): the attacker.
 
-The crate knows nothing about relays. The control server can use it as it is.
+The crate knows nothing about relays. The [control server](06-control-server.md) uses it too.
 
 ## 7. Words to know
 

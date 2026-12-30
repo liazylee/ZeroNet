@@ -7,13 +7,14 @@ use std::time::{Duration, Instant};
 use common::{
     TestServer, WAIT,
     client::{News, now, send},
-    value,
+    limits, value,
 };
 use meshnet_control::admin::AdminToken;
 use meshnet_control_domain::{
     Identity, Nonce,
     request::{self, Asked},
 };
+use meshnet_storage::Settings;
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, net::TcpStream, time::sleep};
 
@@ -577,7 +578,8 @@ async fn an_answer_belongs_to_one_question() {
 #[ignore = "a measurement"]
 async fn how_long_until_300_devices_know() {
     const DEVICES: usize = 300;
-    let server = TestServer::start("many", "10.77.0.0/16");
+    let settings = Settings::default();
+    let server = TestServer::start_as("many", "10.77.0.0/16", &settings, limits(), true);
     let hub = server.join("hub").await;
     let mut devices = Vec::new();
     for n in 0..DEVICES {

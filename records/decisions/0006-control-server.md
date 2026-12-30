@@ -37,6 +37,8 @@ Four additions to the plan: approving needs the fingerprint; a snapshot repeats 
 
 After the review: news are held back for half a second, or hundreds of quick changes would cost a device as many requests, and it would be told to be quiet just before the change that matters. `restored` always makes a new admin token, because the one in a backup may have been replaced since for a good reason.
 
+TLS came later: [0010](0010-control-server-tls.md).
+
 ## What this does not solve
 The server is trusted completely: whoever controls it can invent a member. The lease is a compromise: short means a server failure soon stops the network, long means a removed device keeps reaching others that have lost the server.
 
