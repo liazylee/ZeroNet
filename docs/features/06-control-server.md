@@ -360,7 +360,7 @@ cargo test -p meshnet-control-domain -p meshnet-storage -p meshnet-control
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-control /root/.cargo/bin/cargo test -p meshnet-control-domain -p meshnet-storage -p meshnet-control
 ```
 
-Expect 59 passes on each: 13 for what travels, 17 for the database, 29 for the server. One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 526 to 532 milliseconds later, in five rounds. Of that, 500 are the pause in which the server gathers changes. Server and devices ran on the same computer, so this says nothing about a real network.
+Expect 60 passes on each: 13 for what travels, 17 for the database, 30 for the server. One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 526 to 532 milliseconds later, in five rounds. Of that, 500 are the pause in which the server gathers changes. Server and devices ran on the same computer, so this says nothing about a real network.
 
 ## 5. What works, what doesn't, what is unproven
 

@@ -168,6 +168,22 @@ async fn whoever_is_not_a_member_gets_nothing_also_while_waiting() {
     assert_eq!(refused(laptop.client.news(None).await.unwrap()), "removed");
 }
 
+/// News are held back for a moment. Whoever is removed in that moment must not get them.
+#[tokio::test]
+async fn whoever_is_removed_while_news_are_gathered_gets_nothing() {
+    let server = TestServer::start("gathered", "10.77.0.0/24");
+    let (mut laptop, desk) = (server.join("laptop").await, server.join("desk").await);
+    let position = laptop.snapshot().await.position();
+    let waiting = laptop.wait_for_news(position);
+    sleep(Duration::from_millis(200)).await;
+    server.allow(&laptop, &desk, "ping").await; // From now on there are news.
+    let page = format!("/v1/admin/devices/{}", laptop.id);
+    let (status, _) = server.admin("DELETE", &page, Value::Null).await;
+    assert_eq!(status, 200);
+    assert!(!waiting.is_finished(), "too slow to show anything");
+    assert_eq!(refused(waiting.await.unwrap()), "removed");
+}
+
 /// Many changes, very close together, and a device that must not miss the last one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_change_slips_between_two_questions() {
