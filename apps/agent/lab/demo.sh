@@ -417,6 +417,59 @@ loss() {
     stop_agents laptop server
 }
 
+# Another program takes away what leads packets into the virtual card. Then they go out into
+# the local network instead, unencrypted, but only until the agent looks again.
+card_changed() {
+    make_internet changed
+    both_allow ping
+    start_relay
+    start_agents laptop server
+    wait_for 10 'session ready' "$dir/laptop.log"
+    in_ns ra tcpdump -Z root -l -n -i ag5lan icmp >"$dir/clear" 2>"$dir/clear.txt" &
+    wait_for 5 'listening on' "$dir/clear.txt"
+    local what lines before meanwhile all=0
+    for what in 'address flush dev meshnet0' 'route del 10.77.0.0/24 dev meshnet0' 'link set meshnet0 down'; do
+        echo "--- ip $what"
+        lines=$(wc -l <"$dir/laptop.log") before=$(unencrypted)
+        ip -n "$net-laptop" $what
+        in_ns laptop ping -c 1 -W 0.2 10.77.0.3 >/dev/null 2>&1 || true
+        news "$lines" '10.77.0.0/24: '
+        if [ "$what" = 'link set meshnet0 down' ]; then
+            sleep 6 # so there is one more look, which must not say the same again
+            lines=$(wc -l <"$dir/laptop.log")
+            ip -n "$net-laptop" link set meshnet0 up
+            news "$lines" 'open again'
+            [ "$(grep -c 'Network is down' "$dir/laptop.log")" = 1 ] || fail 'it said that more than once'
+        fi
+        meanwhile=$(unencrypted)
+        all=$((all + meanwhile - before))
+        in_ns laptop ping -c 3 -i 0.2 -W 2 10.77.0.3 >"$dir/ping" || true
+        grep 'packets transmitted' "$dir/ping" | sed 's/^/ping: /'
+        grep -q ' 0% packet loss' "$dir/ping" || fail 'the virtual network does not work'
+        [ "$(unencrypted)" = "$meanwhile" ] || fail 'packets still leave unencrypted'
+        in_ns laptop ip route show 10.77.0.0/24 | grep -q 'dev meshnet0 .*src 10.77.0.2' || fail 'not the route of before'
+    done
+    echo "until the agent looked again, $all pings for the server went to the router, unencrypted; afterwards 0"
+    at_least "$all" 1 'packets, or this could not have seen any'
+    stop_agents laptop server
+}
+news() { # news LINES TEXT: waits for this text in the laptop's log, after so many lines
+    local end=$(($(uptime_ms) + 7000))
+    until tail -n "+$(($1 + 1))" "$dir/laptop.log" | grep -- "$2"; do
+        [ "$(uptime_ms)" -lt "$end" ] || fail "the agent does not say '$2'"
+        sleep 0.05
+    done
+}
+# Pings for the virtual network that came to the router as they are. A ping for the router
+# itself comes first: what was sent before it has been counted.
+unencrypted() {
+    local seen
+    seen=$(grep -c '> 10.1.0.1: ICMP echo request' "$dir/clear" || true)
+    in_ns laptop ping -c 1 -W 2 10.1.0.1 >/dev/null
+    until [ "$(grep -c '> 10.1.0.1: ICMP echo request' "$dir/clear")" -gt "$seen" ]; do sleep 0.02; done
+    grep -c '> 10.77.0..*: ICMP echo request' "$dir/clear" || true
+}
+
 # Nobody else may be able to hold up an agent: not whoever reads its log, nor a name server.
 held_up() {
     make_internet held
@@ -564,7 +617,7 @@ speed() {
 # ------------------------------------------------------------------------ main
 
 case "$mode" in
-    story) jobs_to_run=(story cut_direct loss held_up) profile=debug ;;
+    story) jobs_to_run=(story cut_direct loss card_changed held_up) profile=debug ;;
     outage) jobs_to_run=('outage busy' 'outage idle') profile=debug ;;
     speed) jobs_to_run=(speed) profile=release ;;
     *) echo "usage: demo.sh [outage|speed]"; exit 2 ;;
@@ -579,6 +632,7 @@ declare -A titles=(
     [story]='Relay, direct, a greedy guest, and taking access away'
     [cut_direct]='Direct path cut for 8 seconds during a download'
     [loss]='5% packet loss during a download'
+    [card_changed]='Another program changes the virtual card'
     [held_up]='Nobody reads the log, and no name server answers'
     ['outage busy']='Nothing works for two minutes, while programs keep trying'
     ['outage idle']='Nothing works for two minutes, and nobody tries'

@@ -204,7 +204,9 @@ async fn join(file: &Path, place: &Location, log: Lines) -> Result<(), String> {
     let listening = endpoint.local_address();
     // We keep it until everything is put back, so that the next agent waits for that.
     let card = Arc::new(card::create(config.device(), &say).await?);
-    let computer = ThisComputer::new(&config, endpoint.excluder(), &say)
+    let same_card = Arc::clone(&card);
+    let restore_address = move || same_card.restore_address();
+    let computer = ThisComputer::new(&config, endpoint.excluder(), restore_address, &say)
         .map_err(|error| format!("cannot put back what a killed run left behind: {error}"))?;
     let lans = lans::start(computer, config.clone(), lans::LOOK_EVERY, say.clone()).await?;
     say(format!(

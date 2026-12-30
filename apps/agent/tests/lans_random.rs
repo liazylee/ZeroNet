@@ -32,6 +32,8 @@ struct State {
     fails: bool,
     networks: Vec<LocalNetwork>,
     routes: BTreeSet<Prefix>,
+    /// The address is on the card, and the route to the virtual network is there.
+    way_in: (bool, bool),
     excluded: Vec<RangeInclusive<IpAddr>>,
     forwarded: Vec<Lan>,
     stopped: bool,
@@ -61,6 +63,26 @@ impl Fake {
 }
 
 impl System for Fake {
+    fn restore_address(&mut self) -> io::Result<bool> {
+        let mut state = self.0.lock().unwrap();
+        if state.way_in.0 {
+            return Ok(false);
+        }
+        if state.refuses() {
+            return Err(io::Error::other("no"));
+        }
+        state.way_in = (true, true);
+        Ok(true)
+    }
+    fn restore_way_in(&mut self) -> io::Result<()> {
+        let mut state = self.0.lock().unwrap();
+        if state.refuses() {
+            return Err(io::Error::other("no"));
+        }
+        assert!(!state.way_in.1, "added twice");
+        state.way_in.1 = true;
+        Ok(())
+    }
     fn local_networks(&mut self) -> io::Result<Vec<LocalNetwork>> {
         let mut state = self.0.lock().unwrap();
         if state.refuses() {
@@ -74,7 +96,11 @@ impl System for Fake {
         if state.refuses() {
             Err(io::Error::other("no"))
         } else {
-            Ok(state.routes.clone())
+            let mut routes = state.routes.clone();
+            if state.way_in.1 {
+                routes.insert("10.77.0.0/24".parse().unwrap());
+            }
+            Ok(routes)
         }
     }
     fn add_route(&mut self, to: Prefix) -> io::Result<()> {
@@ -151,6 +177,7 @@ async fn run(seed: u64) {
         fails: false,
         networks: Vec::new(),
         routes: BTreeSet::new(),
+        way_in: (true, true),
         excluded: Vec::new(),
         forwarded: Vec::new(),
         stopped: false,
@@ -191,6 +218,11 @@ async fn run(seed: u64) {
             if random.below(4) == 0 {
                 state.routes.pop_first();
             }
+            match random.below(12) {
+                0 => state.way_in = (false, false),
+                1 => state.way_in.1 = false,
+                _ => {}
+            }
         });
         if random.below(5) == 0 {
             tokio::time::sleep(Duration::from_millis(random.below(6) as u64)).await;
@@ -202,11 +234,13 @@ async fn run(seed: u64) {
     fake.with(|state| {
         state.fails = false;
         state.routes.pop_last();
+        state.way_in = [(true, true), (true, false), (false, false)][seed as usize % 3];
     });
     tell(&last);
     running.stop().await;
     fake.with(|state| {
         assert!(state.stopped);
+        assert_eq!(state.way_in, (true, true), "seed {seed}");
         let theirs = last.peers()[0].publishes.iter().copied();
         let wanted: BTreeSet<_> = theirs
             .filter(|p| !state.networks.iter().any(|n| n.competes_with(*p)))
