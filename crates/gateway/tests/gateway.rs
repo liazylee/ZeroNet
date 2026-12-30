@@ -439,6 +439,16 @@ fn a_note_that_was_copied_from_another_place_is_no_leftover() {
         // Without nft nobody has looked for the rules, so the next start should.
         assert_eq!(computer.tag("all") == "0", !missing);
 
+        // Without nft it cannot be a gateway. That is no reason to refuse the next start
+        // without `publishes`.
+        if missing {
+            let mut gateway = computer.open();
+            gateway.publish(&[lan("eth0")]).unwrap_err();
+            drop(gateway);
+            assert_eq!(computer.forwarding(), [""; 0]);
+            computer.open().publish(&[]).unwrap();
+        }
+
         // It can become a gateway all the same.
         computer.kernel.borrow_mut().missing = false;
         let mut gateway = computer.open();
@@ -460,6 +470,29 @@ fn rules_that_are_left_without_any_card_are_found_too() {
     computer.kernel.borrow_mut().broken = true;
     assert!(matches!(computer.try_open(), Err(Error::Nft(_))));
     computer.kernel.borrow_mut().broken = false;
+    assert!(computer.try_open().unwrap().1);
+    computer.assert_untouched();
+}
+
+/// The one who is killed had the rules in force, and both cards have been replaced since. The
+/// next one finds no nft. It must not take its own notes for the whole truth.
+#[test]
+fn a_failed_start_does_not_forget_the_rules_of_a_killed_one() {
+    let computer = Computer::new();
+    let mut gateway = computer.open();
+    gateway.publish(&[lan("eth0")]).unwrap();
+    std::mem::forget(gateway);
+    for card in ["eth0", "meshnet0"] {
+        computer.unplug(card);
+        computer.plug_in(card);
+    }
+    computer.kernel.borrow_mut().missing = true;
+    let mut gateway = computer.open();
+    gateway.publish(&[lan("eth0")]).unwrap_err();
+    drop(gateway);
+    assert!(computer.table().contains(GUARD), "they are still there");
+
+    computer.kernel.borrow_mut().missing = false;
     assert!(computer.try_open().unwrap().1);
     computer.assert_untouched();
 }
