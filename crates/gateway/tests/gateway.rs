@@ -109,6 +109,8 @@ impl Computer {
     }
 
     fn unplug(&self, card: &str) {
+        // Whoever has it open gets no number any more. The kernel answers with an error.
+        self.set(card, "tag", "gone");
         fs::remove_dir_all(self.folder.join("conf").join(card)).unwrap();
     }
 
@@ -129,6 +131,17 @@ impl Computer {
             let card = card.unwrap().file_name().into_string().unwrap();
             self.set(&card, "forwarding", value);
         }
+    }
+
+    /// Everything that a gateway could change.
+    fn state(&self) -> (String, Vec<String>, Vec<(String, String)>) {
+        let cards = fs::read_dir(self.folder.join("conf")).unwrap();
+        let mut tags: Vec<_> = cards
+            .map(|card| card.unwrap().file_name().into_string().unwrap())
+            .map(|card| (card.clone(), self.tag(&card)))
+            .collect();
+        tags.sort();
+        (self.table(), self.forwarding(), tags)
     }
 
     fn forwarding(&self) -> Vec<String> {
@@ -376,19 +389,93 @@ fn a_note_is_about_one_card_and_goes_away_with_it() {
     assert_eq!(computer.forwarding(), ["eth0"]);
 }
 
+/// An interface can be renamed at any time. It keeps its settings, and so its note.
+#[test]
+fn a_card_is_still_the_same_one_under_another_name() {
+    let computer = Computer::new();
+    let mut gateway = computer.open();
+    gateway.publish(&[lan("eth0")]).unwrap();
+    let tag = computer.tag("eth0");
+    computer.unplug("eth0");
+    computer.plug_in("lan0");
+    computer.set("lan0", "tag", &tag);
+    computer.set("lan0", "forwarding", "1");
+    gateway.publish(&[lan("lan0")]).unwrap();
+    assert!(computer.table().contains(&GUARD.replace("eth0", "lan0")));
+    drop(gateway);
+    computer.assert_untouched();
+}
+
 #[test]
 fn a_number_that_somebody_else_put_there_is_left_alone() {
-    for card in ["all", "eth0"] {
+    for card in ["all", "eth0", "meshnet0"] {
         let computer = Computer::new();
         computer.set(card, "tag", "7");
+        let before = computer.state();
         let mut gateway = computer.open();
-        let error = gateway.publish(&[lan("eth0")]).unwrap_err().to_string();
-        assert!(
-            error.contains(card) && error.contains("is 7. MeshNet"),
-            "{error}"
-        );
+        for _ in 0..2 {
+            let error = gateway.publish(&[lan("eth0")]).unwrap_err().to_string();
+            assert!(
+                error.contains(card) && error.contains("is 7. MeshNet"),
+                "{error}"
+            );
+            assert_eq!(computer.state(), before, "{card}");
+        }
+        assert!(computer.kernel.borrow().changes.is_empty());
         drop(gateway);
-        assert_eq!(computer.tag(card), "7");
-        assert_eq!(computer.forwarding(), [""; 0]);
+        assert_eq!(computer.state(), before, "{card}");
+        // Nobody uses it any more.
+        computer.set(card, "tag", "0");
+        let mut gateway = computer.open();
+        gateway.publish(&[lan("eth0")]).unwrap();
+        drop(gateway);
+        computer.assert_untouched();
+    }
+}
+
+/// Our things are put back whatever happens to our notes, and the other number stays.
+#[test]
+fn a_number_that_somebody_writes_while_we_run_is_left_alone_too() {
+    for card in ["all", "eth0", "meshnet0"] {
+        for number in ["7", "0"] {
+            let start = || {
+                let computer = Computer::new();
+                let mut after = computer.state();
+                let its_tag = after.2.iter_mut().find(|(name, _)| name == card).unwrap();
+                its_tag.1 = number.to_owned();
+                let mut gateway = computer.open();
+                gateway.publish(&[lan("eth0")]).unwrap();
+                computer.set(card, "tag", number);
+                (computer, gateway, after)
+            };
+            // We are asked to stop before we have noticed.
+            let (computer, gateway, after) = start();
+            drop(gateway);
+            assert_eq!(computer.state(), after, "{card} {number}, stop");
+
+            // We notice.
+            let (computer, mut gateway, after) = start();
+            let result = gateway.publish(&[lan("eth0")]);
+            if number == "0" {
+                result.unwrap();
+                assert!(computer.table().contains(GUARD));
+                assert_ne!(computer.tag(card), "0", "there is a note again");
+            } else {
+                assert!(matches!(result, Err(Error::TagInUse { .. })));
+                assert_eq!(computer.state(), after, "{card} {number}, noticed");
+            }
+            drop(gateway);
+            assert_eq!(computer.state(), after, "{card} {number}, the end");
+
+            // We are killed. The other notes are enough, except that nothing but its own
+            // says how a card was.
+            let (computer, gateway, after) = start();
+            std::mem::forget(gateway);
+            assert!(computer.try_open().unwrap().1);
+            assert_eq!(computer.table(), "");
+            if card == "all" {
+                assert_eq!(computer.state(), after, "{card} {number}, killed");
+            }
+        }
     }
 }

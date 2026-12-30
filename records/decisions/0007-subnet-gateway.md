@@ -39,7 +39,7 @@ The kernel forwards, limited by our own table `ip meshnet`. **The engine stays t
 | Place | For | Against |
 |---|---|---|
 | A file in `/run`, one per network namespace | Readable, can hold anything | Outlives what it describes: other cards under a reused namespace number, failed starts. Needs a lock of its own. We had this, and each of these happened |
-| **The card's own `tag`**, a number the kernel keeps for free use | Belongs to one card, dies with it; one write is all or nothing | Another program could use it. Then we refuse the card and say so |
+| **The card's own `tag`**, a number the kernel keeps for free use | Belongs to one card, dies with it; one write is all or nothing | Another program could use it. Then we refuse to forward, change nothing and say so; if it happens while we run, everything is put back |
 
 **One agent at a time:** the virtual card is the lock. The system gives it to one process and takes it back when that process dies. An agent keeps it until everything is back; the next one waits up to five seconds, then says who is in the way.
 
