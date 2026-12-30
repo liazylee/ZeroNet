@@ -99,6 +99,7 @@ fn a_relay_address_that_cannot_work_is_an_error() {
         ("relay.example:0", form),
         (":8080", form),
         ("ws://relay.example:8080", form),
+        (r"relay\u001b[2J.example:8080", form),
         (
             "203.0.113.1:0",
             "[connection]: nothing can be sent to 203.0.113.1:0",
