@@ -53,7 +53,7 @@ Exactly three things, and all are put back at the end:
 - **Forwarding** for the card to the factory network. A computer normally throws away packets that are not for itself. There is one big switch to change that, for all cards at once. We do not use it, since the computer would then connect *all* its networks.
 - **A note** about how it was before. Linux keeps a free number for each card, called `tag`, for whoever needs one. We write it there. So the note is always about exactly this card, and disappears with it. If another program already uses that number, we change nothing at all and say so. If one starts to use it while we run, we put everything back within five seconds and leave its number alone.
 
-Switching on even one card has a side effect: the camera could now use the gateway as a way into the gateway's other networks. One of our rules forbids what we had made possible.
+Switching on even one card has a side effect: the camera could now use the gateway as a way into the gateway's other networks. One of our rules forbids what we had made possible. It lets packets out only by the card they came in by, which is the network where the camera is anyway. If that card is a **bridge**, some systems show our rules even what the bridge passes on between its own ports, and that must go on.
 
 The order matters. First the note, then the rules, then forwarding; and at the end in the opposite order. If the agent is killed at any moment, it cannot clean up, but what is left is enough for the next start. That one puts everything back and says so. Until then the rules stay too, so what is left open is guarded.
 
@@ -63,9 +63,23 @@ And if the next agent starts while the last one is still tidying up? Both would 
 
 Millions of home networks use `192.168.1.0/24`. If the factory does too, `192.168.1.50` could be the camera or your own printer.
 
-**Your own network always goes first.** The route is not installed, the log says why, and everything else keeps working. Every five seconds the agent looks again: when you leave that network, the way to the factory opens, and when you come back, it closes. If another program has deleted the route, it is put back.
+**Your own network always goes first.** So does a route of yours that throws such packets away (`blackhole`, `unreachable`, `prohibit`), if its block is the same or smaller. The route is not installed, the log says why, and everything else keeps working. Every five seconds the agent looks again: when you leave that network, the way to the factory opens, and when you come back, it closes. If another program has deleted the route, it is put back.
 
 There is no trick to reach both. Somebody must change the addresses of one network.
+
+### A gateway that also runs Docker
+
+A container can be **published** too, in Docker's sense: `docker run -p 8080:80` makes port 8080 of the computer lead to port 80 in the container. Docker does that by writing another destination on the packet. So a packet that the laptop sends to `10.77.0.10` port 8080, which the engine has allowed as "the gateway, port 8080", is suddenly one that must be forwarded, to a network that we do not publish.
+
+What works on a computer that publishes a network, and what does not:
+
+| | |
+|---|---|
+| The container at the gateway's **virtual** address, `10.77.0.10:8080` | Works, if a rule allows this port of the gateway |
+| The container at the gateway's address **in the published network**, `192.168.10.10:8080` | Closed |
+| A container that begins a conversation with a device in the mesh | Closed |
+
+An ordinary device has none of these limits, because it has none of our kernel rules. So they also begin **the moment you add `publishes` to the config of a computer** whose containers used the mesh until then. If a container must begin conversations, run it on another device, or give it the network of the computer itself (`--network host`).
 
 ### The tunnel must not run inside itself
 
@@ -126,11 +140,13 @@ the gateway counted:
 and it pretends to be the laptop, towards a program on the gateway that hears:
     I am the camera, from 192.168.10.50
     I am this computer, from 10.77.0.10
+only out by the same card it may pass something on, as a bridge does between its ports:
+    by a detour 1, says the printer to 192.168.10.50
 dropped by the rules of the gateway:
     iifname != { "lo", "meshnet0" } ip saddr 10.77.0.0/24 counter packets 1 bytes 43 drop
     iifname "meshnet0" counter packets 0 bytes 0 drop
     oifname "meshnet0" counter packets 2 bytes 120 drop
-    iifname "gw7eth" counter packets 2 bytes 120 drop
+    iifname "gw7eth" oifname != "gw7eth" counter packets 2 bytes 120 drop
 connections begun by the camera that reached the laptop's card: 0
 --- 4. Two devices, both from their own port 40000, 200 questions each at the same time
     question of the laptop 200, says the camera to 192.168.10.10
@@ -154,10 +170,11 @@ while running, the gateway has:
     > 	chain forward {
     > 		type filter hook forward priority filter - 5; policy accept;
     > 		iifname "meshnet0" oifname "gw7eth" ip saddr 10.77.0.0/24 ip daddr 192.168.10.0/24 counter accept
+    > 		iifname "meshnet0" ct status dnat ct original ip daddr 10.77.0.10 counter accept
     > 		oifname "meshnet0" ct state established,related counter accept
     > 		iifname "meshnet0" counter drop
     > 		oifname "meshnet0" counter drop
-    > 		iifname "gw7eth" counter drop
+    > 		iifname "gw7eth" oifname != "gw7eth" counter drop
     > 	}
     > 
     > 	chain postrouting {
@@ -178,7 +195,7 @@ What to look for:
 
 - **1: "says the camera to 192.168.10.10".** The camera repeats who asked. It believes it was the gateway.
 - **2: refused by whom?** Laptop and guest have configs that allow them everything. Their packets do arrive at the gateway. A recording at the camera, the printer and the second network shows that none of them got any further.
-- **3: what is dropped.** `oifname "meshnet0" ... packets 2` are the camera's attempts to reach the laptop. `iifname "gw7eth" ... packets 2` are its attempts to use the gateway as a router. The first line is the lie "I am the laptop": the program on the gateway never heard it. It did hear the camera under its true name, so the way there works.
+- **3: what is dropped.** `oifname "meshnet0" ... packets 2` are the camera's attempts to reach the laptop. `iifname "gw7eth" ... packets 2` are its attempts to use the gateway as a router into another network. The first line is the lie "I am the laptop": the program on the gateway never heard it. It did hear the camera under its true name, so the way there works.
 - **4: the same port twice.** For the camera both devices are the same neighbour. The kernel gives one of them another port number, and remembers. Each program checks that all 200 answers are its own.
 - **5: ESTABLISHED.** The kernel still believes in the connection. It has nothing to do any more.
 - **6** is everything that MeshNet changes on the gateway: `>` is new, `<` is how it was. The two `tag` numbers are the notes.
@@ -217,6 +234,11 @@ the gateway says:
         iptables -I DOCKER-USER -o meshnet0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 exactly these commands are run:
     and now 1, says the camera to 192.168.10.10
+Docker also gives port 8080 to a container. (Here that is the machine in the second network.)
+    to the virtual address 1, says the other to 10.77.0.2
+but not at the address in the published network, and the container begins nothing in the mesh:
+    laptop to 192.168.10.10 port 8080: TimeoutError: timed out
+    other to 10.77.0.2 port 8000: TimeoutError: timed out
 ```
 
 The demo copies the commands out of the log and runs them, so the advice itself is tested.
@@ -256,7 +278,7 @@ cargo test -p meshnet-engine --test gateway --test gateway_random
 cargo test -p meshnet-agent
 ```
 
-On Linux expect 20 passes (6 and 14), then 13 (12 and 1), then 31. On Windows the last number is 33: two are only about Windows.
+On Linux expect 24 passes (6 and 18), then 13 (12 and 1), then 34. On Windows we expect 35 for the last: two are only about Windows, one only about Linux.
 
 ## 5. Your own gateway
 
@@ -308,9 +330,11 @@ warning: 192.168.10.0/24 would not be published: this computer is not in that ne
 | `published, on the card eth0` on the gateway, and `the way there is through gateway` on the laptop | Both sides are ready. If it still does not work, it is the rule or the machine |
 | `NOT published` | The gateway is not plugged into this network, or you publish more than it |
 | `not reachable through ..., because this computer is itself in ...` | Both networks have the same addresses |
+| `not reachable through ..., because a route of this computer throws away what goes to ...` | Somebody, or another VPN, has blocked these addresses. `ip route show table all` lists the route |
 | `ufw ... drops everything we forward` | Run the command below that line. ufw remembers it |
 | `Docker ... drops everything we forward` | The same, but after each restart of the computer |
 | `the program nft is missing` | `sudo apt install nftables` |
+| `cannot tell whether other firewalls block us` | The rest of the line says why. If your `nft` was built without JSON, everything else works, but you do not hear about ufw or Docker |
 | No answer, and "refused by the rules" grows in the gateway's log | The gateway's own copy of the rules does not allow it |
 
 ## 6. What works, what doesn't, what is unproven
@@ -330,6 +354,8 @@ warning: 192.168.10.0/24 would not be published: this computer is not in that ne
 | After stop, a closed terminal, or a kill and a new start, rules, forwarding and routes are as before | Linux lab, compared line by line: 160 kills at random moments of the start, 60 restarts in a hurry, 40 times Ctrl-C held down. Once by hand 240 restarts |
 | A start that fails, because `nft` is missing or the kernel cannot translate addresses, leaves nothing behind | In memory on both systems; once by hand in the lab |
 | Rules or routes deleted by somebody else come back within 5 seconds | Linux lab; routes also in memory, in random order with reloads and changing networks |
+| The same with an `nft` that cannot list rules. If it cannot set them either, nothing is forwarded any more | In memory; the first once by hand in the lab |
+| A container of the gateway can be reached at the virtual address, and only there | Linux lab, with a chain like Docker's |
 | ufw and Docker are recognised, and the printed command helps | Once by hand with the real ufw 0.36.2 and the real Docker 29.1.3 in the lab, not repeated by the demo. The demo builds a chain like Docker's |
 
 **Good to know, for your safety:**
@@ -343,6 +369,8 @@ warning: 192.168.10.0/24 would not be published: this computer is not in that ne
 
 **Does not work yet:**
 
+- **Containers of a gateway are cut off from the mesh**, except at its virtual address. [More above](#a-gateway-that-also-runs-docker).
+- **Two kinds of route are misread**, because our library does not tell them apart from others. A network behind a router that your system knows by its IPv6 address (`via inet6`) counts as one you are plugged into. So a gateway would publish it, although it is somebody else's network. And a `throw` route, which only means "look in the next table", counts as a network of your own, so the way through a gateway stays closed.
 - **UDP answers larger than 1252 bytes do not arrive.** They are cut into pieces, and only the first piece says which port it belongs to, so the engine refuses the others. We tried 1252 (arrives) and 1253 (does not). Video over UDP usually is larger; choose TCP on such a camera. TCP is not affected.
 - **"No such machine" arrives as silence.** Network error messages are not let through, so your program waits until it gives up. If only the *port* is closed, you hear "connection refused" at once.
 - **A firewall that refuses by a rule instead of by default is not recognised**, nor are rules made with the old `iptables-legacy`. Forwarding then fails without a hint. We expect this with firewalld, but have not tried it.

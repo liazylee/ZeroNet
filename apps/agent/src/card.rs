@@ -23,6 +23,7 @@ mod real {
     use std::{
         fmt::Display,
         io,
+        net::Ipv4Addr,
         time::{Duration, Instant},
     };
 
@@ -33,15 +34,40 @@ mod real {
     use super::{Card, NAME};
 
     /// Disappears from the system when dropped.
-    pub struct SystemCard(AsyncDevice);
+    pub struct SystemCard {
+        device: AsyncDevice,
+        address: Ipv4Addr,
+        prefix_length: u8,
+    }
+
+    impl SystemCard {
+        fn has_address(&self) -> io::Result<bool> {
+            Ok(self.device.addresses()?.contains(&self.address.into()))
+        }
+
+        /// Gives the card its address back if another program has removed it. Returns whether
+        /// that was so.
+        pub fn restore_address(&self) -> io::Result<bool> {
+            if self.has_address()? {
+                return Ok(false);
+            }
+            self.device
+                .add_address_v4(self.address, self.prefix_length)?;
+            // On Linux our library does not wait to hear whether the kernel agreed.
+            match self.has_address()? {
+                true => Ok(true),
+                false => Err(io::Error::other("the system refused it")),
+            }
+        }
+    }
 
     impl Card for SystemCard {
         async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
-            self.0.recv(buffer).await
+            self.device.recv(buffer).await
         }
 
         fn try_send(&self, packet: &[u8]) -> io::Result<()> {
-            self.0.try_send(packet).map(drop)
+            self.device.try_send(packet).map(drop)
         }
     }
 
@@ -57,14 +83,18 @@ mod real {
     pub async fn create(device: &Device, say: impl Fn(String)) -> Result<SystemCard, String> {
         let started = Instant::now();
         let mut waiting = false;
+        let (address, prefix_length) = (device.address, device.network.net().prefix_len());
         loop {
-            let builder = DeviceBuilder::new().name(NAME).mtu(TUN_MTU).ipv4(
-                device.address,
-                device.network.net().prefix_len(),
-                None,
-            );
+            let builder = DeviceBuilder::new().name(NAME).mtu(TUN_MTU);
+            let builder = builder.ipv4(address, prefix_length, None);
             match prepare(builder)?.build_async() {
-                Ok(card) => return Ok(SystemCard(card)),
+                Ok(device) => {
+                    return Ok(SystemCard {
+                        device,
+                        address,
+                        prefix_length,
+                    });
+                }
                 Err(error)
                     if error.kind() == io::ErrorKind::ResourceBusy
                         && started.elapsed() < PATIENCE => {}
@@ -145,6 +175,12 @@ mod real {
     use super::Card;
 
     pub struct SystemCard(Infallible);
+
+    impl SystemCard {
+        pub fn restore_address(&self) -> io::Result<bool> {
+            match self.0 {}
+        }
+    }
 
     impl Card for SystemCard {
         async fn recv(&self, _: &mut [u8]) -> io::Result<usize> {

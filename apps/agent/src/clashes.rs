@@ -30,19 +30,23 @@ pub fn find(ours: Prefix, others: &[LocalNetwork]) -> Vec<Clash> {
             },
         })
     };
-    others.iter().filter_map(clash).collect()
+    let others = others
+        .iter()
+        .filter(|other| other.competes_with(ours.prefix));
+    others.filter_map(clash).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local_networks::Reach;
 
     #[test]
     fn only_overlapping_networks_clash_and_the_smaller_one_wins() {
         let network = |prefix: &str| LocalNetwork {
             prefix: prefix.parse().unwrap(),
             interface: Some("eth0".into()),
-            attached: true,
+            reach: Reach::Attached,
         };
         let others = [
             "10.0.0.0/8",
