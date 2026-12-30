@@ -7,7 +7,8 @@
 #
 #   virtual network 10.77.0.0/24: laptop .2, server .3, guest .4
 #
-# usage: demo.sh          the main story, a cut and packet loss, side by side (about a minute)
+# usage: demo.sh          the main story, a cut, packet loss, and others that hold it up,
+#                         side by side (about a minute)
 #        demo.sh outage   everything unreachable for two minutes (three to five minutes)
 #        demo.sh speed    throughput of a release build, with and without TLS to the relay
 #                         (about a minute)
@@ -136,11 +137,11 @@ direct() { # direct works | is cut | loses PERCENT
     in_ns net nft "table inet ag5cut { chain forward { type filter hook forward priority filter; $rule; }; }"
 }
 # Bytes of UDP that crossed the internet from router to router, and of data the relay
-# says it carried. The relay reports every two seconds.
+# says it carried. Every two seconds the relay reports the new totals of what has changed.
 direct_bytes() { in_ns net nft list counter inet ag5count direct | awk '/bytes/ {print $4}'; }
 relay_bytes() {
     sleep 2.2
-    awk '/ connected, / {sum = 0} / -> / {sum += $6} END {print sum + 0}' "$dir/relay.log"
+    awk '/ -> / {sum += $6 - last[$1 $3]; last[$1 $3] = $6} END {print sum + 0}' "$dir/relay.log"
 }
 
 make_internet() { # make_internet NAME
@@ -416,6 +417,118 @@ loss() {
     stop_agents laptop server
 }
 
+# Another program takes away what leads packets into the virtual card. Then they go out into
+# the local network instead, unencrypted, but only until the agent looks again.
+card_changed() {
+    make_internet changed
+    both_allow ping
+    start_relay
+    start_agents laptop server
+    wait_for 10 'session ready' "$dir/laptop.log"
+    in_ns ra tcpdump -Z root -l -n -i ag5lan icmp >"$dir/clear" 2>"$dir/clear.txt" &
+    wait_for 5 'listening on' "$dir/clear.txt"
+    local what lines before meanwhile all=0
+    in_ns laptop sysctl -qw net.ipv4.conf.meshnet0.promote_secondaries=1 # systemd wants it so
+    for what in 'address flush dev meshnet0' 'address add 10.77.0.99/24 dev meshnet0' 'route del 10.77.0.0/24 dev meshnet0' 'link set meshnet0 down'; do
+        echo "--- ip $what"
+        lines=$(wc -l <"$dir/laptop.log") before=$(unencrypted)
+        ip -n "$net-laptop" $what
+        if [ "$what" != "${what#address add}" ]; then # the new one takes the place of ours
+            echo '    ip address del 10.77.0.2/24 dev meshnet0'
+            ip -n "$net-laptop" address del 10.77.0.2/24 dev meshnet0
+        fi
+        in_ns laptop ping -c 1 -W 0.2 10.77.0.3 >/dev/null 2>&1 || true
+        news "$lines" '10.77.0.0/24: '
+        if [ "$what" = 'link set meshnet0 down' ]; then
+            sleep 6 # so there is one more look, which must not say the same again
+            lines=$(wc -l <"$dir/laptop.log")
+            ip -n "$net-laptop" link set meshnet0 up
+            news "$lines" 'open again'
+            [ "$(grep -c 'Network is down' "$dir/laptop.log")" = 1 ] || fail 'it said that more than once'
+        fi
+        meanwhile=$(unencrypted)
+        all=$((all + meanwhile - before))
+        in_ns laptop ping -c 3 -i 0.2 -W 2 10.77.0.3 >"$dir/ping" || true
+        grep 'packets transmitted' "$dir/ping" | sed 's/^/ping: /'
+        grep -q ' 0% packet loss' "$dir/ping" || fail 'the virtual network does not work'
+        [ "$(unencrypted)" = "$meanwhile" ] || fail 'packets still leave unencrypted'
+        in_ns laptop ip route show 10.77.0.0/24 | grep -q 'dev meshnet0 .*src 10.77.0.2' || fail 'not the route of before'
+    done
+    echo "until the agent looked again, $all pings for the server went to the router, unencrypted; afterwards 0"
+    at_least "$all" 1 'packets, or this could not have seen any'
+    stop_agents laptop server
+}
+news() { # news LINES TEXT: waits for this text in the laptop's log, after so many lines
+    local end=$(($(uptime_ms) + 7000))
+    until tail -n "+$(($1 + 1))" "$dir/laptop.log" | grep -- "$2"; do
+        [ "$(uptime_ms)" -lt "$end" ] || fail "the agent does not say '$2'"
+        sleep 0.05
+    done
+}
+# Pings for the virtual network that came to the router as they are. A ping for the router
+# itself comes first: what was sent before it has been counted.
+unencrypted() {
+    local seen
+    seen=$(grep -c '> 10.1.0.1: ICMP echo request' "$dir/clear" || true)
+    in_ns laptop ping -c 1 -W 2 10.1.0.1 >/dev/null
+    until [ "$(grep -c '> 10.1.0.1: ICMP echo request' "$dir/clear")" -gt "$seen" ]; do sleep 0.02; done
+    grep -c '> 10.77.0..*: ICMP echo request' "$dir/clear" || true
+}
+
+# Nobody else may be able to hold up an agent: not whoever reads its log, nor a name server.
+held_up() {
+    make_internet held
+    both_allow ping
+    start_relay
+    start_agents server
+
+    echo '--- 1. Nobody reads the log of the laptop, as after Ctrl-S in its terminal'
+    mkfifo "$dir/pipe"
+    exec 8<>"$dir/pipe" # so that it has a reader, who never reads
+    dd if=/dev/zero of="$dir/pipe" oflag=nonblock bs=4096 2>/dev/null || true
+    in_ns laptop "$agent" run "$dir/laptop/agent.toml" --socket "$dir/laptop/agent.sock" >"$dir/pipe" 2>&1 &
+    local job=$! begun
+    begun=$(uptime_ms)
+    until in_ns laptop ping -c 1 -W 0.2 10.77.0.3 >/dev/null 2>&1; do
+        at_most $(($(uptime_ms) - begun)) 10000 'ms without an answer to ping'
+    done
+    in_ns laptop ping -c 10 -i 0.2 -W 2 10.77.0.3 >"$dir/ping" || true
+    grep 'packets transmitted' "$dir/ping" | sed 's/^/ping: /'
+    grep -q ' 0% packet loss' "$dir/ping" || fail 'ping was disturbed'
+    signal TERM meshnet-agent laptop
+    ends_soon "$job"
+
+    echo '--- 2. The relay has a name, and the only name server does not answer'
+    sed -i 's/203.0.113.1:8080/relay.example:8080/' "$dir/guest/agent.toml"
+    echo 'nameserver 192.0.2.99' >"$dir/resolv.conf"
+    ip -n "$net-guest" neigh add 192.0.2.99 lladdr 02:00:00:00:00:99 dev ag5eth # nobody has this one
+    guest() { # guest LOG. What `ip netns exec` mounts is seen by nobody else.
+        in_ns guest sh -c 'mount --bind "$1" /etc/resolv.conf && exec "$2" run "$3"' - \
+            "$dir/resolv.conf" "$agent" "$dir/guest/agent.toml" >"$1" 2>&1
+    }
+    guest "$dir/guest.log" &
+    job=$!
+    wait_for 5 'ready:' "$dir/guest.log"
+    sleep 1 # so that it is certainly asking
+    signal TERM meshnet-agent guest
+    wait_for 5 'stopped' "$dir/guest.log"
+    guest "$dir/guest-2.log" & # the next one gets the card at once
+    wait_for 3 'ready:' "$dir/guest-2.log"
+    ends_soon "$job"
+    signal TERM meshnet-agent guest
+    wait_for 5 'stopped' "$dir/guest-2.log"
+    stop_agents server
+}
+ends_soon() { # ends_soon JOB: an agent that was asked to stop
+    local begun
+    begun=$(uptime_ms)
+    while kill -0 "$1" 2>/dev/null; do
+        at_most $(($(uptime_ms) - begun)) 4000 'ms, and it still runs'
+        sleep 0.05
+    done
+    echo "asked to stop, it was gone within $(($(uptime_ms) - begun)) ms"
+}
+
 # -------------------------------------------------------------- the slow extras
 
 # outage NAME: with "busy", ping and a download keep trying all the while.
@@ -509,7 +622,7 @@ speed() {
 # ------------------------------------------------------------------------ main
 
 case "$mode" in
-    story) jobs_to_run=(story cut_direct loss) profile=debug ;;
+    story) jobs_to_run=(story cut_direct loss card_changed held_up) profile=debug ;;
     outage) jobs_to_run=('outage busy' 'outage idle') profile=debug ;;
     speed) jobs_to_run=(speed) profile=release ;;
     *) echo "usage: demo.sh [outage|speed]"; exit 2 ;;
@@ -517,13 +630,15 @@ esac
 echo "building ($profile)..."
 build=(cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-agent -p meshnet-relay)
 [ "$profile" = debug ] || build+=(--release)
-"${build[@]}"
+[ -n "${MESHNET_BUILT:-}" ] || "${build[@]}"
 agent=$CARGO_TARGET_DIR/$profile/meshnet-agent relay=$CARGO_TARGET_DIR/$profile/meshnet-relay
 
 declare -A titles=(
     [story]='Relay, direct, a greedy guest, and taking access away'
     [cut_direct]='Direct path cut for 8 seconds during a download'
     [loss]='5% packet loss during a download'
+    [card_changed]='Another program changes the virtual card'
+    [held_up]='Nobody reads the log, and no name server answers'
     ['outage busy']='Nothing works for two minutes, while programs keep trying'
     ['outage idle']='Nothing works for two minutes, and nobody tries'
     [speed]='Throughput'

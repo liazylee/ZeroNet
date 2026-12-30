@@ -54,7 +54,7 @@ trap 'exit 130' INT TERM
 remove_namespace
 
 echo "building..."
-cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-control --bins --examples
+[ -n "${MESHNET_BUILT:-}" ] || cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-control --bins --examples
 control=$CARGO_TARGET_DIR/debug/meshnet-control device=$CARGO_TARGET_DIR/debug/examples/device
 
 # ---------------------------------------------------------------- small helpers

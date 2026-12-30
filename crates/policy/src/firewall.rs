@@ -97,26 +97,34 @@ impl Firewall {
         }
     }
 
-    /// Also removes every rule that names the device in this network, so that
-    /// joining again later does not bring old access back.
-    pub fn remove_member(&mut self, network: NetworkId, device: DeviceId) {
-        if let Some(members) = self.rules.members.get_mut(&network) {
-            members.remove(&device);
-        }
-        self.remove_rules(|rule| {
-            rule.network() == network
-                && (rule.source() == device || rule.destination().device() == device)
-        });
-    }
-
     pub fn add_rule(&mut self, rule: Rule) -> Result<(), RuleRejected> {
         self.rules.add(rule)
     }
 
-    /// Removes a rule and closes its flows, except those another rule permits.
-    /// Returns whether the rule existed.
-    pub fn revoke_rule(&mut self, id: RuleId) -> bool {
-        self.remove_rules(|rule| rule.id() == id)
+    /// Removes `members` from `network`, and `rules` wherever they are. Also removes every
+    /// rule that names such a member, so that joining again later does not bring old access
+    /// back. Closes the flows that no remaining rule permits.
+    ///
+    /// Hand over everything that goes at the same time: each call looks at every open flow,
+    /// and no packet is decided meanwhile.
+    pub fn remove(&mut self, network: NetworkId, members: &[DeviceId], rules: &[RuleId]) {
+        if let Some(all) = self.rules.members.get_mut(&network) {
+            all.retain(|device, _| !members.contains(device));
+        }
+        let removed = self.rules.remove(|rule| {
+            let names_one =
+                members.contains(&rule.source()) || members.contains(&rule.destination().device());
+            rules.contains(&rule.id()) || (rule.network() == network && names_one)
+        });
+        if removed {
+            let rules = &self.rules;
+            self.flows.open.retain(|(peers, request), flow| {
+                rules
+                    .permits(*peers, request)
+                    .map(|rule| flow.rule = rule)
+                    .is_ok()
+            });
+        }
     }
 
     /// Decides about one packet at time `now`, and remembers the flow if it is
@@ -138,20 +146,6 @@ impl Firewall {
     /// Flows held in memory, including expired ones not yet cleaned up.
     pub fn flow_count(&self) -> usize {
         self.flows.open.len()
-    }
-
-    fn remove_rules(&mut self, unwanted: impl Fn(&Rule) -> bool) -> bool {
-        let removed = self.rules.remove(unwanted);
-        if removed {
-            let rules = &self.rules;
-            self.flows.open.retain(|(peers, request), flow| {
-                rules
-                    .permits(*peers, request)
-                    .map(|rule| flow.rule = rule)
-                    .is_ok()
-            });
-        }
-        removed
     }
 }
 
@@ -243,6 +237,7 @@ impl RuleSet {
 /// Permitted requests we have seen, so that their answers can be recognised.
 #[derive(Debug)]
 struct FlowTable {
+    /// By who asked whom, and [the request](Packet::as_request).
     open: HashMap<(Peers, Packet), Flow>,
     timeout: Duration,
     max: usize,
@@ -283,7 +278,7 @@ impl FlowTable {
     ) -> Result<RuleId, DenyReason> {
         // A later fragment has no ports to recognise an answer by.
         if !matches!(packet.transport, Transport::LaterFragment { .. }) {
-            let key = (peers, *packet);
+            let key = (peers, packet.as_request());
             if !self.open.contains_key(&key) && !self.has_room(now) {
                 return Err(DenyReason::FlowTableFull);
             }

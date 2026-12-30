@@ -9,7 +9,7 @@ use std::{net::Ipv4Addr, time::Instant};
 
 use common::{Device, Rule};
 use meshnet_engine::{ConfigError, DenyReason, DropReason, ReceiveError};
-use net::{NO_RULE, Net, WRONG_SERVICE, ip_packet, ping, pong};
+use net::{ACK, NO_RULE, Net, SYN, WRONG_SERVICE, ip_packet, ping, pong, with_flags};
 
 const LAN: &str = "192.168.10.0/24";
 const CAMERA: Ipv4Addr = Ipv4Addr::new(192, 168, 10, 50);
@@ -127,12 +127,16 @@ fn a_machine_behind_the_gateway_cannot_start_a_conversation() {
     let started_by_camera = [
         tcp((CAMERA, 40000), (laptop.ip, 22)),
         tcp((CAMERA, 443), (laptop.ip, 5001)),
+        // Exactly where an answer would be let in, but it asks for a new connection.
+        with_flags(tcp((CAMERA, 443), (laptop.ip, 5000)), SYN),
         ip_packet(1, CAMERA, laptop.ip, &[8, 0, 0, 0, 0, 1, 0, 0]),
     ];
     for packet in &started_by_camera {
         let refused = Err(claims(CAMERA, &gateway));
         assert_eq!(net.send(&gateway, packet), refused);
     }
+    let answer = with_flags(tcp((CAMERA, 443), (laptop.ip, 5000)), SYN | ACK);
+    net.delivers(&gateway, answer);
 
     // A gateway without any checks. It is a new device to the laptop: no open flows.
     let mut net = Net::new(&[&laptop], &[]);
@@ -311,6 +315,42 @@ fn a_network_that_moves_to_another_gateway_takes_its_conversations_along() {
     net.delivers(&laptop, request);
     assert_eq!(net.engine(&new).counters().incoming.passed, before + 1);
     net.delivers(&new, answer);
+}
+
+/// The new rule is wider and counts before the old one goes. That must not keep a
+/// conversation with the old gateway open.
+#[test]
+fn the_old_gateway_keeps_no_conversation_of_a_network_that_moved() {
+    let laptop = Device::new("laptop", 1);
+    let (old, new) = (Device::new("old", 2), Device::new("new", 3));
+    let (old_with, new_with) = (old.publishing(&[LAN]), new.publishing(&[LAN]));
+    let mut net = Net::new(&[&laptop, &old_with, &new], &[WEB]);
+    let now = net.now;
+    net.delivers(&laptop, tcp((laptop.ip, 5000), (CAMERA, 443)));
+    let answer = tcp((CAMERA, 443), (laptop.ip, 5000));
+    net.delivers(&old, answer.clone());
+
+    let rules = [("laptop", LAN, "tcp")];
+    let config = old.config(&[&laptop, &new_with], &rules);
+    let _ = net.engine(&old).apply(now, config).unwrap();
+    assert_eq!(net.send(&old, &answer), Err(claims(CAMERA, &old)));
+    // Nor does the new one get the answers to what the laptop asked the old one.
+    let config = laptop.config(&[&old, &new_with], &rules);
+    let _ = net.engine(&laptop).apply(now, config).unwrap();
+    let mut evil = net.intruder(&new, &laptop);
+    let bytes = evil.send(&answer).unwrap().unwrap().bytes;
+    let output = net.engine(&laptop).from_network(now, new.path_id(), &bytes);
+    assert_eq!(output.dropped, Some(claims(CAMERA, &new)));
+
+    // It moves back. The old question was closed in between, and is not open again.
+    for (device, peers) in [(&laptop, [&old_with, &new]), (&old_with, [&laptop, &new])] {
+        let config = device.config(&peers, &rules);
+        let _ = net.engine(device).apply(now, config).unwrap();
+    }
+    let mut evil = net.intruder(&old, &laptop);
+    let bytes = evil.send(&answer).unwrap().unwrap().bytes;
+    let output = net.engine(&laptop).from_network(now, old.path_id(), &bytes);
+    assert_eq!(output.dropped, Some(claims(CAMERA, &old)));
 }
 
 /// Only the first piece of a split packet says which conversation it belongs to.

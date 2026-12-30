@@ -102,6 +102,7 @@ A socket or pipe that hands out one document: compared with a local web server a
 - **"Refused by the rules" is a note, not a problem.** It mostly means that the rules did their work. A problem is something that you should repair.
 - **One look for two questions.** The agent reads the list of this computer's networks once, for the gateways and for the clashes. So you get one message for each clash, not one from each part.
 - **Words of others are cleaned before they are printed.** A terminal obeys invisible characters in a text: a name could clear your screen, or write a line that looks like ours. Names with such characters are refused when the config is read. In everything else that comes from outside, such as the words of a failed connection, `meshnet` and the agent's log show them as `\u{1b}`.
+- **A suggested command can be copied as it is.** It repeats the `--socket` that you gave, or it would ask another agent. It names `meshnet-agent` by its whole path if that lies beside `meshnet`, as after `cargo build`, because `sudo` does not look in your folders. What a shell would misread is quoted.
 - **On Windows the pipe has a protected name.** Any program may create ordinary pipe names. It could take ours before the agent starts, and tell you lies.
 
 ### A trap on Windows
@@ -207,13 +208,13 @@ ping without them: 0 of 1000 lost, median 0.71 ms, longest 6.63 ms
 ping meanwhile:    0 of 1000 lost, median 0.66 ms, longest 1.49 ms
 open files of the agent before: 14, after: 14
 --- 3. The first agent is killed with kill -9 and started again
-    the agent is not running (nobody answers at /run/st9-crowd/agent.sock). What to do: meshnet diagnose
+    the agent is not running (nobody answers at /run/st9-crowd/agent.sock). What to do: meshnet diagnose --socket /run/st9-crowd/agent.sock
     the abandoned socket was replaced, and the new agent answers
     stopped properly, it takes its socket with it
 RESULT: PASS
 ```
 
-One client never read, while in six seconds 18,900 others came, 100 at a time. All got the complete document. The ping beside them lost nothing and did not become slower. The demo has a small ping of its own, because the program `ping` measures with the time of day, and that [jumps in our lab](../README.md#the-test-lab).
+One client never read, while in six seconds 18,900 others came, 100 at a time. All got the complete document. The ping beside them lost nothing and did not become slower. The demo has a small ping of its own, because the program `ping` measures with the time of day, and that [jumped in our first lab](../README.md#the-test-lab).
 
 The third part is about networks with the same addresses, and about the relay:
 
@@ -286,23 +287,27 @@ Without traffic the encrypted session ends after three minutes, and the agent ma
 cargo run -q -p meshnet-cli -- diagnose
 ```
 
-No agent is running there, so you get:
+No agent is running there. This is the answer after `cargo build`, in a copy of the repository at `/tmp/MeshNet`:
 
 ```text
 PROBLEM  agent  not running: nobody answers at /run/meshnet/agent.sock
-                to do: start it: sudo meshnet-agent run <config>. If it runs already, its log says why it does not answer, or it was started with another --socket
+                to do: start it: sudo /tmp/MeshNet/target/debug/meshnet-agent run <config>. If it runs already, its log says why it does not answer, or it was started with another --socket
 
 1 problem found
 ```
+
+If the agent has not been built, there is only its name: `sudo meshnet-agent run <config>`.
 
 ### For scripts
 
 | Exit code | Meaning |
 |---|---|
 | 0 | Good. For `status` and `peers`: the agent has answered |
-| 1 | `diagnose` found a problem, or the answer could not be used |
+| 1 | `diagnose` found a problem, or the answer could not be used, or it could not be written, such as to a full disk |
 | 2 | Wrong usage |
 | 3 | The agent is not running |
+
+A reader that leaves early, as in `meshnet peers | head -1`, changes nothing about the code. Neither does an error message that nobody can read.
 
 `--json` prints the agent's own document; [the contract](../../contracts/local-ipc/README.md) explains every field. `--socket <place>` asks an agent that was started with the same option. You need that only for several agents that share one file system, as in our demos.
 
@@ -314,7 +319,7 @@ On Linux or Windows:
 cargo test -p meshnet-telemetry -p meshnet-cli -p meshnet-agent
 ```
 
-Expect 61 passes on Linux and 60 on Windows. Two are only about what Windows lacks, three only about socket files on Linux. On a Mac nobody has run them yet; we expect 62, as it has the socket files but cannot be a gateway.
+Expect 81 passes on Linux. On Windows we expect 74, but the newest have not run there. Two are only about what Windows lacks. Nine are not for Windows, six of them about socket files. On a Mac nobody has run them yet; we expect 78, as it has the socket files but cannot be a gateway.
 
 ## 5. What works, what doesn't, what is unproven
 
@@ -333,6 +338,9 @@ Expect 61 passes on Linux and 60 on Windows. Two are only about what Windows lac
 | `diagnose` says why there is no relay, and never shows a stranger's fingerprint | Linux lab: a relay that stopped, and one with another certificate |
 | `status` says whether the way to a network behind a gateway is open, on both sides, and if not, why | Linux lab: own network first, another firewall, a pulled cable; more cases in memory on both systems |
 | No name, message or senseless answer can control the terminal or add a line | Tests on both systems, for `meshnet` with the real program |
+| Senseless numbers and endless names in an answer do not make `meshnet` crash | A test on Linux, with the real program |
+| The exit code is right even if nobody can read the answer or the error; an answer that cannot be written is reported | Tests on Linux, with the real program |
+| A suggested command asks the same agent, also if its place has a space or a quote in it | A test on Linux that gives it to a real shell |
 | No key is in the document | In memory on both systems, all keys of two devices searched |
 | No false alarm on an idle connection | Linux lab, five minutes |
 
@@ -351,6 +359,7 @@ Expect 61 passes on Linux and 60 on Windows. Two are only about what Windows lac
 
 - **A real agent on Windows.** We have no administrator session. So we could not try the real, protected pipe name, whether a normal user may read from an agent that an administrator started (Microsoft's documentation says yes), and the clash check beside a real card. We did see that a normal user cannot create the protected name: "Access is denied".
 - **Antivirus programs** may not like the pipe.
+- **Suggested commands on Windows.** The quotes follow the rules of its two shells, but nobody has typed such a command there.
 - **macOS.** The agent does not run there. `meshnet` should start and say so, and its tests should pass as on Linux. We only know that the compiler accepts it.
 - **Several hundred devices.** The document then becomes larger than the system's buffers. Tested only with one made-up large document.
 - **Computers with very many routes.** Reading them took less than a millisecond here.

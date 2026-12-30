@@ -14,7 +14,10 @@ use common::Device;
 use meshnet_engine::{
     ConfigError, DropReason, Engine, Output, PeerChanges, PeerId, ReceiveError, TICK_INTERVAL,
 };
-use net::{NO_RULE, Net, WRONG_SERVICE, devices, ip_packet, ping, pong, rogue, tcp};
+use net::{
+    ACK, NO_RULE, Net, RST, SYN, WRONG_SERVICE, devices, ip_packet, ping, pong, rogue, tcp,
+    with_flags,
+};
 
 #[test]
 fn allowed_traffic_and_its_replies_pass_and_nothing_else_does() {
@@ -211,6 +214,111 @@ fn revoking_a_rule_stops_its_open_flow_and_no_other() {
     net.delivers(&b, tcp((&b, 443), (&c, 5000)));
 }
 
+/// B is in the middle of a long answer and A only listens, so nobody would open the
+/// conversation again.
+#[test]
+fn a_conversation_that_both_configs_allow_goes_on() {
+    let [a, b, _] = devices();
+    let (web, answer) = (tcp((&a, 5000), (&b, 443)), tcp((&b, 443), (&a, 5000)));
+    for (old, new, goes_on) in [
+        ("tcp/443", "tcp/443-444", true),
+        ("tcp/443-444", "tcp/443", true),
+        ("tcp", "tcp/443", true),
+        ("tcp/443", "tcp/444", false),
+        ("tcp/443", "udp", false),
+    ] {
+        let mut net = Net::new(&[&a, &b], &[("a", "b", old)]);
+        net.delivers(&a, web.clone());
+        net.delivers(&b, answer.clone());
+        let now = net.now;
+        for (device, peer) in [(&a, &b), (&b, &a)] {
+            let config = device.config(&[peer], &[("a", "b", new)]);
+            let _ = net.engine(device).apply(now, config).unwrap();
+        }
+        let expected = if goes_on {
+            Ok(answer.clone())
+        } else {
+            Err(NO_RULE)
+        };
+        assert_eq!(net.send(&b, &answer), expected, "{old} -> {new}");
+    }
+}
+
+/// New rules count before the old ones go, but not for whoever takes over an id or an
+/// address in the same moment.
+#[test]
+fn a_device_that_replaces_another_inherits_no_conversation() {
+    let [a, b, c] = devices();
+    let fresh = Device::new("", 0);
+    let (new_key, new_path) = (fresh.tunnel.clone(), fresh.path.clone());
+    let replaced = [
+        Device {
+            tunnel: new_key,
+            ..a.clone()
+        },
+        Device {
+            path: new_path,
+            ..a.clone()
+        },
+        Device {
+            ip: c.ip,
+            ..a.clone()
+        },
+        // Another device with the old address.
+        Device {
+            ip: a.ip,
+            ..c.clone()
+        },
+    ];
+    for new_a in replaced {
+        let mut net = Net::new(&[&a, &b], &[("a", "b", "tcp/443")]);
+        net.delivers(&a, tcp((&a, 5000), (&b, 443)));
+        let now = net.now;
+        let wider = [(new_a.name, "b", "tcp/443-444")];
+        let config = b.config(&[&new_a], &wider);
+        let _ = net.engine(&b).apply(now, config).unwrap();
+        for (whose, to) in [("old", &a), ("new", &new_a)] {
+            let answer = tcp((&b, 443), (to, 5000));
+            assert!(net.engine(&b).from_tun(now, &answer).is_err(), "{whose}");
+        }
+        // The newcomer has the new rights, and starts for itself.
+        net.nodes.retain(|(device, _)| device.id == b.id);
+        net.join(&new_a, new_a.config(&[&b], &wider));
+        net.delivers(&new_a, tcp((&new_a, 5000), (&b, 444)));
+        net.delivers(&b, tcp((&b, 444), (&new_a, 5000)));
+    }
+}
+
+/// B may start nothing. It keeps an old conversation alive for a week, and then connects
+/// back to whatever listens on that port of A by now.
+#[test]
+fn the_side_that_answers_can_never_connect_back() {
+    let [a, b, _] = devices();
+    let mut net = Net::new(&[&a, &b], &[("a", "b", "tcp/443")]);
+    let request = |flags| with_flags(tcp((&a, 40_000), (&b, 443)), flags);
+    let answer = |flags| with_flags(tcp((&b, 443), (&a, 40_000)), flags);
+    // A asks twice, as if the first SYN had been lost.
+    net.delivers(&a, request(SYN));
+    net.delivers(&a, request(SYN));
+    net.delivers(&b, answer(SYN | ACK));
+    net.delivers(&a, request(RST | ACK));
+    let start = net.now;
+    for minutes in (9..=7 * 24 * 60).step_by(9) {
+        net.now = start + Duration::from_secs(minutes * 60);
+        net.delivers(&b, answer(ACK));
+    }
+    // A sender without any checks, so A alone must stop it.
+    let mut evil = net.intruder(&b, &a);
+    let now = net.now;
+    let engine = net.engine(&a);
+    for company in [0, RST, 0x01, 0x08, 0xC0, !ACK] {
+        let bytes = evil.send(&answer(SYN | company)).unwrap().unwrap().bytes;
+        let output = engine.from_network(now, b.path_id(), &bytes);
+        assert_eq!((output.to_tun, output.dropped), (None, Some(NO_RULE)));
+    }
+    assert_eq!(net.send(&b, &answer(SYN)), Err(NO_RULE));
+}
+
 #[test]
 fn revoking_a_rule_also_stops_packets_still_waiting_for_a_handshake() {
     let [a, b, _] = devices();
@@ -235,6 +343,40 @@ fn revoking_a_rule_also_stops_packets_still_waiting_for_a_handshake() {
     assert_eq!(retry.len(), 1);
     assert_eq!(net.carry(&a, retry), []);
     net.delivers(&a, ping(&a, &b));
+}
+
+/// The library may count a session from our answer to a call on, while our packets still wait
+/// for the caller's next message. How many calls were lost before decides whether it does.
+#[test]
+fn packets_that_wait_next_to_a_session_go_with_their_rule_too() {
+    let [a, b, _] = devices();
+    let rules = [("a", "b", "tcp/443"), ("a", "b", "ping")];
+    let mut with_session = 0;
+    for lost in 0..8 {
+        let mut net = Net::new(&[&a, &b], &rules);
+        for _ in 0..lost {
+            net.now += Duration::from_secs(2);
+            let now = net.now;
+            assert!(net.engine(&a).path_restored(now, b.path_id()).is_some());
+        }
+        net.now += Duration::from_secs(10);
+        let now = net.now;
+        let web = tcp((&a, 5000), (&b, 443));
+        let _lost = net.engine(&a).from_tun(now, &web).unwrap();
+        // B calls. Before it can confirm A's answer, A's rule goes.
+        let call = net.engine(&b).tick(now);
+        let answer = net.engine(&a).from_network(now, b.path_id(), &call[0].1);
+        let stats = net.engine(&a).peer_stats(b.path_id()).unwrap();
+        with_session += u32::from(stats.handshake_age.is_some());
+        let config = a.config(&[&b], &rules[1..]);
+        let _ = net.engine(&a).apply(now, config).unwrap();
+        let fates = net.carry(&a, answer.to_network);
+        assert!(!fates.contains(&Ok(web)), "after {lost} lost calls");
+        let retry = net.engine(&a).tick(now);
+        net.carry(&a, retry);
+        net.delivers(&a, ping(&a, &b));
+    }
+    assert!(with_session > 0, "the case this is about did not come up");
 }
 
 #[test]

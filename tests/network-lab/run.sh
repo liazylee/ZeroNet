@@ -32,11 +32,16 @@ script_of() {
 [ $# -eq 0 ] || [ "$1" = shell ] || script_of "$1" >/dev/null || usage
 [ -c /dev/net/tun ] || { echo "/dev/net/tun is missing. Load it with: sudo modprobe tun" >&2; exit 1; }
 export PATH="$PATH:$HOME/.cargo/bin"
+missing() { echo "$1. See \"The test lab\" in docs/README.md" >&2; exit 1; }
+command -v rustc >/dev/null || missing "there is no Rust for the user $(id -un): install it from https://rustup.rs"
+command -v docker >/dev/null || missing "Docker is not installed"
+docker info >/dev/null 2>&1 || missing "$(id -un) cannot use Docker: it does not run, or you are not in the group docker"
 toolchain=$(cd "$repo" && rustc --print sysroot)
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
 # The lab has no network, so everything is downloaded before.
 cargo fetch --quiet --locked --manifest-path "$repo/Cargo.toml"
-docker build --quiet --tag meshnet-lab "$here" >/dev/null
+# Without a newer builder, Docker prints a warning each time that says nothing about us.
+output=$(docker build --quiet --tag meshnet-lab "$here" 2>&1) || { echo "$output" >&2; exit 1; }
 # One for each copy of the repository, such as a git worktree. All are at /repo in the lab, and
 # cargo would take what it built from another one for up to date.
 volume=meshnet-lab-$(printf %s "$repo" | sha256sum | cut -c1-12)
@@ -48,7 +53,10 @@ lab() { # lab [DOCKER OPTION...] -- COMMAND...
     local options=()
     while [ "$1" != -- ]; do options+=("$1"); shift; done
     shift
-    docker run --rm --init --network none \
+    # It may name another place for what is downloaded, such as a mirror.
+    [ ! -e "$cargo_home/config.toml" ] || options+=(--volume "$cargo_home/config.toml:/opt/cargo/config.toml:ro")
+    # Ctrl-C is for the program that runs at that moment too, not only for the script.
+    docker run --rm --init --env TINI_KILL_PROCESS_GROUP=1 --network none \
         --cap-add NET_ADMIN --cap-add SYS_ADMIN --cap-add NET_RAW --cap-add SYS_PTRACE \
         --security-opt apparmor=unconfined --security-opt seccomp=unconfined \
         --security-opt systempaths=unconfined \
@@ -68,11 +76,11 @@ case ${1:-all} in
         echo "logs are in $logs"
         run_one() {
             local result=PASS
-            lab -- bash "$(script_of "$1")" >"$logs/$1.log" 2>&1 || result=FAIL
+            lab --env MESHNET_BUILT=1 -- bash "$(script_of "$1")" >"$logs/$1.log" 2>&1 || result=FAIL
             echo "$result  $1"
             [ $result = PASS ]
         }
-        # One after the other: they share the volume, and would only wait for each other.
+        # Once for all: each would build a different part, and exchange programs that others run.
         echo "building..."
         lab -- cargo build --quiet --locked --workspace --bins --examples
         running=()

@@ -53,6 +53,8 @@ The local one matters because many routers refuse to send a packet out and strai
 
 **When is it sent?** As soon as the list is known or changes, whenever the relay connects, and every 10 seconds in case one got lost. If the peer's list changes, we also repeat ours, because it may have just started and missed it.
 
+**When is the public address forgotten?** We ask the STUN server every 20 seconds, and more often while it does not answer. After a minute without an answer the address leaves the list, and [`meshnet diagnose`](09-status-and-diagnose.md) no longer names it: it may belong to a network that we have left. A direct path in use stays, because the probes prove it.
+
 **Why is a list safe to accept?** It has the same kind of tag as a probe, so only the peer can make it, and only for us. It has a growing number, so an old list is refused. But even a genuine list is only a *suggestion*. We ping the addresses, and the path moves only if one answers. A lie on the list costs a few pings, never your traffic.
 
 A bad peer could still list other people's addresses, to make *us* bother them. Therefore:
@@ -74,6 +76,8 @@ A bad peer could still list other people's addresses, to make *us* bother them. 
 
 Moving up is slow and moving down is fast, because a wrong "direct" loses data while a needless "relay" only costs some speed. If direct dies soon after we chose it, the next attempt needs 10 good probes, then 20, then 40. Without this, a half-broken path would make us jump back and forth (*flapping*). A direct path that lasts a minute clears the penalty.
 
+All this is for choosing between two ways that work. **While the relay does not work, one answer is enough**, and the penalty does not count: what we send there is lost anyway, so there is nothing to lose by moving. It does not work if we are not connected to it, or if the peer is not. We notice the second by silence: a connected peer sends a probe over the relay every 5 seconds, so after 11 seconds without any, it is not there. (After connecting we wait as long, because nobody could be heard before.)
+
 ### Why can't a stranger redirect my traffic?
 
 Anyone can send a UDP packet and lie about where it came from. So a probe only counts if:
@@ -85,7 +89,7 @@ Anyone can send a UDP packet and lie about where it came from. So a probe only c
 | An answer repeats the random number of a ping we sent to *that* address, less than a second ago, and is counted once | recorded or late answers |
 | A ping has a sequence number not seen before | recorded pings |
 
-And a ping alone never moves the path; only answers to our own pings do. This cannot stop someone who controls a router *between* the devices: they can always drop packets, or pass probes and drop data. They still cannot read the data, which is the [tunnel's](01-encrypted-tunnel.md) job.
+And a ping alone never moves the path; only answers to our own pings do. It only gives us an address to try. If nothing more comes from there, neither a ping nor an answer, we drop it after three minutes. Only the one that answered last stays, because without the relay nobody could tell us that address again. A faked sender never answers. Addresses from the config stay, and those on the peer's list stay as long as they are on it. This cannot stop someone who controls a router *between* the devices: they can always drop packets, or pass probes and drop data. They still cannot read the data, which is the [tunnel's](01-encrypted-tunnel.md) job.
 
 ### Removing a peer
 
@@ -98,6 +102,19 @@ The router's note belongs to one port. If STUN used a different port from the da
 ### The relay
 
 A WebSocket connection inside [TLS](08-relay-tls.md), like any web page, which strict networks tend to let through. TLS keeps others from listening, and proves to the device that this is its own relay. To log in, the relay sends a random number and the device signs it, together with the relay's name, with its **Ed25519** key. The public half of that key *is* the device's identity. After that, a device only says who a packet is *for*; the relay itself writes who it is *from*. It forwards only between pairs on its list. Each device has a queue of 128 packets, and when that is full new ones are thrown away, so one slow device cannot hold up the rest.
+
+The relay may be given by name, and a name may have several addresses. A device tries them all, each a quarter of a second after the one before, or at once if that one fails, and takes the first that answers. So a relay whose IPv6 address leads nowhere is still found at its IPv4 address. If something answers but the login fails, for example because another program listens there, that address is tried only after all others from then on. Finding out the addresses may take 20 seconds, because a system waits 5 for each name server that is gone.
+
+A device has one connection. If it logs in again, for example because it lost its network, the older connection ends at once. The relay takes 1,000 connections at a time and hangs up on the next one, so that it does not wait in vain. For that, **the system's limit of open files must be higher than the limit of connections**. On Linux it is usually 1,024, which is enough. (`ulimit -n` shows it.) With a lower one, newcomers get no answer until others leave.
+
+Every two seconds the relay prints what has changed: how many devices are connected, and a line for each direction in which something was sent. The numbers are totals since the start, so the last line about a direction says everything about it:
+
+```text
+2 connected, 0 logins refused, 0 frames refused
+  7b7932b8 -> 55afa5bb: 158 frames, 1918 bytes, 0 dropped
+```
+
+If nothing changed, it prints nothing. If nobody reads, the next report waits, and then covers the whole time.
 
 ## What did we choose, and what did we reject?
 
@@ -213,7 +230,7 @@ The tests, on Linux or Windows:
 cargo test -p meshnet-connectivity -p meshnet-relay
 ```
 
-Expect 64 passes: 16 for formats and signatures, 26 for path logic, 10 for the relay and the whole thing together, 12 for its [TLS](08-relay-tls.md).
+Expect 82 passes on Linux: 22 for formats, signatures and the real socket, 33 for path logic, 12 for the relay and the whole thing together, 15 for its [TLS](08-relay-tls.md) and its program. Seven of them are only for Linux, so on Windows we expect 75.
 
 ### Two traps we fell into
 
@@ -233,10 +250,19 @@ Expect 64 passes: 16 for formats and signatures, 26 for path logic, 10 for the r
 | A device that restarts with an earlier clock finds its path again, directly and by way of the relay | Same; before the repair this failed. In the Linux lab, whose clock jumps by itself: 10 of 771 test runs failed before, none of 771 after |
 | Wrong clocks on both sides, moves, packet loss and an attacker who plays everything he recorded: the direct path is back within 23 s after the trouble ends, and never led to a wrong address | 1,600 random runs with a simulated network and clock |
 | A peer listing 960 different addresses in 10 minutes made us probe 135 of them, 1,350 small packets in all | Same |
+| Without the relay, on one side or on both, a direct path that works again is used within a second after a short interruption, and within 5.5 s after a long one, when we probe less often. Before, it was left unused for up to 20 s | Simulated network and clock, Linux |
+| One ping from a faked address makes us send 54 packets there, the last after 175 s; before, they never ended. Such pings do not push out an address from the config, nor the one that answered last | Same |
+| Two devices that have both moved and have no relay find each other within 11 s after a break of an hour | Same |
 | A removed peer is neither heard nor probed, including packets already waiting | Test over local connections, Windows and Linux |
 | No flapping: a path going 4 s up, 4 s down for 10 minutes caused 2 switches; 5% random loss for 10 minutes caused none after the first | Simulated network and clock, Windows and Linux |
+| A public address that the STUN server no longer confirms is forgotten after 60 to 90 seconds, and comes back with the next answer | Real sockets and a simulated clock, Linux |
+| A STUN server or a device that listens on `[::]` serves IPv4 too and calls those addresses by their plain names | Real sockets and a simulated clock, Linux |
+| Full packets pass a link of 1,300 bytes, also when a firewall drops the message "packet too big" | Linux lab, IPv4; before, all of them were lost there while small ones arrived |
 | STUN reads the official samples (RFC 5769) and survives damaged input | Tests, Windows and Linux |
 | Relay refuses unknown devices, false identities, forbidden pairs and oversized frames; a stalled device does not delay others | Tests over local connections, Windows and Linux |
+| A device that sends and never reads costs the relay little memory (125 MB of pings, less than 40 MB), and holds one connection, not several | Tests over local connections, Linux; before the repair it cost as much memory as it sent |
+| A relay whose first address leads nowhere is reached in 0.3 s, and one whose name comes from the second name server in 5 s; before, never. If another program answers at the first address, the relay is reached with the next attempt. A program that waits for a name server can still end at once | Linux lab; the first also by tests, Linux |
+| A full relay hangs up on newcomers at once, with Linux's usual limit of open files | Test that starts the program, Linux |
 | STUN, probes and data share one socket on Windows too | Test within one PC, no router in between |
 
 **Not proven:**
@@ -254,13 +280,15 @@ Expect 64 passes: 16 for formats and signatures, 26 for path logic, 10 for the r
 - **Only one local address is found**, that of the network card leading to the STUN server or relay. A second card, or a card used only for the local network, is missed. With another VPN active, the answer may be that VPN's address.
 - **A local address may belong to someone else.** `192.168.1.5` in your peer's home may be a printer in yours. It gets a few pings it does not understand.
 - **The first address to prove itself wins.** If both the public and the local one work, we do not prefer the shorter way.
-- **The limit on new addresses covers lists, not pings.** A bad peer that can fake its sending address can still make us ping and answer that address, though it must send a packet for each.
+- **The limit on new addresses covers lists, not pings.** A bad peer that can fake its sending address can make us send up to 55 small packets to that address, over three minutes, for one packet of its own. We keep at most 16 such addresses, so it cannot have many at the same time.
 - After a device restarts, someone in the middle can replay an old genuine list to it, until the next real one arrives. That costs a few pings.
-- Strangers can use up the relay's 1,024 connection slots for up to 5 seconds at a time, because a slot is taken before login. A public relay also needs a limit per address.
+- Strangers can use up the relay's 1,000 connection slots for up to 5 seconds at a time, because a slot is taken before login. A public relay also needs a limit per address.
+- **The relay's log grows with every pair that is connected**, even when nobody uses the network, because the probes count as well: about 100 MB a day for 40 such pairs. Pairs that are not connected cost next to nothing. If you keep the log, let something such as `logrotate` limit it.
 - The relay limits connections and frame size, but not bandwidth. Its list of pairs is fixed at start.
 - If the relay connection dies silently, we may need up to 30 seconds to notice.
 - Probing costs each side roughly 470 bytes per second per direct peer, about 40 MB a day. Too much for phones or large networks.
-- IPv6 paths are untested.
+- **An IPv6 path with a link smaller than 1,360 bytes loses every full packet if a firewall drops the message "packet too big".** The small probes still get through, so the path counts as good. IPv6 routers never split a packet. For IPv4 we let them do that.
+- IPv6 paths are otherwise untested. A device that listens on `[::]` can be reached by IPv4 on Linux, but it does not offer its IPv4 addresses to its peers, nor try those on their lists. Use `0.0.0.0` for IPv4.
 - After a device restarted with its clock set back, someone who recorded its earlier pings can play them once more. That can push the path back to the relay for some seconds, not move it anywhere else. If the clocks of *both* devices were set back, the [tunnel](04-engine.md#a-clock-that-was-set-back) has a harder time.
 
 ## Where is the code?

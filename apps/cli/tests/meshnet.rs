@@ -2,7 +2,9 @@
 
 use std::{
     ffi::OsString,
-    process::{Command, Output},
+    io,
+    path::Path,
+    process::{Command, Output, Stdio},
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering::Relaxed},
@@ -51,12 +53,29 @@ fn answer(document: String) -> (OsString, AbortHandle) {
     (place, server.abort_handle())
 }
 
-fn meshnet(words: &[&str], place: &OsString) -> (Output, String) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_meshnet"));
+const PROGRAM: &str = env!("CARGO_BIN_EXE_meshnet");
+
+fn command(words: &[&str], place: &OsString) -> Command {
+    let mut command = Command::new(PROGRAM);
     command.args(words).arg("--socket").arg(place);
+    command
+}
+
+/// Runs it and returns what it wrote, too.
+fn run(mut command: Command) -> (Output, String) {
     let output = block_in_place(|| command.output()).unwrap();
     let text = String::from_utf8(output.stdout.clone()).unwrap();
     (output, text)
+}
+
+fn meshnet(words: &[&str], place: &OsString) -> (Output, String) {
+    run(command(words, place))
+}
+
+/// A pipe whose other end is closed.
+fn nobody_reads() -> Stdio {
+    let (_, writer) = io::pipe().unwrap();
+    writer.into()
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -164,4 +183,184 @@ async fn an_answer_that_makes_no_sense_cannot_control_the_terminal_either() {
     assert!(error.contains(r"\u{1b}[2J"), "{error:?}");
     let line = error.trim_end();
     assert!(!line.contains(char::is_control), "{error:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_exit_code_does_not_depend_on_who_reads() {
+    let mut gone = healthy();
+    gone.peers[0].last_answer_seconds = Some(60);
+    let (good, server) = answer(healthy().to_json());
+    let (bad, other_server) = answer(gone.to_json());
+    for (words, place, code) in [
+        (&["status"][..], &good, 0),
+        (&["diagnose"], &bad, 1),
+        (&["stop"], &good, 2),
+        (&["status"], &new_place(), 3),
+        (&["diagnose"], &new_place(), 3),
+    ] {
+        let mut command = command(words, place);
+        command.stdout(nobody_reads()).stderr(nobody_reads());
+        let status = block_in_place(|| command.status()).unwrap();
+        assert_eq!(status.code(), Some(code), "{words:?}");
+    }
+    server.abort();
+    other_server.abort();
+}
+
+/// Such as to a file on a full disk. A script must not take what is there for the answer.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_that_cannot_be_written_is_a_problem() {
+    let full = || {
+        let file = std::fs::File::options().write(true).open("/dev/full");
+        Stdio::from(file.unwrap())
+    };
+    let (place, server) = answer(healthy().to_json());
+    for words in [
+        &["status"][..],
+        &["peers"],
+        &["diagnose"],
+        &["status", "--json"],
+        &["--help"],
+    ] {
+        let mut told = command(words, &place);
+        told.stdout(full());
+        let (output, _) = run(told);
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(output.status.code(), Some(1), "{words:?}");
+        assert!(error.contains("cannot write"), "{words:?}: {error}");
+
+        let mut untold = command(words, &place);
+        untold.stdout(full()).stderr(full());
+        let (output, _) = run(untold);
+        assert_eq!(output.status.code(), Some(1), "{words:?}");
+    }
+    server.abort();
+}
+
+/// They come from whoever answers at a place that the user names.
+#[tokio::test(flavor = "multi_thread")]
+async fn senseless_numbers_and_endless_names_are_no_reason_to_crash() {
+    let highest = u64::MAX.to_string();
+    let enlarge = |line: &str| {
+        let value = line.rsplit(' ').next().unwrap().trim_end_matches(',');
+        if value.parse::<u64>().is_ok() && !line.contains("version") {
+            line.replace(value, &highest)
+        } else {
+            line.into()
+        }
+    };
+    let document = healthy().to_json();
+    let huge: Vec<_> = document.lines().map(enlarge).collect();
+    let mut status = Status::from_json(&huge.concat()).unwrap();
+    assert_eq!(status.packets.dropped.arriving_too_fast, u64::MAX);
+    assert_eq!(status.peers[0].last_answer_seconds, Some(u64::MAX));
+    status.peers.push(healthy().peers.remove(0));
+    status.peers[1].name = "n".repeat(70_000).into();
+    let (place, server) = answer(status.to_json());
+    for (words, code, shown) in [
+        (&["status"][..], 0, "18446744073709551615 packets passed"),
+        (&["peers"], 0, "18446744.1 TB"),
+        (&["diagnose"], 1, "18446744073709551615 packets dropped"),
+    ] {
+        let (output, text) = meshnet(words, &place);
+        assert_eq!(output.status.code(), Some(code), "{words:?}");
+        assert!(text.contains(shown), "{words:?}");
+        // The long name does not make the other lines long.
+        let long = text.lines().filter(|line| line.len() > 1000).count();
+        assert!(long <= 1, "{words:?}: {long}");
+    }
+    server.abort();
+}
+
+/// Copied into a shell, it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_suggested_command_asks_the_same_agent() {
+    let mut place = new_place();
+    place.push(" it's");
+    let location = Location::try_from(place.clone()).unwrap();
+    let mut gone = healthy();
+    gone.peers[0].last_answer_seconds = Some(60);
+
+    let (output, _) = meshnet(&["status"], &place);
+    let error = String::from_utf8(output.stderr).unwrap();
+    let (_, hint) = error.split_once("What to do: ").unwrap();
+    follow(hint, &place, 3, "nobody answers at");
+
+    let (_latest, receiver) = watch::channel(Some(Arc::from(gone.to_json())));
+    let listener = Listener::bind(&location).unwrap();
+    let server = tokio::spawn(serve(listener, receiver)).abort_handle();
+    let (_, text) = meshnet(&["status"], &place);
+    let (_, hint) = text.split_once("This explains: ").unwrap();
+    follow(hint, &place, 1, "last answered 1 min 0 s ago");
+    server.abort();
+}
+
+/// Types the suggested command into a shell. Windows has several, so there we only read it.
+fn follow(hint: &str, place: &OsString, code: i32, shown: &str) {
+    if cfg!(windows) {
+        let place = place.to_str().unwrap();
+        assert_eq!(
+            hint.trim_end(),
+            format!("meshnet diagnose --socket \"{place}\"")
+        );
+        return;
+    }
+    let mut shell = Command::new("/bin/sh");
+    shell.arg("-c").arg(hint);
+    shell.env("PATH", Path::new(PROGRAM).parent().unwrap());
+    let (output, text) = run(shell);
+    assert_eq!(output.status.code(), Some(code), "{hint}: {text}");
+    assert!(text.contains(shown), "{hint}: {text}");
+}
+
+/// A shell finds the agent only where it was installed, and sudo looks in even fewer places.
+#[cfg(any(windows, target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_is_named_by_its_path_if_it_lies_beside_this_program() {
+    use std::{env::consts::EXE_SUFFIX, fs};
+
+    let name = format!("st9 beside {}", std::process::id());
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let program = folder.join(format!("meshnet{EXE_SUFFIX}"));
+    let agent = folder.join(format!("meshnet-agent{EXE_SUFFIX}"));
+    fs::create_dir_all(&folder).unwrap();
+    // Not a copy: a program that was just written may still be busy.
+    fs::hard_link(PROGRAM, &program).unwrap();
+    let place = new_place();
+    let advice = || {
+        let mut command = Command::new(&program);
+        command.arg("diagnose").arg("--socket").arg(&place);
+        run(command).1
+    };
+    let without = advice();
+    fs::write(&agent, "").unwrap();
+    let with = advice();
+    fs::remove_dir_all(&folder).unwrap();
+
+    let (start, quote) = if cfg!(windows) {
+        ("administrator\": ", '"')
+    } else {
+        ("start it: sudo ", '\'')
+    };
+    let place = place.display();
+    let expected = format!("{start}meshnet-agent run <config> --socket {place}");
+    assert!(without.contains(&expected), "{without}");
+    let agent = agent.display();
+    let expected = format!("{start}{quote}{agent}{quote} run <config> --socket {place}");
+    assert!(with.contains(&expected), "{with}");
+}
+
+/// It is the user's own, but may have been copied from somewhere.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn no_place_can_control_the_terminal() {
+    let place = "/tmp/st9\x1b[2J\n\u{202e}".into();
+    for command in ["status", "diagnose"] {
+        let (output, text) = meshnet(&[command], &place);
+        let text = text + &String::from_utf8(output.stderr).unwrap();
+        assert!(text.contains(r"\u{1b}[2J\u{a}\u{202e}"), "{text:?}");
+        assert!(!text.contains(['\x1b', '\u{202e}']), "{text:?}");
+        assert_eq!(output.status.code(), Some(3));
+    }
 }

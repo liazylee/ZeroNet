@@ -11,7 +11,12 @@ use std::{
 };
 
 use meshnet_telemetry::{BindError, Document, FetchError, Listener, Location, fetch, serve};
-use tokio::{io::AsyncReadExt, sync::watch, task::JoinHandle, time::sleep};
+use tokio::{
+    io::AsyncReadExt,
+    sync::watch,
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
 
 /// A place that no other test uses, and the raw client that a hostile program would use.
 #[cfg(unix)]
@@ -26,6 +31,17 @@ mod system {
 
     pub async fn open(place: &OsString) -> io::Result<Raw> {
         Raw::connect(place).await
+    }
+
+    /// Returns once the agent has closed the connection. Reads nothing.
+    pub async fn hung_up(client: &mut Raw) {
+        let closed = async |client: &Raw| {
+            let ready = client.ready(tokio::io::Interest::READABLE).await;
+            ready.unwrap().is_read_closed()
+        };
+        while !closed(client).await {
+            sleep(Duration::from_millis(10)).await;
+        }
     }
 }
 
@@ -47,6 +63,14 @@ mod system {
                 }
                 result => return result,
             }
+        }
+    }
+
+    /// Returns once the agent has closed the connection. Only reading can tell, so this
+    /// reads a little: not even a thousandth of the document each second.
+    pub async fn hung_up(client: &mut Raw) {
+        while matches!(client.read(&mut [0; 50]).await, Ok(1..)) {
+            sleep(Duration::from_millis(10)).await;
         }
     }
 }
@@ -119,11 +143,14 @@ async fn everyone_gets_the_whole_latest_document() {
 async fn clients_that_never_read_cost_the_agent_nothing_and_others_only_a_wait() {
     let huge = huge();
     let agent = Agent::start(&huge);
-    let start = Instant::now();
-    // As many as are served at once, and a few more.
+    // As many as are served at once. Whoever has the first byte is being served, and with
+    // this document.
     let mut silent = Vec::new();
-    for _ in 0..40 {
+    for _ in 0..32 {
         silent.push(system::open(&agent.place).await.unwrap());
+    }
+    for client in &mut silent {
+        assert_eq!(client.read_u8().await.unwrap(), b'0');
     }
     // The one who publishes does not notice.
     let publishing = Instant::now();
@@ -131,12 +158,15 @@ async fn clients_that_never_read_cost_the_agent_nothing_and_others_only_a_wait()
         agent.latest.send_replace(Some("small".into()));
     }
     assert!(publishing.elapsed() < Duration::from_millis(500));
+    // `fetch` itself waits five seconds at most.
     assert_eq!(fetch(&agent.location).await.unwrap(), "small");
-    assert!(start.elapsed() < Duration::from_secs(15));
 
     // Whoever did not read in time does not get the rest any more. Without that, each of
     // them would keep a copy of the document in the agent's memory.
     let mut first = silent.swap_remove(0);
+    let patience = Duration::from_secs(60); // two seconds, on a computer that is not busy
+    let hung_up = timeout(patience, system::hung_up(&mut first)).await;
+    hung_up.expect("the agent goes on waiting for the first client");
     let mut late = Vec::new();
     let _ = first.read_to_end(&mut late).await;
     assert!(late.len() < huge.len() / 2, "got {} bytes", late.len());

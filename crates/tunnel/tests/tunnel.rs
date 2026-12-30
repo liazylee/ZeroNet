@@ -131,6 +131,42 @@ fn packets_queued_during_the_handshake_arrive_in_order() {
 }
 
 #[test]
+fn it_is_known_whether_packets_wait() {
+    let mut beside_a_session = 0;
+    for lost in 0..8 {
+        let (mut a, mut b) = pair();
+        let (a_key, b_key) = (a.public_key(), b.public_key());
+        assert!(!a.has_waiting(&b_key));
+        for _ in 0..lost {
+            a.connect(&b_key).unwrap();
+        }
+        assert!(!a.has_waiting(&b_key), "a call is not a packet");
+        let packets = [&b"one"[..], b"two"].map(|body| packet(A_IP, B_IP, body));
+        a.send(&packets[0]).unwrap();
+        assert!(a.has_waiting(&b_key));
+
+        // B calls. A may have a session once it has answered, but its packet still waits,
+        // even if the next one goes out at once.
+        let call = b.connect(&a_key).unwrap().bytes;
+        let answer = a.receive(&call, None).unwrap().replies;
+        let has_session = a.peer_stats(&b_key).unwrap().handshake_age.is_some();
+        beside_a_session += u32::from(has_session);
+        let second = sealed(&mut a, &packets[1]);
+        let is_data = second[0] == 4;
+        assert_eq!(is_data, has_session, "or it is another call");
+        assert!(a.has_waiting(&b_key), "after {lost} lost calls");
+
+        let (mut at_b, _) = exchange(answer, &mut b, &mut a);
+        at_b.extend(exchange(vec![second], &mut b, &mut a).0);
+        assert_eq!(at_b, packets);
+        assert!(!a.has_waiting(&b_key));
+        a.send(&packets[0]).unwrap();
+        assert!(!a.has_waiting(&b_key), "with a session nothing waits");
+    }
+    assert!(beside_a_session > 0);
+}
+
+#[test]
 fn both_sides_may_start_at_once() {
     let (mut a, mut b) = pair();
     let (to_b, to_a) = (packet(A_IP, B_IP, b"from a"), packet(B_IP, A_IP, b"from b"));
@@ -521,16 +557,21 @@ fn connect_starts_a_session_without_a_packet() {
 fn connect_revives_a_peer_that_was_given_up_on() {
     let (mut a, mut b) = pair();
     let b_key = b.public_key();
-    a.connect(&b_key).unwrap();
+    a.send(&packet(A_IP, B_IP, b"too late")).unwrap();
+    assert!(a.has_waiting(&b_key));
     for _ in 0..95 {
         a.tick();
         sleep(Duration::from_secs(1));
     }
     assert!(a.peer_stats(&b_key).unwrap().gave_up);
     assert_eq!(a.tick(), [], "boringtun no longer tries by itself");
+    assert!(!a.has_waiting(&b_key), "nor does it keep the packet");
 
     let start = a.connect(&b_key).unwrap();
-    exchange(vec![start.bytes], &mut b, &mut a);
+    assert_eq!(
+        exchange(vec![start.bytes], &mut b, &mut a),
+        (vec![], vec![])
+    );
     let stats = a.peer_stats(&b_key).unwrap();
     assert!(stats.handshake_age.is_some() && !stats.gave_up);
 }

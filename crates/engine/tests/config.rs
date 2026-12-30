@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use common::Device;
 use meshnet_connectivity::{ClientTls, Fingerprint};
-use meshnet_engine::{Config, ConfigError, Engine, KeyFileError};
+use meshnet_engine::{Config, ConfigError, Engine, KeyFileError, PeerId};
 
 fn refusal(text: &str) -> String {
     text.parse::<Config>().unwrap_err().to_string()
@@ -60,6 +60,7 @@ fn errors_name_the_entry() {
         ("10.77.0.13", "10.77.0.1", format!(r#"peer "b": 10.77.0.1 {reserved}"#)),
         ("10.77.0.11", "10.77.0.255", format!("this device: 10.77.0.255 {reserved}")),
         ("10.77.0.13\"", "10.77.0.13/32\"", r#"peer "b": address must be one IPv4 address; a network behind this device goes into publishes"#.into()),
+        ("10.77.0.0/24", "127.0.0.0/8", "this device: 127.0.0.0/8 cannot be the virtual network: computers keep these addresses for other purposes. Take a private block, for example 10.77.0.0/24".into()),
         ("10.77.0.0/24", "0.0.0.0/0", "this device: 0.0.0.0/0 is broader than /8, the largest private network".into()),
         (&b_key, "AAAA", r#"peer "b": tunnel_key must be 32 bytes in base64"#.into()),
         (&b_path, "abcd", r#"peer "b": path_id must be 64 hexadecimal digits"#.into()),
@@ -175,6 +176,35 @@ fn small_networks_have_the_right_reserved_addresses() {
     assert!(usable("10.0.0.0/32").is_empty());
 }
 
+/// No agent could work in them. Everything else is allowed, also public addresses.
+#[test]
+fn reserved_blocks_cannot_be_the_virtual_network() {
+    let me = Device::new("me", 1);
+    for (network, address, good) in [
+        ("0.0.0.0/8", "0.0.0.11", false),
+        ("127.0.0.0/8", "127.0.0.11", false),
+        ("169.254.0.0/16", "169.254.0.11", false),
+        ("224.0.0.0/8", "224.0.0.11", false),
+        ("240.0.0.0/8", "240.0.0.11", false),
+        ("255.255.255.0/24", "255.255.255.11", false),
+        ("100.64.0.0/10", "100.64.0.11", true),
+        ("8.8.8.0/24", "8.8.8.11", true),
+    ] {
+        let text = me
+            .config_text(&[], &[])
+            .replace("10.77.0.0/24", network)
+            .replace("10.77.0.11", address);
+        match text.parse::<Config>() {
+            Ok(_) => assert!(good, "{network}"),
+            Err(error) => {
+                assert!(!good, "{error}");
+                let expected = format!("this device: {network} cannot be the virtual network");
+                assert!(error.to_string().starts_with(&expected), "{error}");
+            }
+        }
+    }
+}
+
 #[test]
 fn own_keys_and_worthless_keys_are_refused_as_peers() {
     let (me, a) = (Device::new("me", 1), Device::new("a", 2));
@@ -244,6 +274,71 @@ fn errors_never_repeat_a_misplaced_secret() {
             ConfigError::Invalid { .. } | ConfigError::Syntax { line: 2.., .. }
         ));
     }
+
+    // Now every line of a config that uses every field, with each kind of private key.
+    let gateway = a.publishing(&["192.168.5.0/24"]);
+    let full = me.publishing(&["192.168.6.0/24"]).config_text(
+        &[&gateway],
+        &[("me", "a", "tcp/443"), ("me", "192.168.5.7", "tcp/443")],
+    ) + "[connection]\nlisten = \"0.0.0.0:1\"\nstun_server = \"192.0.2.1:1\"\n\
+         relay = { address = \"192.0.2.1:2\", name = \"r\", tls = \"none\" }\n";
+    full.parse::<Config>().unwrap();
+    let path_secret = PeerId(me.path.to_bytes()).to_string();
+    let lines: Vec<&str> = full.lines().collect();
+    let mut tried = 0;
+    // A double click in a terminal often leaves out the last character.
+    let unpadded = secret.trim_end_matches('=').to_owned();
+    for secret in [&secret, &unpadded, &path_secret] {
+        for (at, line) in lines.iter().enumerate() {
+            let mut wrong = vec![
+                format!("{secret:?} = 1"),
+                format!("[{secret:?}]"),
+                format!("{secret} = 1"),
+                secret.clone(),
+            ];
+            for text in line.split('"').skip(1).step_by(2) {
+                for with_key in [
+                    secret.clone(),
+                    format!("tcp/{secret}"),
+                    format!("{secret}/443"),
+                    format!("192.168.5.0/{secret}"),
+                ] {
+                    wrong.push(line.replacen(&format!("{text:?}"), &format!("{with_key:?}"), 1));
+                }
+            }
+            for wrong in wrong {
+                let mut changed = lines.clone();
+                changed[at] = &wrong;
+                // These two are fields for a key, and a private one looks like a public one.
+                let looks_right = wrong == format!("tunnel_key = {secret:?}")
+                    || wrong == format!("path_id = {secret:?}");
+                // Only what is a key as a whole is refused as the name of a file.
+                let is_whole = wrong.ends_with(&format!("= {secret:?}"));
+                let is_file = wrong.contains("_key_file = ") && !is_whole;
+                match changed.join("\n").parse::<Config>() {
+                    Ok(_) => assert!(looks_right || is_file, "accepted: {wrong}"),
+                    Err(error) => {
+                        let shown = format!("{error} {error:?}");
+                        for part in [&secret[..20], &secret[secret.len() - 20..]] {
+                            assert!(!shown.contains(part), "{wrong}: {shown}");
+                        }
+                        tried += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(tried > 200, "{tried}");
+}
+
+/// Docker, for example, names folders like that.
+#[test]
+fn a_key_file_may_lie_in_a_folder_named_after_a_hash() {
+    let folder = format!("/var/lib/docker/volumes/{}/_data/", "0a".repeat(32));
+    let text = Device::new("me", 1)
+        .config_text(&[], &[])
+        .replace("tunnel.key", &format!("{folder}tunnel.key"));
+    text.parse::<Config>().unwrap();
 }
 
 #[test]

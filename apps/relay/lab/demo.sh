@@ -174,9 +174,9 @@ ping_server() { # ping_server COUNT
     grep -q ' 0% packet loss' "$dir/ping" || fail 'ping lost packets'
     grep 'packets transmitted' "$dir/ping" | sed 's/^/laptop pings server: /'
 }
-relayed_frames() { # by the relay's own count, which it prints every two seconds
+relayed_frames() { # by the relay's own count: every two seconds, new totals of what has changed
     sleep 2.2
-    awk '/ connected, / {sum = 0} / -> / {sum += $4} END {print sum + 0}' "$dir/relay.log"
+    awk '/ -> / {sum += $4 - last[$1 $3]; last[$1 $3] = $4} END {print sum + 0}' "$dir/relay.log"
 }
 
 # --------------------------------------------------------------- only listening
@@ -335,7 +335,7 @@ replaced() {
 # ------------------------------------------------------------------------ main
 
 echo "building..."
-cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-agent -p meshnet-relay
+[ -n "${MESHNET_BUILT:-}" ] || cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-agent -p meshnet-relay
 agent=$CARGO_TARGET_DIR/debug/meshnet-agent relay=$CARGO_TARGET_DIR/debug/meshnet-relay
 declare -A titles=(
     [plain]='1. Without TLS, somebody listens'

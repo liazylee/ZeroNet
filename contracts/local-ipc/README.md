@@ -101,7 +101,7 @@ On Windows, open the pipe **for reading only** (`GENERIC_READ`), or you get "acc
 |---|---|
 | `version` | Always `1`. If it is another number, stop: fields have another meaning |
 | `agent.config_refused` | The config file was changed and cannot be used; the last good one is in force. The reason is only in the agent's log |
-| `device` | This computer. `stun_server` and `public_address` may be `null` |
+| `device` | This computer. `stun_server` and `public_address` may be `null`. `public_address` is what the STUN server last said, and `null` again when it has not answered for a minute |
 | `relay` | `null` if none is configured. `state`: `connected` or `not_connected`, both with `for_seconds`, or `unknown`, which happens only without peers |
 | `relay.problem` | Only with `not_connected`: `null` before the first failure, then `{"kind": "unreachable", "text": "cannot connect: ..."}` about the last one. The kinds are below, the text is for people. It never contains the fingerprint that was shown, because that may be an attacker's |
 | `peers[].path` | Where packets go now: `{"kind": "relay"}`, `{"kind": "direct", "address": ...}`, or `null` for nowhere. **It does not say that the peer is there** |

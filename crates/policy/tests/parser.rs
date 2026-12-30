@@ -35,7 +35,8 @@ fn reads_each_protocol() {
         packet.transport,
         Transport::Tcp {
             source,
-            destination
+            destination,
+            opens: false
         }
     );
     assert_eq!(
@@ -50,6 +51,32 @@ fn reads_each_protocol() {
     assert_eq!(ping(0), Transport::PingReply { id: 0x1234 });
     assert_eq!(ping(3), Transport::OtherIcmp { kind: 3 });
     assert_eq!(transport(&ipv4(47, &[])), Transport::Other { protocol: 47 });
+}
+
+/// Every combination of the eight flags. Some systems start a connection for a SYN with
+/// senseless company such as FIN, but none for a segment without SYN or with ACK.
+#[test]
+fn a_tcp_segment_opens_a_connection_if_it_has_syn_without_ack() {
+    let (syn, ack) = (0x02, 0x10);
+    for flags in 0..=u8::MAX {
+        let mut body = ports(20);
+        body[13] = flags;
+        let expected = flags & syn != 0 && flags & ack == 0;
+        // Also in the first piece of a split packet, which always holds the flags.
+        for fragment in [0, 0x20] {
+            let mut bytes = ipv4(6, &body);
+            bytes[6] = fragment;
+            let Transport::Tcp { opens, .. } = transport(&bytes) else {
+                panic!("not TCP")
+            };
+            assert_eq!(opens, expected, "flags {flags:#04x}");
+        }
+    }
+    // A segment too short to hold them is refused.
+    assert_eq!(
+        Packet::parse(&ipv4(6, &ports(13))),
+        Err(ParseError::Truncated)
+    );
 }
 
 /// Captured from a real `ping -c1 -s 8 127.0.0.1` on Linux, not built here.

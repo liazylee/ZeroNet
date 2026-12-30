@@ -10,10 +10,36 @@ use route_manager::{Route, RouteManager};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalNetwork {
     pub prefix: Prefix,
-    /// `None` if the system uses several cards at once for this route.
+    /// `None` if the system uses several cards at once for this route, or none.
     pub interface: Option<String>,
-    /// This computer is plugged into the network, instead of reaching it through a router.
-    pub attached: bool,
+    pub reach: Reach,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// This computer is plugged into the network.
+    Attached,
+    /// Through a router.
+    Router,
+    /// Somebody told the system to throw these packets away. Of two routes for the same block,
+    /// the one with the lower `metric` counts.
+    Nowhere { metric: u32 },
+}
+
+impl LocalNetwork {
+    /// Whether this and our route to `prefix`, with this metric, get in each other's way.
+    ///
+    /// The smaller block wins. A network around `prefix` loses a part of its computers. But if
+    /// the system throws away what goes to a wide block, there is nobody to lose, and `prefix`
+    /// works. The same block with a worse metric is a safety net: it catches the packets when
+    /// our route is gone, and does nothing until then.
+    pub fn competes_with(&self, prefix: Prefix, metric: u32) -> bool {
+        match self.reach {
+            Reach::Attached | Reach::Router => self.prefix.overlaps(prefix),
+            Reach::Nowhere { metric: theirs } if self.prefix == prefix => theirs <= metric,
+            Reach::Nowhere { .. } => prefix.net().contains(&self.prefix.net()),
+        }
+    }
 }
 
 /// Every network except those behind the card `own_card`.
@@ -54,12 +80,41 @@ fn from_route(route: &Route) -> Option<LocalNetwork> {
         return None;
     }
     let prefix = format!("{address}/{}", route.prefix()).parse().ok()?;
+    // Windows says "through 0.0.0.0" for a network that needs no router. Linux also has routes
+    // through a router with an IPv6 address, and `throw`, which means "look in the next
+    // table". Our library does not tell either from a network without a router.
+    let reach = if let Some(metric) = throws_away(route) {
+        Reach::Nowhere { metric }
+    } else if route.gateway().is_none_or(|router| router.is_unspecified()) {
+        Reach::Attached
+    } else {
+        Reach::Router
+    };
     Some(LocalNetwork {
         prefix,
         interface: route.if_name().cloned(),
-        // Windows says "through 0.0.0.0" for a network that needs no router.
-        attached: route.gateway().is_none_or(|router| router.is_unspecified()),
+        reach,
     })
+}
+
+/// The metric of a `blackhole`, `unreachable` or `prohibit` route.
+#[cfg(target_os = "linux")]
+fn throws_away(route: &Route) -> Option<u32> {
+    const MAIN: u8 = 254;
+    if route.kind() == route_manager::RouteKind::Unicast {
+        return None;
+    }
+    // Ours are in the main table. The others are there to be asked before it, and then their
+    // metric does not matter.
+    Some(match route.table() {
+        MAIN => route.metric().unwrap_or(0),
+        _ => 0,
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn throws_away(_: &Route) -> Option<u32> {
+    None
 }
 
 /// Linux keeps this computer's own addresses in a table of their own. The others all count:
@@ -67,7 +122,7 @@ fn from_route(route: &Route) -> Option<LocalNetwork> {
 #[cfg(target_os = "linux")]
 fn leads_somewhere(route: &Route) -> bool {
     const LOCAL: u8 = 255;
-    route.table() != LOCAL && route.kind() == route_manager::RouteKind::Unicast
+    route.table() != LOCAL
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -81,6 +136,7 @@ fn tidy(all: Vec<LocalNetwork>) -> Vec<LocalNetwork> {
     let says_nothing_new = |one: &LocalNetwork| {
         let net = one.prefix.net();
         net.prefix_len() == 32
+            && one.interface.is_some()
             && all.iter().any(|other| {
                 other.interface == one.interface
                     && other.prefix != one.prefix
@@ -101,11 +157,11 @@ fn tidy(all: Vec<LocalNetwork>) -> Vec<LocalNetwork> {
 mod tests {
     use super::*;
 
-    fn network(prefix: &str, interface: &str, attached: bool) -> LocalNetwork {
+    fn network(prefix: &str, interface: &str) -> LocalNetwork {
         LocalNetwork {
             prefix: prefix.parse().unwrap(),
             interface: Some(interface.into()),
-            attached,
+            reach: Reach::Attached,
         }
     }
 
@@ -132,21 +188,52 @@ mod tests {
 
     #[test]
     fn a_router_makes_the_difference_between_attached_and_not() {
-        let attached = |route: Route| from_route(&route).unwrap().attached;
-        assert!(attached(route("192.168.1.0", 24)));
-        assert!(attached(
-            route("192.168.1.0", 24).with_gateway("0.0.0.0".parse().unwrap())
-        ));
-        assert!(!attached(
-            route("10.0.0.0", 8).with_gateway("192.168.1.1".parse().unwrap())
-        ));
+        let reach = |route: Route| from_route(&route).unwrap().reach;
+        let through = |router: &str| route("10.0.0.0", 8).with_gateway(router.parse().unwrap());
+        assert_eq!(reach(route("192.168.1.0", 24)), Reach::Attached);
+        assert_eq!(reach(through("0.0.0.0")), Reach::Attached);
+        assert_eq!(reach(through("192.168.1.1")), Reach::Router);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_route_that_throws_packets_away_competes_with_the_same_or_a_wider_block() {
+        use route_manager::RouteKind::{Blackhole, Prohibit, Unreachable};
+        for kind in [Blackhole, Prohibit, Unreachable] {
+            let hole = from_route(&route("192.168.10.0", 24).with_kind(kind)).unwrap();
+            assert_eq!(hole.reach, Reach::Nowhere { metric: 0 });
+            let competes = |prefix: &str| hole.competes_with(prefix.parse().unwrap(), 0);
+            assert!(competes("192.168.10.0/24") && competes("192.168.0.0/16"));
+            // The smaller one wins. Many people throw away all private addresses that no
+            // other route leads to.
+            assert!(!competes("192.168.10.0/25") && !competes("192.168.11.0/24"));
+        }
+        // Many VPNs add one that only counts when their own route is gone.
+        let ours = "192.168.10.0/24".parse().unwrap();
+        for (metric, table, competes) in [
+            (4999, 254, true),
+            (5000, 254, true), // ours could not even be added
+            (5001, 254, false),
+            (4_278_198_272, 254, false),
+            (4_278_198_272, 52, true), // asked before the main table
+        ] {
+            let hole = route("192.168.10.0", 24).with_kind(Unreachable);
+            let hole = from_route(&hole.with_metric(metric).with_table(table)).unwrap();
+            assert_eq!(hole.competes_with(ours, 5000), competes, "{metric} {table}");
+            // A smaller block always wins.
+            assert!(hole.competes_with("192.168.0.0/16".parse().unwrap(), 5000));
+        }
+        // Both say something: which one competes depends on the other block.
+        let holes = [("10.1.0.0", 16), ("10.1.0.5", 32)]
+            .map(|(address, length)| from_route(&route(address, length).with_kind(Blackhole)));
+        assert_eq!(tidy(holes.clone().map(Option::unwrap).to_vec()).len(), 2);
     }
 
     #[test]
     fn single_addresses_stay_only_if_nothing_covers_them_on_the_same_card() {
-        let lan = network("192.168.1.0/24", "eth0", true);
-        let other_vpn = network("192.168.1.9/32", "wg0", true);
-        let own_address = network("192.168.1.10/32", "eth0", true);
+        let lan = network("192.168.1.0/24", "eth0");
+        let other_vpn = network("192.168.1.9/32", "wg0");
+        let own_address = network("192.168.1.10/32", "eth0");
         assert_eq!(
             tidy(vec![
                 own_address,

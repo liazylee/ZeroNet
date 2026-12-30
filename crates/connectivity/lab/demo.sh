@@ -41,8 +41,8 @@ trap 'exit 130' INT TERM
 remove_namespaces
 
 echo "building..."
-cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-relay
-cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-connectivity --example peer
+[ -n "${MESHNET_BUILT:-}" ] || cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-relay
+[ -n "${MESHNET_BUILT:-}" ] || cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-connectivity --example peer
 relay_bin=$CARGO_TARGET_DIR/debug/meshnet-relay
 peer_bin=$CARGO_TARGET_DIR/debug/examples/peer
 # Uptime, not the time of day: WSL may adjust the latter while we run.
@@ -137,7 +137,7 @@ scenario() {
 
     # STUN gets a fixed address: on 0.0.0.0 a machine with two network cards may
     # answer from the other card, and router b would drop that as uninvited.
-    ip netns exec "$n-net" "$relay_bin" --tls "$dir/relay-tls" --stun 203.0.113.1:3478 --name lab-relay --allow "$id_a:$id_b" >"$dir/relay.log" 2>&1 &
+    ip netns exec "$n-net" "$relay_bin" --tls "$dir/relay-tls" --stun 203.0.113.1:3478 --name lab-relay --allow "$id_a:$id_b" >"$dir/relay.log" 2>&1 9>&- &
     local relay_pid=$!
     until grep -q '^relay = ' "$dir/relay.log"; do
         kill -0 "$relay_pid" || { cat "$dir/relay.log"; return 1; }
@@ -148,9 +148,9 @@ scenario() {
     local common=(--relay 203.0.113.1:8080 --relay-name lab-relay --stun 203.0.113.1:3478
         --relay-tls "$(grep -o 'sha256:[0-9a-f]*' "$dir/relay.log")"
         --pair-key "$dir/pair.secret" --started "$started" --seconds "$seconds")
-    ip netns exec "$n-a" "$peer_bin" run --name a --key "$dir/a.secret" --peer "$id_b" --bind "$bind_a" "${common[@]}" &
+    ip netns exec "$n-a" "$peer_bin" run --name a --key "$dir/a.secret" --peer "$id_b" --bind "$bind_a" "${common[@]}" 9>&- &
     local a_pid=$!
-    ip netns exec "$n-b" "$peer_bin" run --name b --key "$dir/b.secret" --peer "$id_a" --bind "$bind_b" "${common[@]}" &
+    ip netns exec "$n-b" "$peer_bin" run --name b --key "$dir/b.secret" --peer "$id_a" --bind "$bind_b" "${common[@]}" 9>&- &
     local b_pid=$!
     if [ "$1" = cut ]; then
         sleep 7
@@ -163,8 +163,9 @@ scenario() {
     wait "$a_pid"
     wait "$b_pid"
     sleep 2.2 # the relay reports every two seconds
-    # Its last report, from the most recent "N connected" line on.
-    awk '/connected/ {last = ""; next} {last = last "relay carried:" $0 "\n"} END {printf "%s", last}' "$dir/relay.log"
+    # The last line about each direction. It holds the totals.
+    awk '/ -> / {if (!($1 $3 in last)) way[++ways] = $1 $3; last[$1 $3] = $0}
+        END {for (i = 1; i <= ways; i++) print "relay carried:" last[way[i]]}' "$dir/relay.log"
     kill "$relay_pid"
 }
 

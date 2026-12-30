@@ -17,7 +17,7 @@ marker='MESHNET-SECRET!!'
 exec 9>/run/tun1-demo.lock
 flock -n 9 || { echo "another copy of this demo is running"; exit 1; }
 
-cargo build --quiet --manifest-path "$crate/Cargo.toml" --example tunnel_demo
+[ -n "${MESHNET_BUILT:-}" ] || cargo build --quiet --manifest-path "$crate/Cargo.toml" --example tunnel_demo
 demo="$CARGO_TARGET_DIR/debug/examples/tunnel_demo"
 
 umask 077
@@ -68,7 +68,7 @@ key_a="$("$demo" genkey "$work/a.key")"
 key_b="$("$demo" genkey "$work/b.key")"
 echo "A is $key_a"
 echo "B is $key_b"
-in_a "$demo" run tun1-tun 10.77.0.1 "$work/a.key" 192.0.2.1:51820 "$key_b" 10.77.0.2 192.0.2.2:51820 >"$work/a.log" 2>&1 &
+in_a "$demo" run tun1-tun 10.77.0.1 "$work/a.key" 192.0.2.1:51820 "$key_b" 10.77.0.2 192.0.2.2:51820 >"$work/a.log" 2>&1 9>&- &
 if [ "$b_runs" = kernel ]; then
     echo "B uses the WireGuard in Linux $(uname -r)"
     ip -n tun1-b link add tun1-tun type wireguard
@@ -77,14 +77,14 @@ if [ "$b_runs" = kernel ]; then
     ip -n tun1-b link set tun1-tun mtu 1280 up
     echo ready >"$work/b.log"
 else
-    in_b "$demo" run tun1-tun 10.77.0.2 "$work/b.key" 192.0.2.2:51820 "$key_a" 10.77.0.1 192.0.2.1:51820 >"$work/b.log" 2>&1 &
+    in_b "$demo" run tun1-tun 10.77.0.2 "$work/b.key" 192.0.2.2:51820 "$key_a" 10.77.0.1 192.0.2.1:51820 >"$work/b.log" 2>&1 9>&- &
 fi
 wait_for ready "$work/a.log"
 wait_for ready "$work/b.log"
 
 echo '== 3. Start listening, then ping B through the tunnel'
-in_a tcpdump -Z root -U -n -i tun1-wire -w "$work/outside.pcap" udp port 51820 2>"$work/outside.log" &
-in_b tcpdump -Z root -U -n -i tun1-tun -w "$work/inside.pcap" icmp 2>"$work/inside.log" &
+in_a tcpdump -Z root -U -n -i tun1-wire -w "$work/outside.pcap" udp port 51820 2>"$work/outside.log" 9>&- &
+in_b tcpdump -Z root -U -n -i tun1-tun -w "$work/inside.pcap" icmp 2>"$work/inside.log" 9>&- &
 wait_for 'listening on' "$work/outside.log"
 wait_for 'listening on' "$work/inside.log"
 in_a ping -c 3 -i 0.3 -W 2 -p "$(printf %s "$marker" | od -An -tx1 | tr -d ' \n')" 10.77.0.2
@@ -93,7 +93,7 @@ in_a ping -c 1 -W 2 -M do -s 1252 10.77.0.2 | grep 'bytes from'
 if [ "$b_runs" = kernel ]; then
     echo '-- 5 MB over TCP, from the kernel side to ours'
     head -c 5000000 /dev/urandom >"$work/file"
-    in_b python3 -u -m http.server --directory "$work" --bind 10.77.0.2 8000 >"$work/http.log" 2>&1 &
+    in_b python3 -u -m http.server --directory "$work" --bind 10.77.0.2 8000 >"$work/http.log" 2>&1 9>&- &
     wait_for Serving "$work/http.log"
     in_a python3 -c 'import sys, urllib.request as u; sys.stdout.buffer.write(u.urlopen("http://10.77.0.2:8000/file", timeout=20).read())' >"$work/copy"
     cmp "$work/file" "$work/copy" && echo 'arrived intact'

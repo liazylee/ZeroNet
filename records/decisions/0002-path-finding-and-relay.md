@@ -26,5 +26,7 @@ Tailscale and iroh start on a relay and upgrade to direct. NetBird tries its rel
 ## Decision
 Own STUN Binding subset, own path state machine (no I/O, injected clock), own relay on `tokio-tungstenite`. Start on the relay, probe direct at the same time, switch after several good probes.
 
+On Linux, the UDP socket lets routers split packets, as WireGuard in the kernel does: otherwise a firewall that drops "packet too big" makes full packets vanish on a path that small probes prove. The standard library cannot set that option and `unsafe` is denied, so `crates/connectivity` uses `rustix`, on Linux only.
+
 ## Revisit if
 Several network cards or IPv6 make candidates messy (use `is`), or relay latency is unacceptable (add QUIC datagrams).

@@ -9,6 +9,8 @@
 //!   +-------+ <----------------------------- +--------+
 //!     start        no answer for 2 seconds
 //! ```
+//!
+//! While nothing comes through the relay, one good probe is enough to go up.
 
 use std::{
     cmp::min,
@@ -33,6 +35,10 @@ const NEW_ADDRESS_BURST: u32 = 16;
 const NEW_ADDRESS_INTERVAL: Duration = Duration::from_secs(5);
 /// However often the peer's list changes, ours is not repeated faster.
 const LIST_REPLY_GAP: Duration = Duration::from_secs(1);
+/// An address that only a ping or an answer taught us is dropped when neither has come from
+/// there for this long. The one that answered last stays: without the relay, nothing may bring
+/// it back. A false sending address never answers.
+const LEARNED_LIFETIME: Duration = Duration::from_secs(180);
 /// Pings that look recorded are answered at most this often, for each address.
 const DOUBTFUL_PONG_GAP: Duration = Duration::from_secs(1);
 
@@ -68,6 +74,7 @@ impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Start => f.write_str("starting point"),
+            Self::DirectProven { probes: 1 } => f.write_str("a direct probe was answered"),
             Self::DirectProven { probes } => write!(f, "{probes} direct probes in a row answered"),
             Self::DirectSilent { for_ } => {
                 write!(f, "direct path silent for {} ms", for_.as_millis())
@@ -105,8 +112,8 @@ pub struct PathConfig {
     pub probe_timeout: Duration,
     /// Give up on direct after this long without a good pong.
     pub direct_timeout: Duration,
-    /// Good probes in a row needed to switch to direct. Doubles after each
-    /// short-lived direct period, up to eight times this value.
+    /// Good probes in a row needed to switch from a working relay to direct. Doubles after
+    /// each short-lived direct period, up to eight times this value.
     pub promote_after: u32,
     /// A direct period at least this long clears that doubling.
     pub stable_after: Duration,
@@ -129,6 +136,17 @@ impl Default for PathConfig {
     }
 }
 
+/// How we know an address. What is further down stays longer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Source {
+    /// Only from the peer's list. Dropped when it leaves the list.
+    Listed,
+    /// The peer's probes came from there. See [`LEARNED_LIFETIME`].
+    Learned,
+    /// The program gave it to us. Stays.
+    Given,
+}
+
 /// One way that might work, with its probe history.
 #[derive(Debug)]
 struct Candidate {
@@ -142,15 +160,16 @@ struct Candidate {
     fast_until: Instant,
     /// The peer proved, by a valid probe, that it uses this address.
     proven: bool,
-    /// Only known from the peer's list so far. Dropped when it leaves the list.
-    only_listed: bool,
+    source: Source,
+    /// When the peer was last heard here. For the relay also when we connected to it: the
+    /// peer had no chance to be heard before.
     last_useful: Instant,
     /// Until then, pings from here that look recorded get no answer.
     next_doubtful_pong: Instant,
 }
 
 impl Candidate {
-    fn new(route: Route, now: Instant, config: &PathConfig) -> Self {
+    fn new(route: Route, source: Source, now: Instant, config: &PathConfig) -> Self {
         Self {
             route,
             in_flight: Vec::new(),
@@ -160,7 +179,7 @@ impl Candidate {
             next_ping: now,
             fast_until: now + config.fast_window,
             proven: false,
-            only_listed: false,
+            source,
             last_useful: now,
             next_doubtful_pong: now,
         }
@@ -224,7 +243,7 @@ impl PathMachine {
         now: Instant,
     ) -> Self {
         Self {
-            candidates: vec![Candidate::new(Route::Relay, now, &config)],
+            candidates: vec![Candidate::new(Route::Relay, Source::Given, now, &config)],
             config,
             local,
             peer,
@@ -247,25 +266,67 @@ impl PathMachine {
         }
     }
 
-    /// Adds an address worth trying. When full, the least recently useful one goes.
+    /// Adds an address worth trying. It stays, unless too many are added.
     pub fn add_candidate(&mut self, address: SocketAddr, now: Instant) {
+        self.add(address, Source::Given, now);
+    }
+
+    /// When full, the least recently useful one goes, and given ones go last.
+    fn add(&mut self, address: SocketAddr, source: Source, now: Instant) {
         let route = Route::Direct(address);
         let known = self.candidates.iter().position(|c| c.route == route);
-        if known.is_some_and(|i| !self.candidates[i].only_listed) {
+        if known.is_some_and(|i| self.candidates[i].source >= source) {
             return;
         }
         let known = known.map(|i| self.candidates.remove(i));
-        if self.candidates.iter().filter(|c| !c.only_listed).count() > MAX_CANDIDATES {
-            let current = self.current;
+        let bounded = |candidate: &Candidate| candidate.source != Source::Listed;
+        if self.candidates.iter().filter(|c| bounded(c)).count() > MAX_CANDIDATES {
+            let stays = [Some(self.current), self.answered_last()];
             let evict = (1..self.candidates.len())
-                .filter(|&i| !self.candidates[i].only_listed && self.candidates[i].route != current)
-                .min_by_key(|&i| self.candidates[i].last_useful)
-                .expect("at most one of many candidates is current");
+                .filter(|&i| bounded(&self.candidates[i]))
+                .filter(|&i| !stays.contains(&Some(self.candidates[i].route)))
+                .min_by_key(|&i| (self.candidates[i].source, self.candidates[i].last_useful))
+                .expect("at most two of many candidates stay");
             self.candidates.swap_remove(evict);
         }
-        let mut candidate = known.unwrap_or_else(|| Candidate::new(route, now, &self.config));
-        candidate.only_listed = false;
+        let mut candidate =
+            known.unwrap_or_else(|| Candidate::new(route, source, now, &self.config));
+        candidate.source = source;
         self.candidates.push(candidate);
+    }
+
+    /// The direct route on which the peer last answered.
+    fn answered_last(&self) -> Option<Route> {
+        let direct = self.candidates[1..].iter();
+        let last = direct.max_by_key(|candidate| candidate.last_pong)?;
+        last.last_pong.map(|_| last.route)
+    }
+
+    /// Whether what we send to the relay is likely to arrive. Only the peer's probes tell
+    /// whether it is connected as well. It sends one in every slow interval, and one may be
+    /// lost.
+    fn relay_works(&self, now: Instant) -> bool {
+        let patience = self.config.slow_interval * 2 + self.config.probe_timeout;
+        self.relay_connected && now < self.candidates[0].last_useful + patience
+    }
+
+    /// Drops learned addresses that have been useless for long. The peer may still name one
+    /// on its list, and then it is as good as any other on it.
+    fn forget_learned(&mut self, now: Instant) {
+        let stays = self.answered_last();
+        self.candidates.retain_mut(|candidate| {
+            let Route::Direct(address) = candidate.route else {
+                return true;
+            };
+            if candidate.source == Source::Learned
+                && Some(candidate.route) != stays
+                && now >= candidate.last_useful + LEARNED_LIFETIME
+            {
+                candidate.source = Source::Listed;
+                return self.peer_addresses.contains(&address);
+            }
+            true
+        });
     }
 
     /// Forgets every address that `usable` refuses. If the path led to one of them, it is
@@ -298,6 +359,7 @@ impl PathMachine {
         let relay = &mut self.candidates[0];
         relay.rtt = None;
         relay.in_flight.clear();
+        relay.last_useful = now;
         relay.next_ping = now;
         relay.fast_until = now + self.config.fast_window;
     }
@@ -370,6 +432,8 @@ impl PathMachine {
         {
             self.fall_back(now);
         }
+        // Only now: an address in use that has been silent for so long is no longer in use.
+        self.forget_learned(now);
         for candidate in &mut self.candidates {
             if now < candidate.next_ping {
                 continue;
@@ -433,7 +497,7 @@ impl PathMachine {
 
         let addresses = &self.peer_addresses;
         self.candidates.retain(|c| match c.route {
-            Route::Direct(address) if c.only_listed => addresses.contains(&address),
+            Route::Direct(address) if c.source == Source::Listed => addresses.contains(&address),
             _ => true,
         });
         for &address in addresses {
@@ -447,10 +511,8 @@ impl PathMachine {
                 break;
             }
             self.new_addresses_paid_until = paid_until;
-            self.candidates.push(Candidate {
-                only_listed: true,
-                ..Candidate::new(route, now, &self.config)
-            });
+            let candidate = Candidate::new(route, Source::Listed, now, &self.config);
+            self.candidates.push(candidate);
         }
         Ok(())
     }
@@ -487,7 +549,7 @@ impl PathMachine {
             return Err(Rejected::Replayed);
         }
         if let Route::Direct(address) = from {
-            self.add_candidate(address, now);
+            self.add(address, Source::Learned, now);
         }
         let on_relay = self.current == Route::Relay;
         if let Some(candidate) = self.candidates.iter_mut().find(|c| c.route == from) {
@@ -515,6 +577,7 @@ impl PathMachine {
     }
 
     fn handle_pong(&mut self, from: Route, pong: Probe, now: Instant) -> Result<(), Rejected> {
+        let relay_works = self.relay_works(now);
         // The pong must come back from where the ping went, once, and in time.
         let candidate = self
             .candidates
@@ -546,7 +609,12 @@ impl PathMachine {
 
         if self.current == Route::Relay && from != Route::Relay {
             candidate.next_ping = min(candidate.next_ping, now + self.config.fast_interval);
-            if streak >= self.config.promote_after << self.penalty {
+            // If nothing arrives on this route, nothing is lost by moving.
+            let enough = match relay_works {
+                true => self.config.promote_after << self.penalty,
+                false => 1,
+            };
+            if streak >= enough {
                 self.current = from;
                 self.reason = Reason::DirectProven { probes: streak };
                 self.direct_since = now;
@@ -554,7 +622,7 @@ impl PathMachine {
         }
         if let Route::Direct(address) = from {
             // It answered, so keep it even if it leaves the peer's list.
-            self.add_candidate(address, now);
+            self.add(address, Source::Learned, now);
         }
         Ok(())
     }

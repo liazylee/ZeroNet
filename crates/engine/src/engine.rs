@@ -302,8 +302,8 @@ impl Engine {
 
     /// Switches to a new configuration. If it is refused, nothing changes.
     ///
-    /// Removals take effect before additions, so at no moment is anything allowed that
-    /// neither the old nor the new configuration allows.
+    /// A conversation goes on if both configurations allow it, and stops otherwise. A device
+    /// that joins, or comes back with another key or address, starts from nothing.
     pub fn apply(&mut self, now: Instant, new: Config) -> Result<PeerChanges, ConfigError> {
         // Part 1: everything that can fail. Nothing is changed yet.
         self.config.check_same_device(&new)?;
@@ -328,7 +328,7 @@ impl Engine {
             });
         }
 
-        // Part 2: take away.
+        // Part 2: take away, but only after adding what may replace it.
         let leaving: Vec<Peer> = self
             .peers
             .values()
@@ -336,16 +336,32 @@ impl Engine {
             .filter(|old| !new.peers.iter().any(|peer| same_identity(old, peer)))
             .cloned()
             .collect();
+        // One rule list may serve every device; rules between others are not ours.
+        let ours: Vec<RuleEntry> = new
+            .rules
+            .iter()
+            .filter(|rule| involves(rule, new.device.id))
+            .copied()
+            .collect();
+        let names_one_of =
+            |rule: &RuleEntry, peers: &[Peer]| peers.iter().any(|peer| involves(rule, peer.id));
         let (kept, revoked): (Vec<_>, Vec<_>) = std::mem::take(&mut self.rules)
             .into_iter()
-            .partition(|(_, rule)| new.rules.contains(rule));
+            .partition(|(_, rule)| ours.contains(rule) && !names_one_of(rule, &leaving));
         self.rules = kept;
-        for (id, _) in &revoked {
-            self.firewall.revoke_rule(*id);
-        }
+        let added = ours
+            .into_iter()
+            .filter(|rule| !self.rules.iter().any(|(_, kept)| kept == rule));
+        // The firewall closes each flow that no rule permits any more. So the new rules come
+        // first, or a rule that only got wider would end the conversations under it. Those
+        // about a device that joins come last: it must not find the flows of whoever had its
+        // id until now.
+        let (last, first): (Vec<_>, Vec<_>) = added.partition(|rule| names_one_of(rule, &joining));
+        self.add_rules(first);
+        let leaving_ids: Vec<DeviceId> = leaving.iter().map(|peer| peer.id).collect();
+        let revoked_ids: Vec<RuleId> = revoked.iter().map(|(id, _)| *id).collect();
+        self.firewall.remove(NETWORK, &leaving_ids, &revoked_ids);
         for peer in leaving {
-            self.firewall.remove_member(NETWORK, peer.id);
-            self.rules.retain(|(_, rule)| !involves(rule, peer.id));
             self.tunnel.remove_peer(&peer.tunnel_key);
             self.peers.remove(&peer.tunnel_key);
             changes.removed.push(peer.path_id);
@@ -365,7 +381,7 @@ impl Engine {
         for state in self.peers.values_mut() {
             let peer = &state.peer;
             if revoked.iter().any(|(_, rule)| involves(rule, peer.id))
-                && !has_session(&self.tunnel, &peer.tunnel_key)
+                && self.tunnel.has_waiting(&peer.tunnel_key)
             {
                 self.tunnel.remove_peer(&peer.tunnel_key);
                 add_to_tunnel(&mut self.tunnel, peer);
@@ -388,20 +404,7 @@ impl Engine {
             };
             self.peers.insert(state.peer.tunnel_key, state);
         }
-        for entry in &new.rules {
-            // One rule list may serve every device; rules between others are not ours.
-            if !involves(entry, new.device.id) || self.rules.iter().any(|(_, r)| r == entry) {
-                continue;
-            }
-            let id = RuleId(self.next_rule);
-            self.next_rule += 1;
-            let rule = Rule::new(id, NETWORK, entry.source, entry.destination, entry.service)
-                .expect("a valid config has no rule from a device to itself");
-            self.firewall
-                .add_rule(rule)
-                .expect("a valid config has rules between members only");
-            self.rules.push((id, *entry));
-        }
+        self.add_rules(last);
         for peer in &new.peers {
             if let Some(state) = self.peers.get_mut(&peer.tunnel_key) {
                 if state.peer.publishes != peer.publishes {
@@ -415,6 +418,19 @@ impl Engine {
         }
         self.config = new;
         Ok(changes)
+    }
+
+    fn add_rules(&mut self, entries: Vec<RuleEntry>) {
+        for entry in entries {
+            let id = RuleId(self.next_rule);
+            self.next_rule += 1;
+            let rule = Rule::new(id, NETWORK, entry.source, entry.destination, entry.service)
+                .expect("a valid config has no rule from a device to itself");
+            self.firewall
+                .add_rule(rule)
+                .expect("a valid config has rules between members only");
+            self.rules.push((id, entry));
+        }
     }
 
     /// The checks that need our own keys, which the config does not contain.
@@ -495,12 +511,6 @@ fn same_identity(a: &Peer, b: &Peer) -> bool {
 
 fn involves(rule: &RuleEntry, device: DeviceId) -> bool {
     rule.source == device || rule.destination.device() == device
-}
-
-fn has_session(tunnel: &Tunnel, key: &PublicKey) -> bool {
-    tunnel
-        .peer_stats(key)
-        .is_some_and(|stats| stats.handshake_age.is_some())
 }
 
 /// Everything that is behind this peer, itself included.

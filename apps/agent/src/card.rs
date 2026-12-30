@@ -23,25 +23,69 @@ mod real {
     use std::{
         fmt::Display,
         io,
+        net::{IpAddr, Ipv4Addr},
         time::{Duration, Instant},
     };
 
-    use meshnet_engine::{Device, TUN_MTU};
+    use meshnet_engine::{Device, Prefix, TUN_MTU};
     use tokio::time::sleep;
     use tun_rs::{AsyncDevice, DeviceBuilder};
 
     use super::{Card, NAME};
 
     /// Disappears from the system when dropped.
-    pub struct SystemCard(AsyncDevice);
+    pub struct SystemCard {
+        device: AsyncDevice,
+        address: Ipv4Addr,
+        network: Prefix,
+    }
+
+    impl SystemCard {
+        /// Undoes what another program has done to the card's address. Returns whether there
+        /// was such a thing.
+        ///
+        /// Programs send from the first address in the virtual network, and the engine refuses
+        /// every sender but ours. So it is not enough that ours is there: if somebody gave the
+        /// card another one instead, that one goes.
+        pub fn restore_address(&self) -> io::Result<bool> {
+            let ours = IpAddr::from(self.address);
+            let found = self.addresses()?;
+            if found.first() == Some(&ours) {
+                return Ok(false);
+            }
+            for other in found.into_iter().take_while(|address| *address != ours) {
+                self.device.remove_address(other)?;
+            }
+            // It may have gone together with the other one.
+            if !self.addresses()?.contains(&ours) {
+                let length = self.network.net().prefix_len();
+                self.device.add_address_v4(self.address, length)?;
+            }
+            // On Linux our library does not wait to hear whether the kernel agreed.
+            match self.addresses()?.first() == Some(&ours) {
+                true => Ok(true),
+                false => Err(io::Error::other("the system refused it")),
+            }
+        }
+
+        /// Those in the virtual network, in the order of the system.
+        fn addresses(&self) -> io::Result<Vec<IpAddr>> {
+            let mut all = self.device.addresses()?;
+            all.retain(|address| match address {
+                IpAddr::V4(address) => self.network.net().contains(address),
+                IpAddr::V6(_) => false,
+            });
+            Ok(all)
+        }
+    }
 
     impl Card for SystemCard {
         async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
-            self.0.recv(buffer).await
+            self.device.recv(buffer).await
         }
 
         fn try_send(&self, packet: &[u8]) -> io::Result<()> {
-            self.0.try_send(packet).map(drop)
+            self.device.try_send(packet).map(drop)
         }
     }
 
@@ -57,14 +101,18 @@ mod real {
     pub async fn create(device: &Device, say: impl Fn(String)) -> Result<SystemCard, String> {
         let started = Instant::now();
         let mut waiting = false;
+        let (address, network) = (device.address, device.network);
         loop {
-            let builder = DeviceBuilder::new().name(NAME).mtu(TUN_MTU).ipv4(
-                device.address,
-                device.network.net().prefix_len(),
-                None,
-            );
+            let builder = DeviceBuilder::new().name(NAME).mtu(TUN_MTU);
+            let builder = builder.ipv4(address, network.net().prefix_len(), None);
             match prepare(builder)?.build_async() {
-                Ok(card) => return Ok(SystemCard(card)),
+                Ok(device) => {
+                    return Ok(SystemCard {
+                        device,
+                        address,
+                        network,
+                    });
+                }
                 Err(error)
                     if error.kind() == io::ErrorKind::ResourceBusy
                         && started.elapsed() < PATIENCE => {}
@@ -145,6 +193,12 @@ mod real {
     use super::Card;
 
     pub struct SystemCard(Infallible);
+
+    impl SystemCard {
+        pub fn restore_address(&self) -> io::Result<bool> {
+            match self.0 {}
+        }
+    }
 
     impl Card for SystemCard {
         async fn recv(&self, _: &mut [u8]) -> io::Result<usize> {

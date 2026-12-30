@@ -13,6 +13,9 @@ pub enum Transport {
     Tcp {
         source: u16,
         destination: u16,
+        /// SYN without ACK: asks for a new connection, whatever other flags are set. So it
+        /// answers nothing, and only a rule can permit it.
+        opens: bool,
     },
     Udp {
         source: u16,
@@ -52,6 +55,9 @@ pub(crate) const ICMP: u8 = 1;
 pub(crate) const TCP: u8 = 6;
 pub(crate) const UDP: u8 = 17;
 
+const SYN: u8 = 0x02;
+const ACK: u8 = 0x10;
+
 impl Packet {
     /// Reads the headers. Never panics, whatever the bytes. Checksums are left
     /// to the receiving system.
@@ -87,15 +93,26 @@ impl Packet {
         })
     }
 
-    /// The request that this packet would be the answer to, if it can be one.
+    /// What all packets of one sender in one conversation have in common.
+    pub(crate) fn as_request(mut self) -> Self {
+        if let Transport::Tcp { opens, .. } = &mut self.transport {
+            *opens = false;
+        }
+        self
+    }
+
+    /// The request, as [`as_request`](Self::as_request) gives it, that this packet would
+    /// be the answer to, if it can be one.
     pub(crate) fn answered_request(&self) -> Option<Self> {
         let transport = match self.transport {
             Transport::Tcp {
                 source,
                 destination,
+                opens: false,
             } => Transport::Tcp {
                 source: destination,
                 destination: source,
+                opens: false,
             },
             Transport::Udp {
                 source,
@@ -130,6 +147,7 @@ impl Transport {
             (TCP, _) => Self::Tcp {
                 source: word(0),
                 destination: word(2),
+                opens: header[13] & (SYN | ACK) == SYN,
             },
             (UDP, _) => Self::Udp {
                 source: word(0),
@@ -149,6 +167,7 @@ impl fmt::Display for Packet {
             Transport::Tcp {
                 source,
                 destination,
+                ..
             } => write!(f, "TCP {from}:{source} -> {to}:{destination}"),
             Transport::Udp {
                 source,

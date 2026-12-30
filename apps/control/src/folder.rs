@@ -89,6 +89,13 @@ impl Folder {
 
     /// Makes a new network in a new or empty folder, and returns the admin's token.
     pub fn init(&self, name: &DeviceName, prefix: Prefix) -> Result<AdminToken, String> {
+        // Every agent refuses such a network, so nothing is made that could never be used.
+        if !prefix.is_for_machines() {
+            return Err(format!(
+                "{prefix} cannot be the virtual network: computers keep these addresses for other\n\
+                 purposes. Take a private block, for example 10.77.0.0/24"
+            ));
+        }
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -317,6 +324,23 @@ mod tests {
             .replace("# relay", "relay");
         let settings = parse(&text).unwrap().settings;
         assert!(settings.stun_server.is_some() && settings.relay.is_some());
+    }
+
+    #[test]
+    fn a_network_that_no_agent_accepts_is_not_even_begun() {
+        let path = std::env::temp_dir().join(format!("ct6-reserved-{}", std::process::id()));
+        for reserved in ["127.0.0.0/8", "0.0.0.0/8", "169.254.0.0/16", "224.0.0.0/8"] {
+            let prefix = reserved.parse().unwrap();
+            let error = Folder::new(&path).init(&"home".parse().unwrap(), prefix);
+            assert!(
+                error
+                    .err()
+                    .unwrap()
+                    .contains("cannot be the virtual network")
+            );
+            assert!(ControlFile::parse(FIRST_SETTINGS, prefix).is_err());
+            assert!(!path.exists());
+        }
     }
 
     /// Opening can change the database. Under a running server of an older version, that

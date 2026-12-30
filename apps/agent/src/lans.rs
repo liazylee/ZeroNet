@@ -1,5 +1,6 @@
 //! LANs behind gateways: the routes to those of others, and the way into our own. And
-//! whether one of this computer's networks uses the addresses of the virtual one.
+//! whether packets for the virtual network still get into the virtual card, and whether one
+//! of this computer's networks uses the same addresses.
 //!
 //! This has a thread of its own, because asking the system can take a while and the loop
 //! that carries packets must not wait. The loop hands over each new config *after* the
@@ -29,13 +30,19 @@ use tokio::sync::{oneshot, watch};
 
 use crate::{
     card, clashes,
-    local_networks::{LocalNetwork, local_networks, routes_into},
+    local_networks::{LocalNetwork, Reach, local_networks, routes_into},
 };
 
 pub const LOOK_EVERY: Duration = Duration::from_secs(5);
 
 /// The operating system, small enough to fake in a test.
 pub trait System: Send + 'static {
+    /// Gives the virtual card this device's address back if it has lost it, or if another one
+    /// comes first. Returns whether that was so.
+    fn restore_address(&mut self) -> io::Result<bool>;
+    /// Sends packets for the virtual network into the virtual card, as the system did by
+    /// itself when the card got its address.
+    fn restore_way_in(&mut self) -> io::Result<()>;
     /// Without those behind the virtual card.
     fn local_networks(&mut self) -> io::Result<Vec<LocalNetwork>>;
     /// Everything that is sent into the virtual card at the moment.
@@ -151,6 +158,8 @@ impl Lans {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Topic {
     Networks,
+    /// Into the virtual network.
+    WayIn,
     /// With another network, named by [`Clash::place`].
     Clash(String),
     Route(Prefix),
@@ -174,11 +183,14 @@ struct Lookout<S, F> {
 impl<S: System, F: Fn(String)> Lookout<S, F> {
     fn look(&mut self) -> Result<(), String> {
         let mut now = BTreeMap::new();
+        // Before the routes are read: the one to the virtual network comes with the address.
+        let address = self.system.restore_address();
         let system = &mut self.system;
         let networks = system.local_networks();
         let seen = networks.and_then(|networks| Ok((networks, system.own_routes()?)));
         let result = match seen {
             Ok((networks, own_routes)) => {
+                self.look_at_way_in(address, &own_routes, &mut now);
                 let clashes = clashes::find(self.config.device().network, &networks);
                 for clash in &clashes {
                     let advice = clash.advice();
@@ -223,6 +235,49 @@ impl<S: System, F: Fn(String)> Lookout<S, F> {
         }
     }
 
+    /// Without the address or the route, packets for the virtual network take the way of all
+    /// others, out into the local network, and nobody encrypts them.
+    fn look_at_way_in(
+        &mut self,
+        address: io::Result<bool>,
+        own_routes: &BTreeSet<Prefix>,
+        now: &mut BTreeMap<Topic, String>,
+    ) {
+        let device = self.config.device();
+        let network = device.network;
+        let problem = match address {
+            Err(error) => format!("cannot give the card its address back: {error}"),
+            Ok(restored) => {
+                if restored {
+                    (self.say)(format!(
+                        "{network}: another program had changed the address of the card {}. It is {} again",
+                        card::NAME,
+                        device.address
+                    ));
+                }
+                if own_routes.contains(&network) {
+                    if !restored && self.said.contains_key(&Topic::WayIn) {
+                        (self.say)(format!("{network}: the way into the card is open again"));
+                    }
+                    return;
+                }
+                match self.system.restore_way_in() {
+                    Ok(()) => {
+                        (self.say)(format!(
+                            "{network}: another program had deleted the route. It is back"
+                        ));
+                        return;
+                    }
+                    Err(error) => format!("cannot add the route: {error}"),
+                }
+            }
+        };
+        let line = format!(
+            "{network}: {problem}. As long as this lasts, packets for other devices may leave this computer UNENCRYPTED"
+        );
+        now.insert(Topic::WayIn, line);
+    }
+
     fn look_at_routes(
         &mut self,
         networks: &[LocalNetwork],
@@ -244,12 +299,21 @@ impl<S: System, F: Fn(String)> Lookout<S, F> {
                         wanted.insert(prefix, &peer.name);
                     }
                     Some(own) => {
-                        let line = format!(
-                            "{prefix}: not reachable through {}, because this computer is itself in {own}. Its own network goes first",
-                            peer.name
-                        );
+                        let why = match own.reach {
+                            Reach::Attached | Reach::Router => format!(
+                                "this computer is itself in {}. Its own network goes first",
+                                own.prefix
+                            ),
+                            Reach::Nowhere { .. } => format!(
+                                "a route of this computer throws away what goes to {}. Its own routes go first",
+                                own.prefix
+                            ),
+                        };
+                        let gateway = &peer.name;
+                        let line =
+                            format!("{prefix}: not reachable through {gateway}, because {why}");
                         now.insert(Topic::Route(prefix), line);
-                        let behind = own.to_string().into();
+                        let behind = own.prefix.to_string().into();
                         lans.push(lan(prefix, &peer.name, LanState::Hidden { behind }));
                     }
                 }
@@ -398,33 +462,38 @@ impl<S: System, F: Fn(String)> Lookout<S, F> {
 
 const NETWORK: NetworkId = NetworkId(1);
 
-/// The own network that a route to `prefix` behind `gateway` would hide.
+/// Of our routes to networks behind a gateway. If this computer joins a network with the same
+/// addresses, the system prefers the one with the lower number at once, and we take ours away
+/// at the next look. macOS has no such number.
+pub const METRIC: u32 = 5000;
+
+/// The own network that a route to `prefix` behind `gateway` would hide, or be hidden by.
 fn clash(
     prefix: Prefix,
     gateway: DeviceId,
     me: DeviceId,
     networks: &[LocalNetwork],
-) -> Option<Prefix> {
+) -> Option<&LocalNetwork> {
     let user = User::PublishedRoute {
         network: NETWORK,
         gateway,
     };
-    let own: Vec<_> = networks
-        .iter()
-        .map(|network| Claim {
+    networks.iter().find(|network| {
+        let own = Claim {
             prefix: network.prefix,
             user: User::LocalLan(me),
-        })
-        .collect();
-    let found = conflicts(&Claim { prefix, user }, &own);
-    found.first().map(|conflict| conflict.existing.prefix)
+        };
+        network.competes_with(prefix, METRIC)
+            && !conflicts(&Claim { prefix, user }, &[own]).is_empty()
+    })
 }
 
 /// The cards that lead to each network this device publishes, or why there is none.
 pub fn ways(config: &Config, networks: &[LocalNetwork]) -> Vec<(Prefix, Result<Vec<Lan>, String>)> {
     let me = config.device().id;
     // Behind a router of ours it would be somebody else's network.
-    let attached: Vec<_> = networks.iter().filter(|n| n.attached).cloned().collect();
+    let mut attached = networks.to_vec();
+    attached.retain(|network| network.reach == Reach::Attached);
     let way = |prefix: Prefix| {
         let cards: BTreeSet<_> = attached
             .iter()
@@ -434,7 +503,8 @@ pub fn ways(config: &Config, networks: &[LocalNetwork]) -> Vec<(Prefix, Result<V
         if cards.is_empty() {
             return Err(match clash(prefix, me, me, &attached) {
                 Some(lan) => format!(
-                    "this computer is only in {lan}. A gateway can publish its own network or a part of it, not more"
+                    "this computer is only in {}. A gateway can publish its own network or a part of it, not more",
+                    lan.prefix
                 ),
                 None => "this computer is not in that network right now".into(),
             });
@@ -459,6 +529,8 @@ pub fn range(prefix: Prefix) -> RangeInclusive<IpAddr> {
 
 /// The computer this program runs on.
 pub struct ThisComputer {
+    restore_address: Box<dyn Fn() -> io::Result<bool> + Send>,
+    way_in: Route,
     excluder: Excluder,
     gateway: Option<Gateway<SystemNft>>,
 }
@@ -466,16 +538,24 @@ pub struct ThisComputer {
 impl ThisComputer {
     /// Puts back what a killed agent left behind. Own the virtual card first, see
     /// [`card::create`]: what another agent has changed must stay while that one runs.
+    /// `restore_address` is what the card can do.
     pub fn new(
         config: &Config,
         excluder: Excluder,
+        restore_address: impl Fn() -> io::Result<bool> + Send + 'static,
         say: impl Fn(String),
     ) -> Result<Self, meshnet_gateway::Error> {
+        // With the best number of all, like the one that the system makes. If several
+        // addresses are on the card by now, ours goes on the packets.
+        let way_in = into_card(config.device().network);
+        #[cfg(target_os = "linux")]
+        let way_in = way_in.with_pref_source(config.device().address.into());
         let mut gateway = None;
         if cfg!(target_os = "linux") {
             let mesh = Mesh {
                 card: card::NAME.parse().expect("an ordinary name"),
                 network: config.device().network,
+                address: config.device().address,
             };
             let (opened, leftovers) = Gateway::open(SystemNft, Settings::system(), mesh)?;
             if leftovers {
@@ -483,11 +563,24 @@ impl ThisComputer {
             }
             gateway = Some(opened);
         }
-        Ok(Self { excluder, gateway })
+        Ok(Self {
+            restore_address: Box::new(restore_address),
+            way_in,
+            excluder,
+            gateway,
+        })
     }
 }
 
 impl System for ThisComputer {
+    fn restore_address(&mut self) -> io::Result<bool> {
+        (self.restore_address)()
+    }
+
+    fn restore_way_in(&mut self) -> io::Result<()> {
+        RouteManager::new()?.add(&self.way_in)
+    }
+
     fn local_networks(&mut self) -> io::Result<Vec<LocalNetwork>> {
         local_networks(card::NAME)
     }
@@ -536,14 +629,15 @@ impl System for ThisComputer {
     }
 }
 
-fn route(to: Prefix) -> Route {
+fn into_card(to: Prefix) -> Route {
     let net = to.net();
-    let route = Route::new(net.network().into(), net.prefix_len()).with_if_name(card::NAME.into());
-    // If this computer joins a network with the same addresses, the system prefers the one
-    // with the lower number at once, and we take ours away at the next look. macOS has no
-    // such number.
+    Route::new(net.network().into(), net.prefix_len()).with_if_name(card::NAME.into())
+}
+
+fn route(to: Prefix) -> Route {
+    let route = into_card(to);
     #[cfg(any(target_os = "linux", windows))]
-    let route = route.with_metric(5000);
+    let route = route.with_metric(METRIC);
     route
 }
 
