@@ -2,7 +2,7 @@
 
 mod common;
 
-use std::time::Duration;
+use std::{net::SocketAddr, time::Duration};
 
 use common::*;
 use futures_util::{SinkExt, StreamExt};
@@ -14,8 +14,9 @@ use meshnet_connectivity::{
     stun,
 };
 use meshnet_relay::{Config, Traffic};
-use meshnet_tls::{Acceptor, Certificate, Connector};
+use meshnet_tls::{Acceptor, Certificate, Connector, Stream};
 use tokio::{
+    io::AsyncWriteExt,
     net::{TcpSocket, TcpStream, UdpSocket},
     time::{sleep, timeout},
 };
@@ -203,6 +204,79 @@ async fn a_second_login_replaces_the_first() {
         receive(&mut new).await,
         Some((alice.id(), b"hello".to_vec()))
     );
+}
+
+/// A device that logs in and then never reads. What it sends goes past the WebSocket library,
+/// which would answer and read for it.
+async fn deaf(relay: SocketAddr, identity: &Identity) -> Stream {
+    let socket = TcpSocket::new_v4().unwrap();
+    socket.set_recv_buffer_size(4096).unwrap();
+    let tcp = socket.connect(relay).await.unwrap();
+    let client = login_over(Box::new(tcp), identity, NAME).await;
+    client.expect("welcome").into_inner()
+}
+
+/// WebSocket pings, each asking for an answer of 125 bytes.
+fn pings(count: usize) -> Vec<u8> {
+    [&[0x89, 0x80 | 125, 0, 0, 0, 0], [7; 125].as_slice()]
+        .concat()
+        .repeat(count)
+}
+
+#[tokio::test]
+async fn a_second_login_ends_the_first_even_if_that_never_reads() {
+    let [alice, mallory, carol] = people();
+    let pairs = vec![(alice.id(), mallory.id()), (alice.id(), carol.id())];
+    let mut config = Config::new(NAME, pairs);
+    config.max_connections = 3;
+    let (relay, address) = start(config, Acceptor::plain()).await;
+    let mut a = login(address, &alice, NAME).await.unwrap();
+    let mut old = deaf(address, &mallory).await;
+
+    // The relay cannot finish sending the first of these that does not fit on the way.
+    let stuck = async {
+        while relay.traffic(alice.id(), mallory.id()).unwrap().dropped == 0 {
+            send(&mut a, &mallory, &[0; MAX_PAYLOAD]).await;
+        }
+    };
+    within("its queue is full", stuck).await;
+    let _new = deaf(address, &mallory).await;
+
+    // Three places, and three devices.
+    let carol_gets_in = async {
+        while login(address, &carol, NAME).await.is_none() {
+            old.write_all(&pings(1)).await.ok(); // still alive, if anybody cares
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+    within("the old connection's place", carol_gets_in).await;
+}
+
+/// The relay must answer pings, but not keep the answers for somebody who never takes them.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_client_that_pings_and_never_reads_does_not_fill_the_memory() {
+    fn used_kib() -> u64 {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let used = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
+        let used = used.unwrap().trim().trim_end_matches(" kB");
+        used.parse().unwrap()
+    }
+    let [mallory, bob] = people();
+    let config = Config::new(NAME, vec![(mallory.id(), bob.id())]);
+    let (relay, address) = start(config, Acceptor::plain()).await;
+    let mut mallory = deaf(address, &mallory).await;
+    let before = used_kib();
+    let pings = pings(1000);
+    within("the relay reads on", async {
+        for _ in 0..1000 {
+            mallory.write_all(&pings).await.unwrap();
+        }
+    })
+    .await;
+    let grown = used_kib().saturating_sub(before) / 1024;
+    assert_eq!(relay.connected(), 1);
+    assert!(grown < 40, "{grown} MiB more after 125 MiB of pings");
 }
 
 /// Everything together: TLS to the relay, and STUN, probes and payload on one socket per

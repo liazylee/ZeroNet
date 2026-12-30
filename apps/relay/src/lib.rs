@@ -18,7 +18,7 @@ use meshnet_connectivity::{PeerId, relay_protocol as protocol};
 use meshnet_tls::{Acceptor, Stream};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Semaphore, mpsc},
+    sync::{Semaphore, mpsc, oneshot},
     time::timeout,
 };
 use tokio_tungstenite::{
@@ -43,7 +43,7 @@ impl Config {
         Self {
             name: name.into(),
             allowed_pairs,
-            max_connections: 1024,
+            max_connections: 1000,
             queue_frames: 128,
         }
     }
@@ -69,6 +69,9 @@ pub struct Traffic {
 struct Client {
     connection: u64,
     queue: mpsc::Sender<Bytes>,
+    /// Dropped together with this entry, which ends the connection. The queue alone would not:
+    /// a connection that is stuck in sending does not look at it.
+    _in_use: oneshot::Sender<()>,
 }
 
 struct Shared {
@@ -217,10 +220,16 @@ async fn serve_client(
     stream: WebSocketStream<Stream>,
 ) {
     let (queue, mut waiting) = mpsc::channel(shared.config.queue_frames);
+    let (_in_use, replaced) = oneshot::channel();
     let (mut sink, mut stream) = stream.split();
-    // Replacing an older connection of the same device drops its queue, which
-    // ends it. A device that lost its network can thus return at once.
-    shared.clients().insert(id, Client { connection, queue });
+    // This ends an older connection of the same device. One that lost its network can
+    // thus return at once, and none ever holds more than one place for long.
+    let client = Client {
+        connection,
+        queue,
+        _in_use,
+    };
+    shared.clients().insert(id, client);
 
     let write = async {
         sink.send(Message::binary(protocol::WELCOME)).await?;
@@ -242,6 +251,7 @@ async fn serve_client(
     tokio::select! {
         _ = write => {}
         _ = read => {}
+        _ = replaced => {}
     }
 
     let mut clients = shared.clients();

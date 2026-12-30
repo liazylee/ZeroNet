@@ -216,7 +216,7 @@ fn stun(status: &Status) -> Option<Finding> {
         None if status.agent.uptime_seconds < STARTING => return None,
         None => note(
             about,
-            format!("the STUN server {server} has not answered"),
+            format!("the STUN server {server} does not answer"),
             "check the server, and that UDP may leave this network. Until then peers may be \
              reached only over the relay",
         ),

@@ -71,13 +71,21 @@ pub fn decode_datagram(frame: &Bytes) -> Option<(PeerId, Bytes)> {
     Some((PeerId(*id), frame.slice(PeerId::LEN..)))
 }
 
-/// Size limits enforced while reading, before a large message is buffered.
+/// What a connection may hold ready for an other end that does not take it. Both sides send
+/// one frame of at most [`MAX_FRAME`] at a time, so nearly all of this is room for answers to
+/// pings. Who lets it fill up gets no more of those, and loses the connection when a frame no
+/// longer fits.
+const MAX_UNSENT: usize = 64 * 1024;
+
+/// Limits what the other end can make us keep. Those for reading apply before a large message
+/// is buffered.
 pub fn websocket_config() -> WebSocketConfig {
     WebSocketConfig::default()
         .max_message_size(Some(MAX_FRAME))
         .max_frame_size(Some(MAX_FRAME))
         .read_buffer_size(8 * 1024)
         .write_buffer_size(8 * 1024)
+        .max_write_buffer_size(MAX_UNSENT)
 }
 
 #[cfg(test)]

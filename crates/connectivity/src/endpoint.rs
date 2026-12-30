@@ -28,7 +28,7 @@ use meshnet_tls::ClientTls;
 use tokio::{
     net::UdpSocket,
     sync::{mpsc, oneshot, watch},
-    time::{sleep, sleep_until},
+    time::{self, sleep, sleep_until},
 };
 use tokio_tungstenite::tungstenite::Bytes;
 
@@ -49,6 +49,8 @@ const STUN_RETRY: Duration = Duration::from_millis(500);
 /// Repeating the question keeps the router's mapping open (they last about 30
 /// seconds) and notices when it changes.
 const STUN_REFRESH: Duration = Duration::from_secs(20);
+/// After asking in vain for this long, the last answer is no longer believed.
+const STUN_PATIENCE: Duration = Duration::from_secs(60);
 /// How often to look whether our own local address changed.
 const LOCAL_ADDRESS_CHECK: Duration = Duration::from_secs(5);
 
@@ -172,7 +174,7 @@ impl Excluder {
 impl Endpoint {
     /// Must be called inside a Tokio runtime.
     pub async fn bind(config: EndpointConfig) -> io::Result<Self> {
-        let socket = UdpSocket::bind(config.bind).await?;
+        let socket = open_socket(config.bind).await?;
         let local_address = socket.local_addr()?;
         let (commands, command_queue) = mpsc::channel(QUEUE);
         let (deliver, received) = mpsc::channel(QUEUE);
@@ -197,9 +199,10 @@ impl Endpoint {
             path_config: config.path,
             peers: HashMap::new(),
             stun: config.stun_server.map(|server| StunClient {
-                server,
+                server: stun::plain(server),
                 transaction: crate::random(),
-                next: Instant::now(),
+                next: now(),
+                unanswered_since: None,
             }),
             public_address: public_sender,
             rules: AddressRules {
@@ -207,7 +210,7 @@ impl Endpoint {
                 exclude: config.exclude,
             },
             offered_addresses: offered_sender,
-            next_address_check: Instant::now(),
+            next_address_check: now(),
             deliver,
             relay_queue,
             relay_connected: false,
@@ -235,7 +238,8 @@ impl Endpoint {
         Excluder(self.commands.downgrade())
     }
 
-    /// Our address as the STUN server sees it; `None` until it answers.
+    /// Our address as the STUN server sees it. `None` until it answers, and again when it
+    /// has not answered for a minute.
     pub fn public_address(&self) -> watch::Receiver<Option<SocketAddr>> {
         self.public_address.clone()
     }
@@ -335,10 +339,31 @@ impl Endpoint {
     }
 }
 
+async fn open_socket(address: SocketAddr) -> io::Result<UdpSocket> {
+    let socket = UdpSocket::bind(address).await?;
+    // Linux marks every packet "do not split", and counts on being told when one was too
+    // large. Many firewalls drop that message. Then the small probes prove a path on which
+    // every full packet is lost. Other systems, and WireGuard in Linux, let routers split.
+    // An IPv6 socket may carry IPv4 too. Packets of IPv6 itself are never split on the way.
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::net::sockopt::{Ipv4PathMtuDiscovery, set_ip_mtu_discover};
+        set_ip_mtu_discover(&socket, Ipv4PathMtuDiscovery::DONT)?;
+    }
+    Ok(socket)
+}
+
+/// By the runtime's clock, which a test can turn forward.
+fn now() -> Instant {
+    time::Instant::now().into_std()
+}
+
 struct StunClient {
     server: SocketAddr,
     transaction: stun::TransactionId,
     next: Instant,
+    /// The first question since the last answer.
+    unanswered_since: Option<Instant>,
 }
 
 struct Peer {
@@ -400,7 +425,7 @@ impl Driver {
     /// Runs every due timer, sends what the machines want sent, publishes
     /// changes, and returns when it must run again.
     async fn do_timed_work(&mut self) -> Instant {
-        let now = Instant::now();
+        let now = now();
         if now >= self.next_address_check {
             self.next_address_check = now + LOCAL_ADDRESS_CHECK;
             if self.update_offer() {
@@ -409,6 +434,7 @@ impl Driver {
             }
         }
         let mut deadline = self.next_address_check;
+        let mut forgotten = false;
         if let Some(client) = &mut self.stun {
             if now >= client.next {
                 client.next = now + STUN_RETRY;
@@ -416,8 +442,16 @@ impl Driver {
                     transaction: client.transaction,
                 };
                 let _ = self.socket.send_to(&request.encode(), client.server).await;
+                let since = *client.unanswered_since.get_or_insert(now);
+                forgotten = now >= since + STUN_PATIENCE
+                    && self
+                        .public_address
+                        .send_if_modified(|old| old.take().is_some());
             }
             deadline = deadline.min(client.next);
+        }
+        if forgotten {
+            self.update_offer();
         }
 
         let mut outgoing = Vec::new();
@@ -450,7 +484,7 @@ impl Driver {
         let changed = *self.offered_addresses.borrow() != offer;
         if changed {
             for peer in self.peers.values_mut() {
-                peer.machine.set_own_addresses(&offer, Instant::now());
+                peer.machine.set_own_addresses(&offer, now());
             }
             self.offered_addresses.send_replace(offer);
         }
@@ -459,12 +493,12 @@ impl Driver {
 
     fn ask_stun_now(&mut self) {
         if let Some(client) = &mut self.stun {
-            client.next = Instant::now();
+            client.next = now();
         }
     }
 
     async fn handle_command(&mut self, command: Command) {
-        let now = Instant::now();
+        let now = now();
         match command {
             Command::AddPeer(id, key, status) => {
                 let mut machine =
@@ -484,6 +518,7 @@ impl Driver {
                 let _ = done.send(());
             }
             Command::AddCandidate(id, address) => {
+                let address = stun::plain(address);
                 if let Some(peer) = self.peers.get_mut(&id) {
                     peer.fixed.push(address);
                     if !self.rules.excludes(address.ip()) {
@@ -544,11 +579,12 @@ impl Driver {
     fn set_relay_connected(&mut self, connected: bool) {
         self.relay_connected = connected;
         for peer in self.peers.values_mut() {
-            peer.machine.set_relay_connected(connected, Instant::now());
+            peer.machine.set_relay_connected(connected, now());
         }
     }
 
     fn handle_udp(&mut self, from: SocketAddr, packet: &[u8]) {
+        let from = stun::plain(from);
         if self.rules.excludes(from.ip()) {
             return;
         }
@@ -564,7 +600,8 @@ impl Driver {
                 && transaction == client.transaction
             {
                 client.transaction = crate::random();
-                client.next = Instant::now() + STUN_REFRESH;
+                client.next = now() + STUN_REFRESH;
+                client.unanswered_since = None;
                 self.public_address
                     .send_if_modified(|old| old.replace(mapped) != Some(mapped));
                 self.update_offer();
@@ -589,7 +626,7 @@ impl Driver {
         let Some(peer) = self.peers.get_mut(&sender) else {
             return;
         };
-        let now = Instant::now();
+        let now = now();
         if addresses::looks_like_address_list(&packet) {
             let own = self.offered_addresses.borrow();
             let usable = |address| self.rules.allow(address) && !own.contains(&address);
@@ -606,6 +643,22 @@ impl Driver {
             if self.deliver.try_send((membership, received)).is_err() {
                 self.drops.incoming.fetch_add(1, Relaxed);
             }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use rustix::net::sockopt::{Ipv4PathMtuDiscovery, ip_mtu_discover};
+
+    use super::*;
+
+    #[tokio::test]
+    async fn packets_may_be_split_on_the_way() {
+        for bind in ["127.0.0.1:0", "[::1]:0", "[::]:0"] {
+            let socket = open_socket(bind.parse().unwrap()).await.unwrap();
+            let setting = ip_mtu_discover(&socket).unwrap();
+            assert_eq!(setting, Ipv4PathMtuDiscovery::DONT, "{bind}");
         }
     }
 }

@@ -128,6 +128,16 @@ impl Message {
     }
 }
 
+/// An IPv6 socket on "any address" may serve IPv4 too, and then calls 192.0.2.1
+/// `::ffff:192.0.2.1`. Everybody else knows only the plain name.
+pub(crate) fn plain(address: SocketAddr) -> SocketAddr {
+    match address.ip().to_canonical() {
+        ip @ IpAddr::V4(_) => (ip, address.port()).into(),
+        // As it was: it may say which network card leads there.
+        IpAddr::V6(_) => address,
+    }
+}
+
 /// Answers Binding requests forever. Anything else is dropped without a reply.
 pub async fn serve(socket: UdpSocket) -> ! {
     let mut buffer = [0; 1500];
@@ -141,7 +151,7 @@ pub async fn serve(socket: UdpSocket) -> ! {
         if let Ok(Message::BindingRequest { transaction }) = Message::parse(&buffer[..len]) {
             let reply = Message::BindingSuccess {
                 transaction,
-                mapped: from,
+                mapped: plain(from),
             };
             let _ = socket.send_to(&reply.encode(), from).await;
         }

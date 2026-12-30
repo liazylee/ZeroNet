@@ -163,8 +163,9 @@ scenario() {
     wait "$a_pid"
     wait "$b_pid"
     sleep 2.2 # the relay reports every two seconds
-    # Its last report, from the most recent "N connected" line on.
-    awk '/connected/ {last = ""; next} {last = last "relay carried:" $0 "\n"} END {printf "%s", last}' "$dir/relay.log"
+    # The last line about each direction. It holds the totals.
+    awk '/ -> / {if (!($1 $3 in last)) way[++ways] = $1 $3; last[$1 $3] = $0}
+        END {for (i = 1; i <= ways; i++) print "relay carried:" last[way[i]]}' "$dir/relay.log"
     kill "$relay_pid"
 }
 
