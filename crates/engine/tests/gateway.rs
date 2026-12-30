@@ -317,6 +317,42 @@ fn a_network_that_moves_to_another_gateway_takes_its_conversations_along() {
     net.delivers(&new, answer);
 }
 
+/// The new rule is wider and counts before the old one goes. That must not keep a
+/// conversation with the old gateway open.
+#[test]
+fn the_old_gateway_keeps_no_conversation_of_a_network_that_moved() {
+    let laptop = Device::new("laptop", 1);
+    let (old, new) = (Device::new("old", 2), Device::new("new", 3));
+    let (old_with, new_with) = (old.publishing(&[LAN]), new.publishing(&[LAN]));
+    let mut net = Net::new(&[&laptop, &old_with, &new], &[WEB]);
+    let now = net.now;
+    net.delivers(&laptop, tcp((laptop.ip, 5000), (CAMERA, 443)));
+    let answer = tcp((CAMERA, 443), (laptop.ip, 5000));
+    net.delivers(&old, answer.clone());
+
+    let rules = [("laptop", LAN, "tcp")];
+    let config = old.config(&[&laptop, &new_with], &rules);
+    let _ = net.engine(&old).apply(now, config).unwrap();
+    assert_eq!(net.send(&old, &answer), Err(claims(CAMERA, &old)));
+    // Nor does the new one get the answers to what the laptop asked the old one.
+    let config = laptop.config(&[&old, &new_with], &rules);
+    let _ = net.engine(&laptop).apply(now, config).unwrap();
+    let mut evil = net.intruder(&new, &laptop);
+    let bytes = evil.send(&answer).unwrap().unwrap().bytes;
+    let output = net.engine(&laptop).from_network(now, new.path_id(), &bytes);
+    assert_eq!(output.dropped, Some(claims(CAMERA, &new)));
+
+    // It moves back. The old question was closed in between, and is not open again.
+    for (device, peers) in [(&laptop, [&old_with, &new]), (&old_with, [&laptop, &new])] {
+        let config = device.config(&peers, &rules);
+        let _ = net.engine(device).apply(now, config).unwrap();
+    }
+    let mut evil = net.intruder(&old, &laptop);
+    let bytes = evil.send(&answer).unwrap().unwrap().bytes;
+    let output = net.engine(&laptop).from_network(now, old.path_id(), &bytes);
+    assert_eq!(output.dropped, Some(claims(CAMERA, &old)));
+}
+
 /// Only the first piece of a split packet says which conversation it belongs to.
 #[test]
 fn later_pieces_of_a_large_answer_are_refused_and_counted() {

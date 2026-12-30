@@ -395,12 +395,90 @@ fn revoking_a_rule_closes_only_its_own_flows() {
             })
     };
     assert_eq!(replies(&mut firewall), [1, 1, 3]);
-    assert!(firewall.revoke_rule(RuleId(1)));
+    firewall.remove(NET, &[], &[RuleId(1)]);
     assert_eq!(replies(&mut firewall), [2, 0, 3]);
     assert_eq!(firewall.flow_count(), 2);
-    assert!(!firewall.revoke_rule(RuleId(1)), "already gone");
-    assert!(firewall.revoke_rule(RuleId(2)));
+    firewall.remove(NET, &[], &[RuleId(1), RuleId(99)]);
+    assert_eq!(replies(&mut firewall), [2, 0, 3], "already gone");
+    firewall.remove(NET, &[], &[RuleId(2)]);
     assert_eq!(replies(&mut firewall), [0, 0, 3]);
+}
+
+/// Every removal looks at all open flows, so what goes at the same time goes in one call.
+#[test]
+fn members_and_rules_go_together_in_one_call() {
+    let mut firewall = firewall(10);
+    let now = Instant::now();
+    let to_b = Destination::Device(B);
+    for (id, source, destination, service) in [
+        (1, A, to_b, "tcp/1"),
+        (2, A, to_b, "tcp/2"),
+        (3, A, to_b, "tcp/2-3"),
+        (4, C, to_b, "tcp"),
+        (5, B, Destination::Device(C), "tcp"),
+    ] {
+        firewall
+            .add_rule(rule(id, source, destination, service))
+            .unwrap();
+    }
+    let elsewhere = Peers {
+        network: OTHER_NET,
+        ..peers(C, B)
+    };
+    let service = "tcp".parse().unwrap();
+    firewall
+        .add_rule(Rule::new(RuleId(6), OTHER_NET, C, to_b, service).unwrap())
+        .unwrap();
+    let request = |from, to, port| packet(address(from), address(to), tcp(50000, port));
+    let flows = [
+        (peers(A, B), request(A, B, 1)),
+        (peers(A, B), request(A, B, 2)),
+        (peers(A, B), request(A, B, 3)),
+        (peers(C, B), request(C, B, 4)),
+        (peers(B, C), request(B, C, 5)),
+        (elsewhere, request(C, B, 6)),
+    ];
+    for (peers, request) in &flows {
+        assert!(matches!(
+            firewall.check(now, *peers, request),
+            Decision::Allow(_)
+        ));
+    }
+
+    firewall.remove(NET, &[C], &[RuleId(1), RuleId(2)]);
+    let left = flows.map(|(peers, request)| {
+        let answers = Peers {
+            from: peers.to,
+            to: peers.from,
+            ..peers
+        };
+        let Transport::Tcp {
+            source,
+            destination,
+            ..
+        } = request.transport
+        else {
+            unreachable!()
+        };
+        let answer = packet(
+            request.destination,
+            request.source,
+            tcp(destination, source),
+        );
+        matches!(
+            firewall.check(now, answers, &answer),
+            Decision::AllowReply(_)
+        )
+    });
+    // C is gone from this network only, and rule 3 still permits port 2.
+    assert_eq!(left, [false, true, true, false, false, true]);
+    assert_eq!(firewall.flow_count(), 3);
+    // C's rules do not come back with it.
+    firewall.add_member(NET, C, address(C)).unwrap();
+    assert_eq!(
+        firewall.check(now, peers(C, B), &request(C, B, 4)),
+        Decision::Deny(DenyReason::NoRuleForDestination)
+    );
 }
 
 #[test]
@@ -412,7 +490,7 @@ fn a_reused_address_does_not_inherit_access() {
     let request = packet(address(B), E, tcp(50000, 443));
     assert_eq!(firewall.check(now, peers(B, A), &request), allow(1));
 
-    firewall.remove_member(NET, B);
+    firewall.remove(NET, &[B], &[]);
     assert_eq!(firewall.flow_count(), 0);
     assert_eq!(
         firewall.check(now, peers(B, A), &request),
@@ -485,7 +563,7 @@ fn random_use_matches_a_simple_model() {
         };
         let (client, server) = (100 + pick(2) as u16, 1 + pick(4) as u16);
         match pick(20) {
-            0 if rules.len() < 20 => {
+            0 | 19 if rules.len() < 20 => {
                 let last = server + pick(3) as u16;
                 let service = format!("tcp/{server}-{last}").parse().unwrap();
                 let destination = Destination::Device(to);
@@ -495,8 +573,12 @@ fn random_use_matches_a_simple_model() {
                 rules.push((step, network, from, to, server, last));
             }
             1 if !rules.is_empty() => {
-                let (id, ..) = rules.swap_remove(pick(rules.len() as u64) as usize);
-                assert!(firewall.revoke_rule(RuleId(id)));
+                let mut gone = Vec::new();
+                while gone.is_empty() || (!rules.is_empty() && pick(2) == 0) {
+                    let (id, ..) = rules.swap_remove(pick(rules.len() as u64) as usize);
+                    gone.push(RuleId(id));
+                }
+                firewall.remove(peers.network, &[], &gone);
                 flows.retain(|&(network, from, to, _, port), _| {
                     rules.iter().any(|&(_, n, f, t, first, last)| {
                         (n, f, t) == (network, from, to) && first <= port && port <= last

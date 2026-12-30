@@ -105,7 +105,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let flows = firewall.flow_count();
     let started = Instant::now();
-    firewall.revoke_rule(RuleId(PEERS - 1));
+    firewall.remove(NET, &[], &[RuleId(PEERS - 1)]);
     let elapsed = started.elapsed();
     println!(
         "revoke one rule, {flows} flows open {:>9.2} ms",
