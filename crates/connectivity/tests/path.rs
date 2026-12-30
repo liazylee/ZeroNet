@@ -251,6 +251,40 @@ fn the_last_answer_tells_whether_the_peer_is_still_there() {
     assert!(age(&network).unwrap() >= Duration::from_secs(30));
 }
 
+/// Then "relay" means that nothing leaves at all, so there is no reason to be careful.
+#[test]
+fn without_a_relay_a_direct_path_is_used_as_soon_as_it_works_again() {
+    // For how long a path that works again is not used, if it is down for the last `down`
+    // seconds of every `period`.
+    let unused = |relay: bool, period: u64, down: u64| {
+        let works = move |t: Duration| t.as_secs() % period < period - down;
+        let mut network = Network::new(works);
+        network.relay_works = Box::new(move |_| relay);
+        for machine in &mut network.machines {
+            machine.set_relay_connected(relay, network.start);
+        }
+        let (mut unused, mut longest, mut now) = (ms(0), ms(0), ms(0));
+        for _ in 0..6_000 {
+            now += ms(100);
+            network.run_until(now);
+            match network.alice() {
+                Route::Relay if works(now) => unused += ms(100),
+                _ => unused = ms(0),
+            }
+            longest = longest.max(unused);
+        }
+        longest
+    };
+    let longest = unused(false, 30, 3);
+    assert!(longest <= ms(1_000), "unused for {longest:?}");
+    // After some time we look for it less often.
+    let longest = unused(false, 120, 60);
+    assert!(longest <= ms(5_500), "unused for {longest:?}");
+    // With a relay, all is as before: a path that comes and goes must prove itself.
+    let longest = unused(true, 30, 3);
+    assert!(longest >= ms(19_000), "unused for {longest:?}");
+}
+
 #[test]
 fn a_direct_path_that_keeps_coming_and_going_does_not_cause_flapping() {
     // Four seconds up, four seconds down, for ten minutes: 75 cycles.
@@ -384,7 +418,7 @@ fn an_address_that_may_not_be_used_any_more_is_left_at_once() {
     assert_eq!(network.alice(), Route::Direct(address(1)));
 }
 
-/// Alice alone, with the test playing Bob and the attacker.
+/// Alice alone, connected to the relay, with the test playing Bob and the attacker.
 struct Bench {
     now: Instant,
     alice: PathMachine,
@@ -394,6 +428,7 @@ impl Bench {
     fn new() -> Self {
         let now = Instant::now();
         let mut alice = PathMachine::new(PathConfig::default(), ALICE, BOB, key(), 1, now);
+        alice.set_relay_connected(true, now);
         alice.add_candidate(address(1), now);
         Self { now, alice }
     }
@@ -476,6 +511,33 @@ fn replayed_pongs_count_once() {
         );
     }
     assert_eq!(bench.alice.route(), Route::Relay);
+}
+
+/// Without a relay a single answer is enough, so it has to be a genuine and new one.
+#[test]
+fn without_a_relay_only_a_new_answer_moves_the_path() {
+    let mut bench = Bench::new();
+    let pong = pong_to(&bench.next_direct_ping()).seal(&key(), &ALICE);
+    assert_eq!(bench.receive(address(1), &pong), Ok(Kind::Pong));
+    assert_eq!(bench.alice.route(), Route::Relay);
+
+    bench.alice.set_relay_connected(false, bench.now);
+    let ping = bench.next_direct_ping();
+    let forged = pong_to(&ping).seal(&ProbeKey::from_bytes([0; 32]), &ALICE);
+    let elsewhere = SocketAddr::from(([192, 0, 2, 66], 666));
+    let answer = pong_to(&ping).seal(&key(), &ALICE);
+    for (from, packet) in [
+        (address(1), &pong),
+        (address(1), &forged),
+        (elsewhere, &answer),
+    ] {
+        assert!(bench.receive(from, packet).is_err());
+        assert_eq!(bench.alice.route(), Route::Relay);
+    }
+    assert_eq!(bench.receive(address(1), &answer), Ok(Kind::Pong));
+    let status = bench.alice.status();
+    assert_eq!(status.route, Route::Direct(address(1)));
+    assert_eq!(status.reason, Reason::DirectProven { probes: 2 });
 }
 
 #[test]
@@ -616,6 +678,122 @@ fn learned_addresses_are_bounded() {
     bench.alice.handle_timeout(bench.now);
     let pings = std::iter::from_fn(|| bench.alice.poll_transmit()).count();
     assert_eq!(pings, 17, "sixteen addresses and the relay");
+}
+
+/// Whoever has the key and can fake a sending address could otherwise make us bother its owner
+/// for ever, with a single packet.
+#[test]
+fn an_address_learned_from_a_ping_is_dropped_when_nothing_comes_from_it() {
+    let mut bench = Bench::new();
+    let [fixed, listed, once, faithful] =
+        [1, 2, 3, 4].map(|port| SocketAddr::from(([192, 0, 2, 66], port)));
+    let mut sequence = 0;
+    let mut ping = || {
+        sequence += 1;
+        let ping = Probe {
+            kind: Kind::Ping,
+            sender: BOB,
+            transaction: [7; 12],
+            sequence,
+        };
+        ping.seal(&key(), &ALICE)
+    };
+    // All four send a ping. Two of them are known in another way too, before it or after it.
+    let on_list = list(1, &[listed]).seal(&key(), &ALICE);
+    assert_eq!(bench.receive_list(&on_list), Ok(()));
+    for from in [fixed, listed, once, faithful] {
+        assert_eq!(bench.receive(from, &ping()), Ok(Kind::Ping));
+    }
+    bench.alice.add_candidate(fixed, bench.now);
+
+    let start = bench.now;
+    let mut last_ping_to_once = start;
+    let mut pings_to_once = 0;
+    let mut pinged_at_the_end = HashSet::new();
+    let end = start + Duration::from_secs(3600);
+    while bench.now < end {
+        bench.now = bench.now.max(bench.alice.poll_timeout());
+        bench.alice.handle_timeout(bench.now);
+        while let Some((route, packet)) = bench.alice.poll_transmit() {
+            let Route::Direct(to) = route else { continue };
+            if Probe::open(&packet, &key(), &BOB, &ALICE).unwrap().kind != Kind::Ping {
+                continue;
+            }
+            if to == once {
+                pings_to_once += 1;
+                last_ping_to_once = bench.now;
+            }
+            if to == faithful {
+                // It does not hear us, but we hear it.
+                let answer = bench.receive(faithful, &ping());
+                assert_eq!(answer, Ok(Kind::Ping));
+            }
+            if bench.now > end - Duration::from_secs(10) {
+                pinged_at_the_end.insert(to);
+            }
+        }
+    }
+    println!(
+        "one ping made us send {pings_to_once}, the last after {:?}",
+        last_ping_to_once - start
+    );
+    assert!(last_ping_to_once - start <= Duration::from_secs(180));
+    let expected = HashSet::from([address(1), fixed, listed, faithful]);
+    assert_eq!(pinged_at_the_end, expected);
+
+    // On the list it was, and with the list it goes.
+    let empty = list(2, &[]).seal(&key(), &ALICE);
+    assert_eq!(bench.receive_list(&empty), Ok(()));
+    assert!(!bench.pinged().contains(&listed));
+}
+
+/// A computer that slept for an hour finds all its deadlines passed at once.
+#[test]
+fn a_learned_address_in_use_is_left_before_it_is_dropped() {
+    let mut bench = Bench::new();
+    bench.alice.set_relay_connected(false, bench.now);
+    let learned = address(0);
+    let ping = Probe {
+        kind: Kind::Ping,
+        sender: BOB,
+        transaction: [7; 12],
+        sequence: 1,
+    };
+    bench.receive(learned, &ping.seal(&key(), &ALICE)).unwrap();
+    bench.alice.handle_timeout(bench.now);
+    let asked = std::iter::from_fn(|| bench.alice.poll_transmit())
+        .filter(|(route, _)| *route == Route::Direct(learned))
+        .map(|(_, packet)| Probe::open(&packet, &key(), &BOB, &ALICE).unwrap())
+        .find(|probe| probe.kind == Kind::Ping);
+    let answer = pong_to(&asked.unwrap()).seal(&key(), &ALICE);
+    bench.receive(learned, &answer).unwrap();
+    assert_eq!(bench.alice.route(), Route::Direct(learned));
+
+    bench.now += Duration::from_secs(3600);
+    bench.alice.handle_timeout(bench.now);
+    assert_eq!(bench.alice.route(), Route::Relay);
+    assert_eq!(bench.pinged(), [address(1)]);
+}
+
+/// Fixed addresses must not make room for those that anybody can add with a ping.
+#[test]
+fn many_learned_addresses_do_not_push_out_a_fixed_one() {
+    let mut bench = Bench::new();
+    for number in 1..=100 {
+        let ping = Probe {
+            kind: Kind::Ping,
+            sender: BOB,
+            transaction: [7; 12],
+            sequence: number,
+        };
+        let from = SocketAddr::from(([192, 0, 2, 66], number as u16));
+        let result = bench.receive(from, &ping.seal(&key(), &ALICE));
+        assert_eq!(result, Ok(Kind::Ping));
+        bench.now += ms(1);
+    }
+    let pinged = bench.pinged();
+    assert_eq!(pinged.len(), 16);
+    assert!(pinged.contains(&address(1)));
 }
 
 fn list(sequence: u64, addresses: &[SocketAddr]) -> AddressList {
