@@ -37,8 +37,8 @@ pub const LOOK_EVERY: Duration = Duration::from_secs(5);
 
 /// The operating system, small enough to fake in a test.
 pub trait System: Send + 'static {
-    /// Gives the virtual card this device's address back if it has lost it. Returns whether
-    /// that was so.
+    /// Gives the virtual card this device's address back if it has lost it, or if another one
+    /// comes first. Returns whether that was so.
     fn restore_address(&mut self) -> io::Result<bool>;
     /// Sends packets for the virtual network into the virtual card, as the system did by
     /// itself when the card got its address.
@@ -250,9 +250,9 @@ impl<S: System, F: Fn(String)> Lookout<S, F> {
             Ok(restored) => {
                 if restored {
                     (self.say)(format!(
-                        "{network}: another program had removed the address {} from the card {}. It is back",
-                        device.address,
-                        card::NAME
+                        "{network}: another program had changed the address of the card {}. It is {} again",
+                        card::NAME,
+                        device.address
                     ));
                 }
                 if own_routes.contains(&network) {

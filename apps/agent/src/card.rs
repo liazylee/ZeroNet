@@ -23,11 +23,11 @@ mod real {
     use std::{
         fmt::Display,
         io,
-        net::Ipv4Addr,
+        net::{IpAddr, Ipv4Addr},
         time::{Duration, Instant},
     };
 
-    use meshnet_engine::{Device, TUN_MTU};
+    use meshnet_engine::{Device, Prefix, TUN_MTU};
     use tokio::time::sleep;
     use tun_rs::{AsyncDevice, DeviceBuilder};
 
@@ -37,27 +37,45 @@ mod real {
     pub struct SystemCard {
         device: AsyncDevice,
         address: Ipv4Addr,
-        prefix_length: u8,
+        network: Prefix,
     }
 
     impl SystemCard {
-        fn has_address(&self) -> io::Result<bool> {
-            Ok(self.device.addresses()?.contains(&self.address.into()))
-        }
-
-        /// Gives the card its address back if another program has removed it. Returns whether
-        /// that was so.
+        /// Undoes what another program has done to the card's address. Returns whether there
+        /// was such a thing.
+        ///
+        /// Programs send from the first address in the virtual network, and the engine refuses
+        /// every sender but ours. So it is not enough that ours is there: if somebody gave the
+        /// card another one instead, that one goes.
         pub fn restore_address(&self) -> io::Result<bool> {
-            if self.has_address()? {
+            let ours = IpAddr::from(self.address);
+            let found = self.addresses()?;
+            if found.first() == Some(&ours) {
                 return Ok(false);
             }
-            self.device
-                .add_address_v4(self.address, self.prefix_length)?;
+            for other in found.into_iter().take_while(|address| *address != ours) {
+                self.device.remove_address(other)?;
+            }
+            // It may have gone together with the other one.
+            if !self.addresses()?.contains(&ours) {
+                let length = self.network.net().prefix_len();
+                self.device.add_address_v4(self.address, length)?;
+            }
             // On Linux our library does not wait to hear whether the kernel agreed.
-            match self.has_address()? {
+            match self.addresses()?.first() == Some(&ours) {
                 true => Ok(true),
                 false => Err(io::Error::other("the system refused it")),
             }
+        }
+
+        /// Those in the virtual network, in the order of the system.
+        fn addresses(&self) -> io::Result<Vec<IpAddr>> {
+            let mut all = self.device.addresses()?;
+            all.retain(|address| match address {
+                IpAddr::V4(address) => self.network.net().contains(address),
+                IpAddr::V6(_) => false,
+            });
+            Ok(all)
         }
     }
 
@@ -83,16 +101,16 @@ mod real {
     pub async fn create(device: &Device, say: impl Fn(String)) -> Result<SystemCard, String> {
         let started = Instant::now();
         let mut waiting = false;
-        let (address, prefix_length) = (device.address, device.network.net().prefix_len());
+        let (address, network) = (device.address, device.network);
         loop {
             let builder = DeviceBuilder::new().name(NAME).mtu(TUN_MTU);
-            let builder = builder.ipv4(address, prefix_length, None);
+            let builder = builder.ipv4(address, network.net().prefix_len(), None);
             match prepare(builder)?.build_async() {
                 Ok(device) => {
                     return Ok(SystemCard {
                         device,
                         address,
-                        prefix_length,
+                        network,
                     });
                 }
                 Err(error)

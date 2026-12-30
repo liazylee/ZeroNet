@@ -428,10 +428,15 @@ card_changed() {
     in_ns ra tcpdump -Z root -l -n -i ag5lan icmp >"$dir/clear" 2>"$dir/clear.txt" &
     wait_for 5 'listening on' "$dir/clear.txt"
     local what lines before meanwhile all=0
-    for what in 'address flush dev meshnet0' 'route del 10.77.0.0/24 dev meshnet0' 'link set meshnet0 down'; do
+    in_ns laptop sysctl -qw net.ipv4.conf.meshnet0.promote_secondaries=1 # systemd wants it so
+    for what in 'address flush dev meshnet0' 'address add 10.77.0.99/24 dev meshnet0' 'route del 10.77.0.0/24 dev meshnet0' 'link set meshnet0 down'; do
         echo "--- ip $what"
         lines=$(wc -l <"$dir/laptop.log") before=$(unencrypted)
         ip -n "$net-laptop" $what
+        if [ "$what" != "${what#address add}" ]; then # the new one takes the place of ours
+            echo '    ip address del 10.77.0.2/24 dev meshnet0'
+            ip -n "$net-laptop" address del 10.77.0.2/24 dev meshnet0
+        fi
         in_ns laptop ping -c 1 -W 0.2 10.77.0.3 >/dev/null 2>&1 || true
         news "$lines" '10.77.0.0/24: '
         if [ "$what" = 'link set meshnet0 down' ]; then

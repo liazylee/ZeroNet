@@ -319,10 +319,10 @@ fn a_route_that_somebody_deletes_is_put_back() {
 fn the_way_into_the_virtual_network_is_put_back() {
     let fake = Fake::default();
     let mut lookout = lookout(&fake, config(&[], &[]));
-    let back = "10.77.0.0/24: another program had";
+    let program = "10.77.0.0/24: another program had";
     let address =
-        format!("{back} removed the address 10.77.0.2 from the card meshnet0. It is back");
-    let route = format!("{back} deleted the route. It is back");
+        format!("{program} changed the address of the card meshnet0. It is 10.77.0.2 again");
+    let route = format!("{program} deleted the route. It is back");
     lookout.look().unwrap();
     assert_eq!(
         (fake.asked(), fake.said()),
