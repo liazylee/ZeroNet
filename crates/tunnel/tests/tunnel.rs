@@ -291,6 +291,47 @@ fn the_most_specific_prefix_picks_the_peer() {
 }
 
 #[test]
+fn addresses_can_change_owner_without_a_new_session() {
+    let (mut a, mut b) = connected();
+    let c = PrivateKey::generate().public_key();
+    b.add_peer(peer(c, &["192.168.10.0/24"])).unwrap();
+    let a_key = a.public_key();
+    let from_lan = packet("192.168.10.50", B_IP, b"");
+    let bytes = sealed(&mut a, &from_lan);
+    let not_allowed = Err(ReceiveError::SourceNotAllowed {
+        peer: a_key,
+        source_ip: ip("192.168.10.50"),
+    });
+    assert_eq!(b.receive(&bytes, None), not_allowed);
+
+    // Taken by C, so A cannot have it, and keeps what it had.
+    let wanted = [net("10.77.0.1/32"), net("192.168.10.0/24")];
+    assert_eq!(
+        b.set_allowed_ips(&a_key, &wanted),
+        Err(AddPeerError::PrefixInUse {
+            prefix: wanted[1],
+            owner: c
+        })
+    );
+    assert_eq!(b.owner_of(ip(A_IP)), Some(a_key));
+
+    b.set_allowed_ips(&c, &[]).unwrap();
+    b.set_allowed_ips(&a_key, &wanted).unwrap();
+    let bytes = sealed(&mut a, &from_lan);
+    assert_eq!(b.receive(&bytes, None).unwrap().packet, Some(from_lan));
+    assert_eq!(b.owner_of(ip("192.168.10.50")), Some(a_key));
+
+    b.set_allowed_ips(&a_key, &wanted[..1]).unwrap();
+    let bytes = sealed(&mut a, &packet("192.168.10.50", B_IP, b""));
+    assert_eq!(b.receive(&bytes, None), not_allowed);
+    let stranger = PrivateKey::generate().public_key();
+    assert_eq!(
+        b.set_allowed_ips(&stranger, &[]),
+        Err(AddPeerError::UnknownPeer(stranger))
+    );
+}
+
+#[test]
 fn loss_and_reordering_are_tolerated() {
     let (mut a, mut b) = connected();
     let mut wire: Vec<_> = (0..200u8)

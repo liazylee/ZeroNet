@@ -15,6 +15,8 @@ pub struct KeyParseError;
 pub enum AddPeerError {
     #[error("peer {0} is already configured")]
     DuplicatePeer(PublicKey),
+    #[error("peer {0} is not configured")]
+    UnknownPeer(PublicKey),
     #[error("{prefix} already belongs to peer {owner}")]
     PrefixInUse { prefix: IpNet, owner: PublicKey },
 }

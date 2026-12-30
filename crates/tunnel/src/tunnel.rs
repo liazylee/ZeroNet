@@ -149,10 +149,7 @@ impl Tunnel {
         if self.peers.contains_key(&key) {
             return Err(AddPeerError::DuplicatePeer(key));
         }
-        let prefixes: Vec<IpNet> = config.allowed_ips.iter().map(IpNet::trunc).collect();
-        if let Some(&(prefix, owner)) = self.routes.iter().find(|(p, _)| prefixes.contains(p)) {
-            return Err(AddPeerError::PrefixInUse { prefix, owner });
-        }
+        self.give_prefixes(key, &config.allowed_ips)?;
 
         // boringtun keeps the low 8 bits of the 32-bit index for itself.
         let index = loop {
@@ -178,10 +175,40 @@ impl Tunnel {
                 stats: PeerStats::default(),
             },
         );
+        Ok(())
+    }
+
+    /// Replaces the inner addresses a peer owns. Its session goes on. On error nothing
+    /// changes.
+    pub fn set_allowed_ips(
+        &mut self,
+        key: &PublicKey,
+        allowed_ips: &[IpNet],
+    ) -> Result<(), AddPeerError> {
+        if !self.peers.contains_key(key) {
+            return Err(AddPeerError::UnknownPeer(*key));
+        }
+        self.give_prefixes(*key, allowed_ips)
+    }
+
+    /// From now on `key` owns exactly these.
+    fn give_prefixes(&mut self, key: PublicKey, prefixes: &[IpNet]) -> Result<(), AddPeerError> {
+        let prefixes: Vec<IpNet> = prefixes.iter().map(IpNet::trunc).collect();
+        let taken = |(prefix, owner): &&(IpNet, _)| *owner != key && prefixes.contains(prefix);
+        if let Some(&(prefix, owner)) = self.routes.iter().find(taken) {
+            return Err(AddPeerError::PrefixInUse { prefix, owner });
+        }
+        self.routes.retain(|(_, owner)| *owner != key);
         self.routes.extend(prefixes.into_iter().map(|p| (p, key)));
         self.routes
             .sort_by_key(|(p, _)| std::cmp::Reverse(p.prefix_len()));
         Ok(())
+    }
+
+    /// The peer that packets to `address` are encrypted for, and the only one that packets
+    /// from it are accepted from.
+    pub fn owner_of(&self, address: IpAddr) -> Option<PublicKey> {
+        owner_of(&self.routes, address)
     }
 
     /// Forgets a peer and its keys at once. Returns whether it was configured.

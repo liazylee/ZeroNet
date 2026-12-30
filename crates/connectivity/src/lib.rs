@@ -17,7 +17,9 @@ mod relay_client;
 pub mod relay_protocol;
 pub mod stun;
 
-pub use endpoint::{Dropped, Endpoint, EndpointConfig, Received, RelayConfig, SendError};
+pub use endpoint::{
+    Dropped, Endpoint, EndpointConfig, Excluder, Received, RelayConfig, SendError,
+};
 pub use identity::{Identity, PeerId};
 pub use path::{PathConfig, PathStatus, Reason, Route};
 pub use probe::ProbeKey;
