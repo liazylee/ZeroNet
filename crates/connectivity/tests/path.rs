@@ -52,6 +52,8 @@ struct Network {
     random: u64,
     /// (time, new route) on Alice's side.
     switches: Vec<(Duration, Route)>,
+    /// Alice was replaced, so Bob may take her first lists for old ones.
+    restarted: bool,
 }
 
 impl Network {
@@ -97,6 +99,7 @@ impl Network {
             loss_percent: 0,
             random: 0x9e37_79b9_7f4a_7c15,
             switches: Vec::new(),
+            restarted: false,
         }
     }
 
@@ -147,7 +150,9 @@ impl Network {
                 let machine = &mut self.machines[side];
                 if looks_like_address_list(&packet) {
                     let result = machine.handle_addresses(route, &packet, |_| true, self.now);
-                    assert_eq!(result, Ok(()));
+                    let expected =
+                        result == Ok(()) || self.restarted && result == Err(Rejected::Replayed);
+                    assert!(expected, "{result:?}");
                 } else {
                     let _ = machine.handle_probe(route, &packet, self.now);
                 }
@@ -269,6 +274,54 @@ fn ordinary_packet_loss_does_not_cause_flapping() {
     assert_eq!(network.alice(), Route::Direct(address(1)));
 }
 
+/// Sequence numbers start from the system clock. After a restart with an earlier clock they
+/// are lower than those the peer remembers.
+#[test]
+fn a_device_that_restarts_with_an_earlier_clock_finds_its_path_again() {
+    const NOON: u64 = 12 * 3_600_000_000;
+    const ONE_SECOND: u64 = 1_000_000;
+    let start = |mut network: Network, clock| {
+        let mut alice =
+            PathMachine::new(PathConfig::default(), ALICE, BOB, key(), clock, network.now);
+        alice.set_relay_connected(true, network.now);
+        if network.behind_routers {
+            alice.set_own_addresses(&[address(0)], network.now);
+        } else {
+            alice.add_candidate(address(1), network.now);
+        }
+        network.machines[0] = alice;
+        network.restarted = true;
+        let end = network.now - network.start + ms(20_000);
+        network.run_until(end);
+        network
+    };
+    for network in [
+        Network::new(|_| true),
+        // Here the address lists must get through as well.
+        Network::introduced_by_relay(|_| true),
+    ] {
+        let network = start(network, NOON);
+        assert_eq!(network.alice(), Route::Direct(address(1)));
+        // Set back by a second, by hours, and then right again.
+        let network = start(network, NOON - ONE_SECOND);
+        assert_eq!(network.alice(), Route::Direct(address(1)));
+        let mut network = start(network, 1);
+        assert_eq!(network.alice(), Route::Direct(address(1)));
+
+        // She has moved as well. Bob learns that only from a list with a low number.
+        if network.behind_routers {
+            let moved = SocketAddr::from(([192, 0, 2, 7], 3000));
+            network.addresses[0] = moved;
+            network.machines[0].set_own_addresses(&[moved], network.now);
+            let end = network.now - network.start + ms(20_000);
+            network.run_until(end);
+            assert_eq!(network.machines[1].route(), Route::Direct(moved));
+        }
+        let network = start(network, NOON + ONE_SECOND);
+        assert_eq!(network.alice(), Route::Direct(address(1)));
+    }
+}
+
 #[test]
 fn addresses_learned_over_the_relay_lead_to_a_direct_path() {
     let mut network = Network::introduced_by_relay(|_| true);
@@ -304,6 +357,31 @@ fn a_changed_address_is_passed_on_and_replaces_the_old_one() {
             .collect::<Vec<_>>(),
         [Route::Relay, Route::Direct(moved)]
     );
+}
+
+/// A route into the tunnel appears that covers Bob's address, and goes away again.
+#[test]
+fn an_address_that_may_not_be_used_any_more_is_left_at_once() {
+    let mut network = Network::introduced_by_relay(|_| true);
+    network.run_until(ms(10_000));
+    assert_eq!(network.alice(), Route::Direct(address(1)));
+
+    let now = network.now;
+    let alice = &mut network.machines[0];
+    alice.handle_timeout(now + ms(500)); // A probe is waiting to be sent.
+    alice.retain_addresses(|other| other != address(1));
+    assert_eq!(alice.status().route, Route::Relay);
+    assert_eq!(alice.status().reason, Reason::DirectExcluded);
+    let now = now + ms(6_000);
+    alice.handle_timeout(now);
+    while let Some((route, _)) = alice.poll_transmit() {
+        assert_eq!(route, Route::Relay);
+    }
+
+    // The simulation does not exclude anything, so Bob's next list brings it back.
+    network.now = now;
+    network.run_until(ms(35_000));
+    assert_eq!(network.alice(), Route::Direct(address(1)));
 }
 
 /// Alice alone, with the test playing Bob and the attacker.
@@ -426,7 +504,56 @@ fn stale_pongs_and_pongs_from_elsewhere_do_not_count() {
 }
 
 #[test]
-fn pings_are_answered_once_and_cannot_move_the_path() {
+fn only_an_answer_to_our_own_question_makes_us_forget_old_numbers() {
+    let mut bench = Bench::new();
+    let ping = |sequence| {
+        let ping = Probe {
+            kind: Kind::Ping,
+            sender: BOB,
+            transaction: [7; 12],
+            sequence,
+        };
+        ping.seal(&key(), &ALICE)
+    };
+    let answer = |bench: &mut Bench, next| {
+        let pong = Probe {
+            sequence: next,
+            ..pong_to(&bench.next_direct_ping())
+        };
+        pong.seal(&key(), &ALICE)
+    };
+    let old_answer = answer(&mut bench, 1);
+    assert_eq!(bench.receive(address(1), &old_answer), Ok(Kind::Pong));
+    assert_eq!(bench.receive(address(1), &ping(1_000)), Ok(Kind::Ping));
+
+    // A recorded answer, and a genuine one that was overtaken by a few pings.
+    assert_eq!(
+        bench.receive(address(1), &old_answer),
+        Err(Rejected::UnknownTransaction)
+    );
+    let overtaken = answer(&mut bench, 1_000 - 62);
+    assert_eq!(bench.receive(address(1), &overtaken), Ok(Kind::Pong));
+    for used in [5, 1_000] {
+        let result = bench.receive(address(1), &ping(used));
+        assert_eq!(result, Err(Rejected::Replayed), "{used}");
+    }
+
+    // Bob really counts from 5 now. What came before that is still old.
+    let restarted = answer(&mut bench, 5);
+    assert_eq!(bench.receive(address(1), &restarted), Ok(Kind::Pong));
+    for (sequence, result) in [
+        (4, Err(Rejected::Replayed)),
+        (5, Ok(Kind::Ping)),
+        (5, Err(Rejected::Replayed)),
+        (6, Ok(Kind::Ping)),
+    ] {
+        let received = bench.receive(address(1), &ping(sequence));
+        assert_eq!(received, result, "{sequence}");
+    }
+}
+
+#[test]
+fn recorded_pings_are_hardly_answered_and_cannot_move_the_path() {
     let mut bench = Bench::new();
     for sequence in 1..=50 {
         let ping = Probe {
@@ -443,11 +570,39 @@ fn pings_are_answered_once_and_cannot_move_the_path() {
         assert_eq!(bench.receive(attacker, &packet), Err(Rejected::Replayed));
         assert!(!bench.alice.has_proven(attacker));
     }
-    let pongs = std::iter::from_fn(|| bench.alice.poll_transmit())
+    let pongs: Vec<_> = std::iter::from_fn(|| bench.alice.poll_transmit())
         .filter(|(_, packet)| Probe::open(packet, &key(), &BOB, &ALICE).unwrap().kind == Kind::Pong)
-        .count();
-    assert_eq!(pongs, 50);
+        .map(|(route, _)| route)
+        .collect();
+    // One for each new ping. Of the repetitions, all in the same moment, only one from
+    // Bob's own address is answered, because he might have restarted; the attacker never.
+    assert_eq!(pongs, [Route::Direct(address(1)); 51]);
     assert_eq!(bench.alice.route(), Route::Relay);
+}
+
+/// Only an answer to our own question is a sign of life. Anybody can send us recordings.
+#[test]
+fn pings_do_not_count_as_a_sign_of_life() {
+    let mut bench = Bench::new();
+    let ping = Probe {
+        kind: Kind::Ping,
+        sender: BOB,
+        transaction: [7; 12],
+        sequence: 5,
+    }
+    .seal(&key(), &ALICE);
+    assert_eq!(bench.receive(address(1), &ping), Ok(Kind::Ping));
+    assert_eq!(bench.receive(address(1), &ping), Err(Rejected::Replayed));
+    assert_eq!(bench.alice.status().last_answer, None);
+
+    let answered = pong_to(&bench.next_direct_ping()).seal(&key(), &ALICE);
+    bench.receive(address(1), &answered).unwrap();
+    let heard = bench.alice.status().last_answer;
+    assert_eq!(heard, Some(bench.now));
+    bench.now += ms(5000);
+    assert!(bench.receive(address(1), &answered).is_err());
+    assert_eq!(bench.receive(address(1), &ping), Err(Rejected::Replayed));
+    assert_eq!(bench.alice.status().last_answer, heard);
 }
 
 #[test]

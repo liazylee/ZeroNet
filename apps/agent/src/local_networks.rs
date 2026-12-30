@@ -1,7 +1,7 @@
 //! The networks this computer can already reach without us, read from its routing
 //! tables. Our virtual network and routes to LANs behind a gateway must not hide them.
 
-use std::{io, net::IpAddr};
+use std::{collections::BTreeSet, io, net::IpAddr};
 
 use meshnet_engine::Prefix;
 use route_manager::{Route, RouteManager};
@@ -22,12 +22,21 @@ pub struct LocalNetwork {
 /// link-local, multicast and broadcast. A block wider than /8 counts as a default route:
 /// some VPNs write theirs as two or more halves.
 pub fn local_networks(own_card: &str) -> io::Result<Vec<LocalNetwork>> {
+    let mut all = all_networks()?;
+    all.retain(|network| network.interface.as_deref() != Some(own_card));
+    Ok(tidy(all))
+}
+
+/// What the system sends into the card `own_card`.
+pub fn routes_into(own_card: &str) -> io::Result<BTreeSet<Prefix>> {
+    let all = all_networks()?.into_iter();
+    let ours = all.filter(|network| network.interface.as_deref() == Some(own_card));
+    Ok(ours.map(|network| network.prefix).collect())
+}
+
+fn all_networks() -> io::Result<Vec<LocalNetwork>> {
     let routes = RouteManager::new()?.list()?;
-    let all = routes.iter().filter_map(from_route);
-    Ok(tidy(
-        all.filter(|network| network.interface.as_deref() != Some(own_card))
-            .collect(),
-    ))
+    Ok(routes.iter().filter_map(from_route).collect())
 }
 
 fn from_route(route: &Route) -> Option<LocalNetwork> {
@@ -163,6 +172,10 @@ mod tests {
                     .iter()
                     .all(|one| one.interface.as_ref() != Some(&card))
             );
+            let into = routes_into(&card).unwrap();
+            for one in &all {
+                assert!(one.interface.as_ref() != Some(&card) || into.contains(&one.prefix));
+            }
         }
         println!("{all:#?}");
     }

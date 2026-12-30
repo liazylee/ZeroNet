@@ -24,6 +24,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use meshnet_tls::ClientTls;
 use tokio::{
     net::UdpSocket,
     sync::{mpsc, oneshot, watch},
@@ -36,7 +37,7 @@ use crate::{
     identity::{Identity, PeerId},
     path::{PathConfig, PathMachine, PathStatus, Route, first_sequence},
     probe::{self, ProbeKey},
-    relay_client::{self, Event},
+    relay_client::{self, Event, RelayProblem},
     relay_protocol::{MAX_PAYLOAD, encode_datagram},
     stun,
 };
@@ -53,10 +54,12 @@ const LOCAL_ADDRESS_CHECK: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct RelayConfig {
-    /// `host:port`. Plain `ws://` for now; there is no TLS.
+    /// `host:port`
     pub address: String,
     /// Must match the name the relay was started with.
     pub name: String,
+    /// How to recognise the relay.
+    pub tls: ClientTls,
 }
 
 #[derive(Debug, Clone)]
@@ -69,7 +72,7 @@ pub struct EndpointConfig {
     /// Addresses that must never be used to reach a peer: they are not offered,
     /// not accepted, and packets from them are dropped. List everything that is
     /// routed *into* the VPN, or the tunnel could end up inside itself. Both
-    /// ends of a range must be IPv4, or both IPv6.
+    /// ends of a range must be IPv4, or both IPv6. [`Excluder`] changes it later.
     pub exclude: Vec<RangeInclusive<IpAddr>>,
 }
 
@@ -110,6 +113,7 @@ enum Command {
     AddPeer(PeerId, ProbeKey, watch::Sender<PathStatus>),
     AddCandidate(PeerId, SocketAddr),
     RemovePeer(PeerId, oneshot::Sender<()>),
+    Exclude(Vec<RangeInclusive<IpAddr>>, oneshot::Sender<()>),
     Send(PeerId, Bytes),
 }
 
@@ -140,7 +144,29 @@ pub struct Endpoint {
     received: mpsc::Receiver<(Weak<()>, Received)>,
     public_address: watch::Receiver<Option<SocketAddr>>,
     offered_addresses: watch::Receiver<Vec<SocketAddr>>,
+    relay_problem: watch::Receiver<Option<RelayProblem>>,
     drops: Arc<DropCounters>,
+}
+
+/// Changes [`EndpointConfig::exclude`] while the endpoint runs. It does not keep the
+/// endpoint alive.
+#[derive(Debug, Clone)]
+pub struct Excluder(mpsc::WeakSender<Command>);
+
+impl Excluder {
+    /// Replaces the whole list. Once this returns, nothing is sent to an address on it, so
+    /// a route into the VPN may be installed. Paths that led there use the relay.
+    ///
+    /// Waits, so call it from an ordinary thread, not from async code.
+    pub fn set(&self, exclude: Vec<RangeInclusive<IpAddr>>) -> Result<(), SendError> {
+        let commands = self.0.upgrade().ok_or(SendError::Closed)?;
+        let (done, excluded) = oneshot::channel();
+        commands
+            .blocking_send(Command::Exclude(exclude, done))
+            .map_err(|_| SendError::Closed)?;
+        drop(commands);
+        excluded.blocking_recv().map_err(|_| SendError::Closed)
+    }
 }
 
 impl Endpoint {
@@ -154,6 +180,7 @@ impl Endpoint {
         let (offered_sender, offered_addresses) = watch::channel(Vec::new());
         let (relay_queue, relay_outgoing) = mpsc::channel(QUEUE);
         let (relay_sender, relay_events) = mpsc::channel(QUEUE);
+        let (problem_sender, relay_problem) = watch::channel(None);
         let drops = Arc::<DropCounters>::default();
         if let Some(relay) = config.relay {
             tokio::spawn(relay_client::run(
@@ -161,6 +188,7 @@ impl Endpoint {
                 config.identity.clone(),
                 relay_outgoing,
                 relay_sender.clone(),
+                problem_sender,
             ));
         }
         let driver = Driver {
@@ -194,12 +222,17 @@ impl Endpoint {
             received,
             public_address,
             offered_addresses,
+            relay_problem,
             drops,
         })
     }
 
     pub fn local_address(&self) -> SocketAddr {
         self.local_address
+    }
+
+    pub fn excluder(&self) -> Excluder {
+        Excluder(self.commands.downgrade())
     }
 
     /// Our address as the STUN server sees it; `None` until it answers.
@@ -211,6 +244,12 @@ impl Endpoint {
     /// own on the local network. Peers are told automatically.
     pub fn offered_addresses(&self) -> watch::Receiver<Vec<SocketAddr>> {
         self.offered_addresses.clone()
+    }
+
+    /// Why the last attempt to log in to the relay failed. `None` before the first
+    /// failure and after every success.
+    pub fn relay_problem(&self) -> Option<RelayProblem> {
+        self.relay_problem.borrow().clone()
     }
 
     /// Starts looking for a path to `peer`. The returned watch always holds the
@@ -247,7 +286,7 @@ impl Endpoint {
     }
 
     /// Suggests a fixed address where `peer` might be reachable. Not needed for
-    /// addresses the peer can discover itself; it sends those. Ignored if the
+    /// addresses the peer can discover itself; it sends those. Not used while the
     /// address is in [`EndpointConfig::exclude`].
     pub async fn add_candidate(&self, peer: PeerId, address: SocketAddr) -> Result<(), SendError> {
         self.command(Command::AddCandidate(peer, address)).await
@@ -304,6 +343,8 @@ struct StunClient {
 
 struct Peer {
     machine: PathMachine,
+    /// From [`Endpoint::add_candidate`], kept because they may be excluded only for now.
+    fixed: Vec<SocketAddr>,
     status: watch::Sender<PathStatus>,
     membership: Membership,
 }
@@ -432,6 +473,7 @@ impl Driver {
                 machine.set_own_addresses(&self.offered_addresses.borrow(), now);
                 let peer = Peer {
                     machine,
+                    fixed: Vec::new(),
                     status,
                     membership: Membership::default(),
                 };
@@ -442,11 +484,24 @@ impl Driver {
                 let _ = done.send(());
             }
             Command::AddCandidate(id, address) => {
-                if let Some(peer) = self.peers.get_mut(&id)
-                    && !self.rules.excludes(address.ip())
-                {
-                    peer.machine.add_candidate(address, now);
+                if let Some(peer) = self.peers.get_mut(&id) {
+                    peer.fixed.push(address);
+                    if !self.rules.excludes(address.ip()) {
+                        peer.machine.add_candidate(address, now);
+                    }
                 }
+            }
+            Command::Exclude(exclude, done) => {
+                self.rules.exclude = exclude;
+                let usable = |address: SocketAddr| !self.rules.excludes(address.ip());
+                for peer in self.peers.values_mut() {
+                    peer.machine.retain_addresses(usable);
+                    for &address in peer.fixed.iter().filter(|&&address| usable(address)) {
+                        peer.machine.add_candidate(address, now);
+                    }
+                }
+                self.update_offer();
+                let _ = done.send(());
             }
             Command::Send(id, payload) => {
                 if let Some(route) = self.peers.get(&id).map(|peer| peer.machine.route())

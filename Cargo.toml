@@ -1,12 +1,14 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/tls",
     "crates/tunnel",
     "crates/connectivity",
     "crates/ipam",
     "crates/policy",
     "crates/engine",
     "crates/telemetry",
+    "crates/gateway",
     "apps/relay",
     "apps/agent",
     "apps/cli",

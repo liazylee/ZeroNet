@@ -21,7 +21,7 @@ use meshnet_agent::{
     status::{Publisher, Sources},
 };
 use meshnet_connectivity::{Endpoint, EndpointConfig, PathConfig};
-use meshnet_engine::Engine;
+use meshnet_engine::{Config, Engine};
 use meshnet_telemetry::{Clash, Document, Overlap, Path, Session, Status};
 use tokio::{
     sync::{Mutex, mpsc, oneshot, watch as latest},
@@ -99,6 +99,7 @@ impl Ready {
         let (incoming, from_agent) = mpsc::channel(room);
         let (reloads, reload_queue) = mpsc::channel(1);
         let (stop, stopped) = oneshot::channel::<()>();
+        let (tell, new_configs) = std::sync::mpsc::channel();
         let (say, lines) = mpsc::unbounded_channel();
         let address = endpoint.local_address();
         let card = Arc::new(FakeCard {
@@ -119,6 +120,7 @@ impl Ready {
             first_peers,
             endpoint,
             reloads: reload_queue,
+            config_changed: Box::new(move |config| drop(tell.send(config.clone()))),
             status: publisher,
         };
         let task = tokio::spawn(run(parts, move |line| drop(say.send(line)), async move {
@@ -130,6 +132,7 @@ impl Ready {
             to_agent,
             from_agent,
             reloads,
+            new_configs,
             lines,
             stop,
             task,
@@ -146,6 +149,8 @@ struct Running {
     to_agent: mpsc::Sender<Vec<u8>>,
     from_agent: mpsc::Receiver<Vec<u8>>,
     reloads: mpsc::Sender<Reload>,
+    /// What the part that installs routes hears.
+    new_configs: std::sync::mpsc::Receiver<Config>,
     lines: mpsc::UnboundedReceiver<String>,
     stop: oneshot::Sender<()>,
     task: JoinHandle<(Totals, Result<(), Failure>)>,
@@ -378,6 +383,51 @@ async fn an_edited_file_takes_access_away_and_a_broken_one_changes_nothing() {
     fs::remove_file(&file).unwrap();
     assert_eq!(b.stop().await.engine.incoming.denied.service_not_allowed, 1);
     a.stop().await;
+}
+
+/// The test plays a machine on the LAN behind b, and b's system that forwards to it.
+#[tokio::test]
+async fn a_machine_behind_a_gateway_can_be_reached_from_one_moment_to_the_next() {
+    let (a, b) = (Ready::new("a", 1).await, Ready::new("b", 2).await);
+    let ad = a.device.clone();
+    let (a_known, b_known) = (a.known(), b.known());
+    let b_known_as_gateway = (b_known.0.publishing(&["192.168.10.0/24"]), b_known.1);
+    let camera = Device {
+        ip: "192.168.10.50".parse().unwrap(),
+        ..b.device.clone()
+    };
+    let rules = [("a", "b", "ping"), ("a", "192.168.10.50", "tcp/80")];
+    let before = config(&ad, &[&b_known], &rules[..1]);
+    let after = config(&ad, &[&b_known_as_gateway], &rules);
+    let b_config = config(&b_known_as_gateway.0, &[&a_known], &rules);
+    let (mut a, mut b) = (a.start(&before), b.start(&b_config));
+    a.says("b: encrypted session ready").await;
+
+    a.send(&tcp(&ad, &camera, 80)).await;
+    settle().await;
+    assert!(a.new_configs.try_recv().is_err());
+    a.reloads.send(Ok(after.parse().unwrap())).await.unwrap();
+    a.says("config reloaded: peer b changed, 1 rule added")
+        .await;
+    assert_eq!(a.new_configs.try_recv().unwrap(), after.parse().unwrap());
+    // Without another "session ready": the one they had goes on.
+    a.send(&tcp(&ad, &camera, 80)).await;
+    assert_eq!(b.next().await, tcp(&ad, &camera, 80));
+    b.send(&ip_packet(6, &camera, &ad, &answer_from_port_80()))
+        .await;
+    assert_eq!(
+        a.next().await,
+        ip_packet(6, &camera, &ad, &answer_from_port_80())
+    );
+    let totals = a.stop().await;
+    assert_eq!(totals.engine.outgoing.wrong_destination, 1, "too early");
+    b.stop().await;
+}
+
+fn answer_from_port_80() -> [u8; 20] {
+    let mut body = [0; 20];
+    body[..4].copy_from_slice(&[0, 80, 200, 1]);
+    body
 }
 
 #[tokio::test]

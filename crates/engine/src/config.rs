@@ -10,11 +10,13 @@ use std::{
     str::FromStr,
 };
 
-use meshnet_connectivity::PeerId;
-use meshnet_policy::{DeviceId, Prefix, PrefixError, Service, ServiceError};
+use meshnet_connectivity::{ClientTls, PeerId};
+use meshnet_policy::{Destination, DeviceId, Prefix, PrefixError, Service, ServiceError};
 use meshnet_tunnel::PublicKey;
 use serde::Deserialize;
 use thiserror::Error;
+
+use crate::publish::Published;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -33,6 +35,8 @@ pub struct Device {
     pub network: Prefix,
     pub tunnel_key_file: PathBuf,
     pub path_key_file: PathBuf,
+    /// Networks of real machines that this device leads others to. It is their gateway.
+    pub publishes: Vec<Prefix>,
 }
 
 /// For the program around the engine; the engine itself never connects to anything.
@@ -47,12 +51,13 @@ pub struct Connection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawRelay")]
 pub struct Relay {
     /// `host:port`
     pub address: String,
     /// The name the relay knows itself by.
     pub name: String,
+    pub tls: ClientTls,
 }
 
 /// One other device. These fields together are its identity.
@@ -64,13 +69,15 @@ pub struct Peer {
     pub path_id: PeerId,
     pub address: Ipv4Addr,
     pub static_addresses: Vec<SocketAddr>,
+    /// Networks of real machines that are reached through this device.
+    pub publishes: Vec<Prefix>,
 }
 
 /// `source` may use `service` on `destination`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuleEntry {
     pub source: DeviceId,
-    pub destination: DeviceId,
+    pub destination: Destination,
     pub service: Service,
 }
 
@@ -98,9 +105,12 @@ pub enum Entry {
 pub enum Problem {
     #[error("the name is empty")]
     EmptyName,
+    /// Or a rule could mean the device or the machine.
+    #[error("a name must not look like an address")]
+    NameIsAddress,
     #[error("{0}")]
     Network(PrefixError),
-    #[error("address must be one IPv4 address; subnets behind a gateway are not supported yet")]
+    #[error("address must be one IPv4 address; a network behind this device goes into publishes")]
     MalformedAddress,
     #[error("{address} is outside the network {network}")]
     OutsideNetwork { address: Ipv4Addr, network: Prefix },
@@ -119,12 +129,30 @@ pub enum Problem {
     UnusableAddress(SocketAddr),
     #[error("{0} lies inside the virtual network, so it cannot be the way to reach it")]
     InsideTunnel(SocketAddr),
+    #[error("publishes must be a list of networks, for example [\"192.168.10.0/24\"]")]
+    MalformedPublishes,
+    #[error("{0} is not a network of real machines, so it cannot be published")]
+    NotALan(Prefix),
+    #[error("{prefix} overlaps the virtual network {network}, so it cannot be published")]
+    PublishesVirtualNetwork { prefix: Prefix, network: Prefix },
+    #[error("{prefix} overlaps {other}, which {by} publishes")]
+    PublishedTwice {
+        prefix: Prefix,
+        other: Prefix,
+        by: Entry,
+    },
+    #[error(
+        "{address} lies inside {prefix}, which is reached through the tunnel, so it cannot be the way to build the tunnel"
+    )]
+    BehindGateway { address: SocketAddr, prefix: Prefix },
     #[error("the relay address must look like host:port, for example 203.0.113.1:8080")]
     MalformedRelay,
     #[error("no device is named {0:?}")]
     UnknownDevice(String),
-    #[error("{0:?} is not a device name; subnets behind a gateway are not supported yet")]
-    SubnetInRule(String),
+    #[error("{0:?} cannot be a source: only a device can prove who it is")]
+    AddressAsSource(String),
+    #[error("{0} is neither a device nor inside a network that a device publishes")]
+    NotPublished(Prefix),
     #[error("source and destination are the same device")]
     SourceIsDestination,
     #[error("{0}")]
@@ -155,6 +183,33 @@ struct RawDevice {
     network: String,
     tunnel_key_file: PathBuf,
     path_key_file: PathBuf,
+    #[serde(default)]
+    publishes: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRelay {
+    address: String,
+    name: String,
+    tls: Option<ClientTls>,
+}
+
+impl TryFrom<RawRelay> for Relay {
+    type Error = &'static str;
+
+    /// Going without TLS must be written down. It never follows from saying nothing.
+    fn try_from(raw: RawRelay) -> Result<Self, Self::Error> {
+        Ok(Self {
+            address: raw.address,
+            name: raw.name,
+            tls: raw.tls.ok_or(
+                "the relay needs a `tls` entry. Copy it from the line that the relay prints when it \
+                 starts: tls = [\"sha256:...\"]. Or write tls = \"public-ca\" if it has a \
+                 certificate from a public authority, or tls = \"none\" to go without protection",
+            )?,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -167,6 +222,8 @@ struct RawPeer {
     address: String,
     #[serde(default)]
     static_addresses: Vec<SocketAddr>,
+    #[serde(default)]
+    publishes: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -203,7 +260,9 @@ impl FromStr for Config {
             .network
             .parse()
             .map_err(|error| own.error(Problem::Network(error)))?;
+        let mut published = Published::new(network);
         let device = Device {
+            publishes: published.add(DeviceId(raw.device.id), raw.device.publishes, &own)?,
             address: member_address(&raw.device.address, network, &own)?,
             name: raw.device.name,
             id: DeviceId(raw.device.id),
@@ -217,9 +276,7 @@ impl FromStr for Config {
         let mut addresses = Unique::new("virtual address");
         let mut tunnel_keys = Unique::new("tunnel key");
         let mut path_ids = Unique::new("path id");
-        if device.name.is_empty() {
-            return Err(own.error(Problem::EmptyName));
-        }
+        check_name(&device.name, &own)?;
         names.claim(device.name.clone(), &own)?;
         ids.claim(device.id, &own)?;
         addresses.claim(device.address, &own)?;
@@ -228,9 +285,7 @@ impl FromStr for Config {
         let mut peers = Vec::with_capacity(raw.peers.len());
         for raw in raw.peers {
             let entry = Entry::Peer(raw.name.clone());
-            if raw.name.is_empty() {
-                return Err(entry.error(Problem::EmptyName));
-            }
+            check_name(&raw.name, &entry)?;
             let peer = Peer {
                 id: DeviceId(raw.id),
                 tunnel_key: raw
@@ -243,6 +298,7 @@ impl FromStr for Config {
                     .map_err(|_| entry.error(Problem::MalformedPathId))?,
                 address: member_address(&raw.address, network, &entry)?,
                 static_addresses: raw.static_addresses,
+                publishes: published.add(DeviceId(raw.id), raw.publishes, &entry)?,
                 name: raw.name,
             };
             names.claim(peer.name.clone(), &entry)?;
@@ -262,24 +318,52 @@ impl FromStr for Config {
         if let Some(relay) = &raw.connection.relay {
             check_relay_address(&relay.address, network)?;
         }
+        let relay = raw.connection.relay.as_ref();
+        let servers = relay.and_then(|relay| relay.address.parse().ok());
+        for address in servers.into_iter().chain(raw.connection.stun_server) {
+            published.check_outer_address(device.id, address, &Entry::Connection)?;
+        }
+        for peer in &peers {
+            for &address in &peer.static_addresses {
+                published.check_outer_address(
+                    device.id,
+                    address,
+                    &Entry::Peer(peer.name.clone()),
+                )?;
+            }
+        }
 
         let mut rules: Vec<RuleEntry> = Vec::with_capacity(raw.rules.len());
         for (index, raw) in raw.rules.into_iter().enumerate() {
             let entry = Entry::Rule(index + 1);
-            let find = |name: String| match devices.get(&name) {
-                Some(&id) => Ok(id),
-                None if looks_like_address(&name) => Err(entry.error(Problem::SubnetInRule(name))),
-                None => Err(entry.error(Problem::UnknownDevice(name))),
+            let source = match devices.get(&raw.source) {
+                Some(&id) => id,
+                None if looks_like_address(&raw.source) => {
+                    return Err(entry.error(Problem::AddressAsSource(raw.source)));
+                }
+                None => return Err(entry.error(Problem::UnknownDevice(raw.source))),
+            };
+            let destination = match devices.get(&raw.destination) {
+                Some(&id) => Destination::Device(id),
+                None if looks_like_address(&raw.destination) => {
+                    let prefix = one_address_or_block(&raw.destination)
+                        .map_err(|error| entry.error(Problem::Network(error)))?;
+                    let gateway = published
+                        .gateway_to(prefix)
+                        .ok_or_else(|| entry.error(Problem::NotPublished(prefix)))?;
+                    Destination::Subnet { gateway, prefix }
+                }
+                None => return Err(entry.error(Problem::UnknownDevice(raw.destination))),
             };
             let rule = RuleEntry {
-                source: find(raw.source)?,
-                destination: find(raw.destination)?,
+                source,
+                destination,
                 service: raw
                     .service
                     .parse()
                     .map_err(|error| entry.error(Problem::Service(error)))?,
             };
-            if rule.source == rule.destination {
+            if rule.source == rule.destination.device() {
                 return Err(entry.error(Problem::SourceIsDestination));
             }
             if let Some(earlier) = rules.iter().position(|other| *other == rule) {
@@ -411,9 +495,28 @@ fn check_relay_address(address: &str, network: Prefix) -> Result<(), ConfigError
     }
 }
 
+fn check_name(name: &str, entry: &Entry) -> Result<(), ConfigError> {
+    if name.is_empty() {
+        Err(entry.error(Problem::EmptyName))
+    } else if looks_like_address(name) {
+        Err(entry.error(Problem::NameIsAddress))
+    } else {
+        Ok(())
+    }
+}
+
 fn looks_like_address(name: &str) -> bool {
     let address = name.split_once('/').map_or(name, |(address, _)| address);
     address.parse::<IpAddr>().is_ok()
+}
+
+/// `192.168.10.50` is one machine, `192.168.10.0/24` a network.
+fn one_address_or_block(text: &str) -> Result<Prefix, PrefixError> {
+    if text.contains('/') {
+        text.parse()
+    } else {
+        format!("{text}/32").parse()
+    }
 }
 
 /// `toml`'s own message quotes the offending line, which could hold a misplaced secret.

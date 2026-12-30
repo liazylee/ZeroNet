@@ -36,6 +36,7 @@ use tokio::{
 use crate::{
     card::Card,
     config_file::Reload,
+    relay_log::RelayLog,
     report::{Losses, Totals},
     status::{Publisher, Seen},
 };
@@ -50,8 +51,6 @@ const REPORT_EVERY: Duration = Duration::from_secs(10);
 const REPORT_SELDOM: Duration = Duration::from_secs(10 * 60);
 /// A path that comes and goes may not cause a handshake each time.
 const RESTORE_GAP: Duration = Duration::from_secs(5);
-/// After this long without the relay, say so.
-const RELAY_PATIENCE: Duration = Duration::from_secs(10);
 
 /// Everything the loop works with. Dropping these undoes them.
 pub struct Parts<C> {
@@ -61,6 +60,8 @@ pub struct Parts<C> {
     pub first_peers: PeerChanges,
     pub endpoint: Endpoint,
     pub reloads: mpsc::Receiver<Reload>,
+    /// Hears each new config, once it is in force. Must not wait for anything.
+    pub config_changed: Box<dyn Fn(&Config) + Send>,
     pub status: Publisher,
 }
 
@@ -82,8 +83,8 @@ impl fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
-/// Runs until `stop` completes or something breaks. When this returns, the card
-/// and the network connection are gone. `say` gets short lines for people.
+/// Runs until `stop` completes or something breaks. When this returns, it has let
+/// go of the card and the network connection. `say` gets short lines for people.
 pub async fn run<C: Card>(
     parts: Parts<C>,
     say: impl Fn(String),
@@ -95,6 +96,7 @@ pub async fn run<C: Card>(
         first_peers,
         endpoint,
         mut reloads,
+        config_changed,
         status,
     } = parts;
     let (queue, mut from_card) = mpsc::channel(CARD_QUEUE);
@@ -105,12 +107,13 @@ pub async fn run<C: Card>(
         engine,
         endpoint,
         peers: HashMap::new(),
-        relay: RelayView::new(),
+        relay: RelayLog::new(Instant::now()),
         losses: Losses::default(),
         queue_full,
         reported: Totals::default(),
         next_report: Instant::now() + REPORT_EVERY,
         report_wait: REPORT_EVERY,
+        config_changed,
         status,
         say,
     };
@@ -171,7 +174,7 @@ struct Agent<C, S> {
     engine: Engine,
     endpoint: Endpoint,
     peers: HashMap<PeerId, PeerView>,
-    relay: RelayView,
+    relay: RelayLog,
     losses: Losses,
     /// Counted by the reader task.
     queue_full: Arc<AtomicU64>,
@@ -179,6 +182,7 @@ struct Agent<C, S> {
     reported: Totals,
     next_report: Instant,
     report_wait: Duration,
+    config_changed: Box<dyn Fn(&Config) + Send>,
     status: Publisher,
     say: S,
 }
@@ -192,22 +196,6 @@ struct PeerView {
     restored: bool,
     tell_engine_after: Instant,
     had_session: bool,
-}
-
-struct RelayView {
-    connected: bool,
-    since: Instant,
-    warned: bool,
-}
-
-impl RelayView {
-    fn new() -> Self {
-        Self {
-            connected: false,
-            since: Instant::now(),
-            warned: false,
-        }
-    }
 }
 
 impl<C: Card, S: Fn(String)> Agent<C, S> {
@@ -293,28 +281,13 @@ impl<C: Card, S: Fn(String)> Agent<C, S> {
         let Some(peer) = self.peers.values().next() else {
             return; // The path finder only tells us about the relay through a peer.
         };
+        let Some(relay) = &self.engine.config().connection().relay else {
+            return;
+        };
         let connected = peer.status.borrow().relay_connected;
-        if connected != self.relay.connected {
-            self.relay = RelayView {
-                connected,
-                ..RelayView::new()
-            };
-            let state = if connected {
-                "connected"
-            } else {
-                "connection lost, trying again"
-            };
-            (self.say)(format!("relay: {state}"));
-        } else if let Some(relay) = &self.engine.config().connection().relay
-            && !connected
-            && !self.relay.warned
-            && now - self.relay.since >= RELAY_PATIENCE
-        {
-            self.relay.warned = true;
-            (self.say)(format!(
-                "relay: still not connected to {}. Is it running, is its name {:?}, and does it allow this device?",
-                relay.address, relay.name
-            ));
+        let problem = self.endpoint.relay_problem();
+        if let Some(line) = self.relay.look(now, &relay.address, connected, problem) {
+            (self.say)(format!("relay: {line}"));
         }
     }
 
@@ -345,8 +318,8 @@ impl<C: Card, S: Fn(String)> Agent<C, S> {
         });
         let seen = Seen {
             config,
-            relay_connected: (!self.peers.is_empty()).then_some(self.relay.connected),
-            relay_since: self.relay.since,
+            relay_connected: (!self.peers.is_empty()).then_some(self.relay.connected()),
+            relay_since: self.relay.since(),
             totals: self.totals(),
             peers: peers.collect(),
         };
@@ -377,6 +350,7 @@ impl<C: Card, S: Fn(String)> Agent<C, S> {
             Ok(changes) => {
                 // From here on, the new rules are in force.
                 (self.say)(difference(&old, self.engine.config()));
+                (self.config_changed)(self.engine.config());
                 self.change_peers(changes).await
             }
             Err(why) => {
@@ -454,6 +428,9 @@ fn describe(name: &str, status: &PathStatus, usable: Option<Route>) -> String {
 fn difference(old: &Config, new: &Config) -> String {
     let find = |config: &Config, id: DeviceId| config.peers().iter().find(|p| p.id == id).cloned();
     let mut parts = Vec::new();
+    if old.device().publishes != new.device().publishes {
+        parts.push("what this device publishes changed".into());
+    }
     for peer in old.peers() {
         match find(new, peer.id) {
             None => parts.push(format!("peer {} removed", peer.name)),

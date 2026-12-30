@@ -17,10 +17,12 @@ mod relay_client;
 pub mod relay_protocol;
 pub mod stun;
 
-pub use endpoint::{Dropped, Endpoint, EndpointConfig, Received, RelayConfig, SendError};
+pub use endpoint::{Dropped, Endpoint, EndpointConfig, Excluder, Received, RelayConfig, SendError};
 pub use identity::{Identity, PeerId};
+pub use meshnet_tls::{ClientTls, ConnectError, Fingerprint};
 pub use path::{PathConfig, PathStatus, Reason, Route};
 pub use probe::ProbeKey;
+pub use relay_client::RelayProblem;
 
 /// The system's secure random generator. Without one nothing here is safe, so
 /// its absence is fatal.

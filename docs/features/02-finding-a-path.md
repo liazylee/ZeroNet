@@ -60,7 +60,7 @@ A bad peer could still list other people's addresses, to make *us* bother them. 
 - A list holds at most 8 addresses, and only counts if it came over the relay.
 - A peer may bring up 16 new addresses at once, and after that one every 5 seconds. The rest wait for a later repetition.
 - Addresses that cannot be one device on a network are skipped: port 0, `0.x.x.x`, multicast and broadcast (one packet to many devices), and link-local (`169.254.x.x`, only valid on one cable). So is loopback (`127.x.x.x`, "this same computer"), or a peer could aim us at our own programs. The same rules apply to what we send.
-- The program can **exclude** address ranges. It must exclude the VPN's own: if a device tried to reach its peer at a VPN address, the tunnel would run inside itself.
+- The program can **exclude** address ranges. It must exclude the VPN's own: if a device tried to reach its peer at a VPN address, the tunnel would run inside itself. The same goes for networks behind a [gateway](07-subnet-gateway.md). Those come and go, so the list can change while running. A path that leads to a newly excluded address moves to the relay at once.
 
 ### When does it change its mind?
 
@@ -97,12 +97,13 @@ The router's note belongs to one port. If STUN used a different port from the da
 
 ### The relay
 
-A WebSocket connection: ordinary web traffic, which strict networks tend to let through. To log in, the relay sends a random number and the device signs it, together with the relay's name, with its **Ed25519** key. The public half of that key *is* the device's identity. After that, a device only says who a packet is *for*; the relay itself writes who it is *from*. It forwards only between pairs on its list. Each device has a queue of 128 packets, and when that is full new ones are thrown away, so one slow device cannot hold up the rest.
+A WebSocket connection inside [TLS](08-relay-tls.md), like any web page, which strict networks tend to let through. TLS keeps others from listening, and proves to the device that this is its own relay. To log in, the relay sends a random number and the device signs it, together with the relay's name, with its **Ed25519** key. The public half of that key *is* the device's identity. After that, a device only says who a packet is *for*; the relay itself writes who it is *from*. It forwards only between pairs on its list. Each device has a queue of 128 packets, and when that is full new ones are thrown away, so one slow device cannot hold up the rest.
 
 ## What did we choose, and what did we reject?
 
 Our own small STUN client, path logic and relay, instead of a complete ICE library, TURN or iroh. See [decision 0002](../../records/decisions/0002-path-finding-and-relay.md). Choices made while building:
 
+- **Numbers against recordings, taken from the clock.** Each ping has a higher number than the last, so a recorded one is recognised. After a restart the numbers begin at the time of day, which is higher than all before, unless the clock was set back. Then peers took *everything* the device sent for recordings, and that did not end by itself. So each answer now also says which number its sender has reached. An answer to our own random question cannot be a recording. If it says that the peer is far behind what we remember, the peer has restarted, and we count from there. For that, two devices that refuse each other must still talk: a ping that looks recorded is answered too, once a second at most and only to an address we know.
 - **HMAC for probes, not encryption.** Simple, with no "never reuse this number" rule to get wrong. The price: someone watching the wire can read the device ids in probes.
 - **Path logic without network or clock.** It is given packets and the time, and returns packets to send. Ten minutes of bad network is tested in milliseconds.
 - **Addresses go over the relay, not through a server that stores them.** The relay is there anyway, and it cannot change a list without breaking the tag.
@@ -213,7 +214,7 @@ cargo test -p meshnet-connectivity -p meshnet-relay
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-connectivity /root/.cargo/bin/cargo test -p meshnet-connectivity -p meshnet-relay
 ```
 
-Expect 44 passes on each: 15 for formats and signatures, 19 for path logic, 10 for the relay and the whole thing together.
+Expect 61 passes on each: 15 for formats and signatures, 24 for path logic, 10 for the relay and the whole thing together, 12 for its [TLS](08-relay-tls.md).
 
 ### Two traps we fell into
 
@@ -230,6 +231,8 @@ Expect 44 passes on each: 15 for formats and signatures, 19 for path logic, 10 f
 | Forged, altered, replayed, late and misdirected probes never move the path | Tests, Windows and Linux |
 | Forged, replayed, oversized, malformed and misdirected address lists change nothing; a genuine list alone never moves the path | Tests, Windows and Linux |
 | A lost list is made good by the next one; a changed address reaches the peer and the path follows | Simulated network and clock, Windows and Linux |
+| A device that restarts with an earlier clock finds its path again, directly and by way of the relay | Same; before the repair this failed. In the Linux lab, whose clock jumps by itself: 10 of 771 test runs failed before, none of 771 after |
+| Wrong clocks on both sides, moves, packet loss and an attacker who plays everything he recorded: the direct path is back within 23 s after the trouble ends, and never led to a wrong address | 1,600 random runs with a simulated network and clock |
 | A peer listing 960 different addresses in 10 minutes made us probe 135 of them, 1,350 small packets in all | Same |
 | A removed peer is neither heard nor probed, including packets already waiting | Test over local connections, Windows and Linux |
 | No flapping: a path going 4 s up, 4 s down for 10 minutes caused 2 switches; 5% random loss for 10 minutes caused none after the first | Simulated network and clock, Windows and Linux |
@@ -246,7 +249,7 @@ Expect 44 passes on each: 15 for formats and signatures, 19 for path logic, 10 f
 
 **Known limits:**
 
-- **The relay has no TLS.** Data is protected by the tunnel, but an observer sees which devices talk, and someone in the middle could take over a connection after login. Do not put it on the internet like this.
+- **Probes carry the sender's id in readable form.** [TLS](08-relay-tls.md) hides who talks to whom on the way to the relay. The probes on the direct path do not.
 - **The probe key must be supplied by the caller**, one secret per pair. [Decision 0004](../../records/decisions/0004-device-identity.md) says how: derive it from both devices' tunnel keys.
 - **The relay can read address lists**, though not change them. Whoever runs it learns your local addresses as well as your public one.
 - **Only one local address is found**, that of the network card leading to the STUN server or relay. A second card, or a card used only for the local network, is missed. With another VPN active, the answer may be that VPN's address.
@@ -259,7 +262,7 @@ Expect 44 passes on each: 15 for formats and signatures, 19 for path logic, 10 f
 - If the relay connection dies silently, we may need up to 30 seconds to notice.
 - Probing costs each side roughly 470 bytes per second per direct peer, about 40 MB a day. Too much for phones or large networks.
 - IPv6 paths are untested.
-- If a device restarts with its clock set back, peers ignore its pings as "recorded" until the clock catches up. It then stays on the relay.
+- After a device restarted with its clock set back, someone who recorded its earlier pings can play them once more. That can push the path back to the relay for some seconds, not move it anywhere else. If the clocks of *both* devices were set back, the [tunnel](04-engine.md#a-clock-that-was-set-back) has a harder time.
 
 ## Where is the code?
 

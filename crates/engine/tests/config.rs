@@ -5,6 +5,7 @@ mod common;
 use std::time::Instant;
 
 use common::Device;
+use meshnet_connectivity::{ClientTls, Fingerprint};
 use meshnet_engine::{Config, ConfigError, Engine, KeyFileError};
 
 fn refusal(text: &str) -> String {
@@ -21,7 +22,11 @@ fn the_annotated_example_is_valid() {
         "relay.example"
     );
     assert_eq!(config.peers()[0].static_addresses.len(), 1);
-    assert_eq!(config.rules().len(), 2);
+    assert_eq!(
+        config.peers()[1].publishes,
+        ["192.168.10.0/24".parse().unwrap()]
+    );
+    assert_eq!(config.rules().len(), 3);
 }
 
 #[test]
@@ -39,7 +44,6 @@ fn errors_name_the_entry() {
     let b_key = b.tunnel.public_key().to_string();
     let (a_path, b_path) = (a.path_id().to_string(), b.path_id().to_string());
     let reserved = "is reserved: the first and last address and the gateway cannot be used";
-    let subnets = "subnets behind a gateway are not supported yet";
     let cases = [
         ("name = \"b\"", "name = \"a\"", r#"peer "a": the name is already used by peer "a""#.into()),
         ("name = \"b\"", "name = \"\"", r#"peer "": the name is empty"#.into()),
@@ -53,17 +57,17 @@ fn errors_name_the_entry() {
         ("10.77.0.13", "10.77.0.0", format!(r#"peer "b": 10.77.0.0 {reserved}"#)),
         ("10.77.0.13", "10.77.0.1", format!(r#"peer "b": 10.77.0.1 {reserved}"#)),
         ("10.77.0.11", "10.77.0.255", format!("this device: 10.77.0.255 {reserved}")),
-        ("10.77.0.13\"", "10.77.0.13/32\"", format!(r#"peer "b": address must be one IPv4 address; {subnets}"#)),
+        ("10.77.0.13\"", "10.77.0.13/32\"", r#"peer "b": address must be one IPv4 address; a network behind this device goes into publishes"#.into()),
         ("10.77.0.0/24", "0.0.0.0/0", "this device: 0.0.0.0/0 is broader than /8, the largest private network".into()),
         (&b_key, "AAAA", r#"peer "b": tunnel_key must be 32 bytes in base64"#.into()),
         (&b_path, "abcd", r#"peer "b": path_id must be 64 hexadecimal digits"#.into()),
         ("destination = \"b\"", "destination = \"c\"", r#"rule 2: no device is named "c""#.into()),
-        ("destination = \"b\"", "destination = \"192.168.1.0/24\"", format!(r#"rule 2: "192.168.1.0/24" is not a device name; {subnets}"#)),
+        ("destination = \"b\"", "destination = \"192.168.1.0/24\"", "rule 2: 192.168.1.0/24 is neither a device nor inside a network that a device publishes".into()),
         ("destination = \"b\"", "destination = \"me\"", "rule 2: source and destination are the same device".into()),
         ("tcp/443", "tcp/0", "rule 2: port 0 does not exist".into()),
         ("tcp/443", "ping/443", "rule 2: ping has no ports".into()),
         ("destination = \"b\"\nservice = \"tcp/443\"", "destination = \"a\"\nservice = \"ping\"", "rule 2: says the same as rule 1".into()),
-        ("id = 3", "id = 3\nsubnets = []", "line 17: unknown field `subnets`, expected one of `name`, `id`, `tunnel_key`, `path_id`, `address`, `static_addresses`".into()),
+        ("id = 3", "id = 3\nsubnets = []", "line 17: unknown field `subnets`, expected one of `name`, `id`, `tunnel_key`, `path_id`, `address`, `static_addresses`, `publishes`".into()),
         ("10.77.0.13\"", "10.77.0.13\"\nstatic_addresses = [\"10.77.0.12:1\"]", r#"peer "b": 10.77.0.12:1 lies inside the virtual network, so it cannot be the way to reach it"#.into()),
         ("10.77.0.13\"", "10.77.0.13\"\nstatic_addresses = [\"192.0.2.1:0\"]", r#"peer "b": nothing can be sent to 192.0.2.1:0"#.into()),
     ];
@@ -79,7 +83,9 @@ fn errors_name_the_entry() {
 fn a_relay_address_that_cannot_work_is_an_error() {
     let me = Device::new("me", 1).config_text(&[], &[]);
     let with_relay = |address: &str| {
-        format!("{me}[connection]\nrelay = {{ address = \"{address}\", name = \"r\" }}\n")
+        format!(
+            "{me}[connection]\nrelay = {{ address = \"{address}\", name = \"r\", tls = \"none\" }}\n"
+        )
     };
     for good in ["203.0.113.1:8080", "relay.example:8080", "[2001:db8::1]:1"] {
         with_relay(good).parse::<Config>().unwrap();
@@ -102,6 +108,48 @@ fn a_relay_address_that_cannot_work_is_an_error() {
     ] {
         assert_eq!(refusal(&with_relay(bad)), expected);
     }
+}
+
+/// Going without TLS must be somebody's decision. It never follows from a gap or a
+/// typing mistake.
+#[test]
+fn the_config_must_say_how_the_relay_is_protected() {
+    let me = Device::new("me", 1).config_text(&[], &[]);
+    let read = |tls: &str| {
+        format!("{me}[connection]\nrelay = {{ address = \"192.0.2.1:1\", name = \"r\"{tls} }}\n")
+            .parse::<Config>()
+            .map(|config| config.connection().relay.clone().unwrap().tls)
+            .map_err(|error| error.to_string())
+    };
+    let pin = Fingerprint::of(b"a certificate");
+    assert_eq!(
+        read(&format!(", tls = [\"{pin}\"]")),
+        Ok(ClientTls::Pinned(vec![pin]))
+    );
+    assert_eq!(read(", tls = \"none\""), Ok(ClientTls::None));
+    assert_eq!(read(", tls = \"public-ca\""), Ok(ClientTls::PublicCa));
+
+    let missing = read("").unwrap_err();
+    assert!(
+        missing.starts_with("line 9: the relay needs a `tls` entry"),
+        "{missing}"
+    );
+    assert!(missing.contains("tls = [\"sha256:...\"]"), "{missing}");
+    assert_eq!(
+        read(&format!(", tls = \"{pin}\"")),
+        Err(
+            "line 9: invalid value, expected [\"sha256:...\"] with the fingerprint that the \
+             server prints, \"public-ca\", or \"none\""
+                .into()
+        )
+    );
+    assert_eq!(
+        read(", tls = [\"sha256:12\"]"),
+        Err(
+            "line 9: a certificate's fingerprint is \"sha256:\" followed by 64 hexadecimal digits"
+                .into()
+        )
+    );
 }
 
 #[test]

@@ -15,6 +15,8 @@ pub struct KeyParseError;
 pub enum AddPeerError {
     #[error("peer {0} is already configured")]
     DuplicatePeer(PublicKey),
+    #[error("peer {0} is not configured")]
+    UnknownPeer(PublicKey),
     #[error("{prefix} already belongs to peer {owner}")]
     PrefixInUse { prefix: IpNet, owner: PublicKey },
 }
@@ -44,6 +46,10 @@ pub enum ReceiveError {
     Authentication,
     #[error("replayed, or too old to tell")]
     Replay,
+    /// Genuine, but older than the last one. A recording, or the peer restarted with an
+    /// earlier clock. [`Tunnel::call_back`](crate::Tunnel::call_back) finds out which.
+    #[error("handshake from peer {0} that is older than its last one")]
+    OldHandshake(PublicKey),
     #[error("too many handshakes; ignored until load drops")]
     UnderLoad,
     #[error("peer {0} sent something that is not an IP packet")]

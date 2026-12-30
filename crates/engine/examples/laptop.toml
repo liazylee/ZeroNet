@@ -7,11 +7,13 @@ address = "10.77.0.2"                 # its address inside the virtual network
 network = "10.77.0.0/24"              # the whole virtual network
 tunnel_key_file = "tunnel.key"        # secret: proves who we are. Only the file's name goes here
 path_key_file = "path.key"            # secret: our postal address on the relay
+# publishes = ["192.168.20.0/24"]     # only on a gateway: the network beside it that others may reach
 
 [connection]                          # for the agent program; the engine ignores it
 listen = "0.0.0.0:41000"              # local UDP port
 stun_server = "203.0.113.1:3478"      # tells us what our public address is
-relay = { address = "203.0.113.1:8080", name = "relay.example" }
+# The relay itself prints this line when it starts. "tls" is how we recognise it.
+relay = { address = "203.0.113.1:8080", name = "relay.example", tls = ["sha256:80fdbee8fdaafb5ed877aeb72720910ce411e50d63af59e355f82a2b07492b20"] }
 
 [[peers]]                             # one block for each other device
 name = "server"
@@ -20,6 +22,14 @@ tunnel_key = "3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08="    # public half
 path_id = "8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394"
 address = "10.77.0.3"
 static_addresses = ["198.51.100.7:41000"]    # optional: where it can be reached directly
+
+[[peers]]
+name = "factory"
+id = 3
+tunnel_key = "ig3jfp4YI55lmQcOaaV+gBW2BPP2QrD4JHTlO5wD4Bk="
+path_id = "a8737430719bda5093126e25ca1b58ad3a1b975eeb3fed76c776ca45c8231963"
+address = "10.77.0.4"
+publishes = ["192.168.10.0/24"]       # it is the gateway to these machines. This alone permits nothing
 
 [[rules]]                             # anything not listed is forbidden
 source = "laptop"
@@ -30,3 +40,8 @@ service = "tcp/443"                   # also: "tcp/8000-8100", "udp/53", "tcp", 
 source = "laptop"
 destination = "server"
 service = "ping"
+
+[[rules]]
+source = "laptop"
+destination = "192.168.10.50"         # one machine behind the gateway, or a block: "192.168.10.0/28"
+service = "tcp/443"

@@ -130,6 +130,7 @@ make_internet() { # make_internet NAME
     for device in laptop server; do
         "$work/bin/meshnet-agent" keygen "$dir/$device" >"$dir/$device.public" 2>/dev/null
     done
+    "$work/bin/meshnet-relay" new-certificate "$dir/relay-tls" >"$dir/relay-tls.entry" 2>/dev/null
     write_config laptop 1 2
     write_config server 2 3
     peer server 2 3 >>"$dir/laptop/agent.toml"
@@ -150,7 +151,7 @@ path_key_file = "path.key"
 [connection]
 listen = "0.0.0.0:41000"
 stun_server = "10.1.0.1:3478"
-relay = { address = "10.1.0.1:8080", name = "lab-relay" }
+relay = { address = "10.1.0.1:8080", name = "lab-relay", $(cat "$dir/relay-tls.entry") }
 END
 }
 peer() {
@@ -163,9 +164,9 @@ rule() { # rule WHOSE_CONFIG SOURCE DESTINATION: may ping
 start_relay() {
     local pair
     pair=$(awk -F'"' '/path_id/ {print $2}' "$dir/laptop.public" "$dir/server.public" | paste -sd:)
-    in_ns net "$work/bin/meshnet-relay" --listen 0.0.0.0:8080 --stun 10.1.0.1:3478 --name lab-relay \
+    in_ns net "$work/bin/meshnet-relay" --tls "$dir/relay-tls" --stun 10.1.0.1:3478 --name lab-relay \
         --allow "$pair" >"$dir/relay.log" 2>&1 &
-    wait_for 5 '^relay' log relay
+    wait_for 5 '^relay = ' log relay
 }
 start_agent() { # start_agent NAME SOCKET
     in_ns "$1" "$work/bin/meshnet-agent" run "$dir/$1/agent.toml" --socket "$2" >"$dir/$1.log" 2>&1 &
