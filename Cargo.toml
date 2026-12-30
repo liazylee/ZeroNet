@@ -9,8 +9,11 @@ members = [
     "crates/engine",
     "crates/telemetry",
     "crates/gateway",
+    "crates/control-domain",
+    "crates/storage",
     "apps/relay",
     "apps/agent",
+    "apps/control",
     "apps/cli",
 ]
 

@@ -15,11 +15,12 @@ MeshNet aims to let remote computers reach each other as if they shared one priv
 | [Addresses and access rules](docs/features/03-addresses-and-access.md) | Virtual address assignment, route conflict detection, default-deny firewall | Library |
 | [Engine](docs/features/04-engine.md) | Joins identity, access rules and tunnel, so no packet skips a check | Library, tested in memory |
 | [Agent](docs/features/05-agent.md) | The program that runs on each device: virtual network card, engine and path finder together | Works in the Linux lab; on Windows only its in-memory tests have run |
+| [Control server](docs/features/06-control-server.md) | One place that knows who is in the network: approval, addresses, rules, signed snapshots, audit log | Works on Windows and Linux; the agent does not use it yet, and it has no TLS |
 | [TLS for the relay](docs/features/08-relay-tls.md) | Protects the connection to the relay; devices recognise their relay by its certificate's fingerprint | Works in tests on Windows and Linux, and in the Linux lab |
 | [Subnet gateway](docs/features/07-subnet-gateway.md) | Reaches one service on a machine that cannot run MeshNet, through a Linux computer beside it | Works in the Linux lab; on Windows only in-memory tests have run |
 | [Status and diagnosis](docs/features/09-status-and-diagnose.md) | `meshnet status`, `peers` and `diagnose` ask the running agent; it warns when another network uses the same addresses | Works in the Linux lab; on Windows tried only with test pipes |
 
-Planned: a control server, a web admin interface, and installers. macOS is a target platform, but nothing has been run on it yet.
+Planned: an agent that asks the control server instead of reading a file, a web admin interface, and installers. macOS is a target platform, but nothing has been run on it yet.
 
 ## How it fits together
 
@@ -79,10 +80,14 @@ These examples run in memory and change nothing on your system. The live demos, 
 | `crates/engine` | Applies identity and rules to every packet |
 | `crates/gateway` | Lets a Linux computer forward into its local network, and puts everything back |
 | `crates/telemetry` | What a running agent says about itself, and the local connection to ask it |
+| `crates/control-domain` | What the control server and a device say to each other, and how each checks it |
+| `crates/storage` | The control server's database |
 | `apps/relay` | Relay and STUN server |
 | `apps/agent` | The program that runs on each device |
 | `apps/cli` | The command `meshnet`, which asks the agent how things are |
-| `contracts/local-ipc` | The agent's answer, field by field, for other programs |
+| `apps/control` | Control server |
+| `contracts/` | The control server's interfaces and the agent's status, for other programs |
+| `db/migrations/` | The form of the control server's database, and the rules that always hold |
 | `docs/` | Feature guides and the original design |
 | `records/decisions/` | Options compared before building, and why one was chosen |
 

@@ -139,7 +139,7 @@ cargo test -p meshnet-ipam -p meshnet-policy
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-policy /root/.cargo/bin/cargo test -p meshnet-ipam -p meshnet-policy
 ```
 
-The first runs on Windows, the second in the [Linux lab](../README.md#the-test-lab). Each should report 28 passed tests: 7 + 6 for `ipam`, 10 + 5 for `policy`.
+The first runs on Windows, the second in the [Linux lab](../README.md#the-test-lab). Each should report 30 passed tests: 7 + 7 for `ipam`, 11 + 5 for `policy`.
 
 ### Is it fast enough?
 
@@ -178,13 +178,13 @@ What it means: a full 1 Gbit/s connection carries about 89,000 large packets per
 **Does not work yet:**
 
 - **This part does not enforce anything itself.** The [engine](04-engine.md) does: it calls it for every packet, in both directions, with the proven identity of the sender. The agent looks for conflicts every few seconds. A network behind a [gateway](07-subnet-gateway.md) then gives way to a real one here. About the virtual network itself it only [warns](09-status-and-diagnose.md).
-- **Nothing is saved.** Restarting forgets addresses, resting periods, rules and flows. There is no way to load them back yet.
+- **This part saves nothing itself.** The [control server](06-control-server.md) keeps addresses, resting periods and rules in its database, and rebuilds the pool from there. Open flows are forgotten when a program restarts.
 - **IPv4 only.** Of the protocols, only TCP, UDP and ping can be allowed.
 - **Network error messages are refused**, including "your packet is too big". Some connections could stall until that is handled.
 - **E cannot start a conversation with B.** It has no identity of its own to put in a rule.
 - **Closed TCP connections are not noticed.** Their flow stays until it times out.
 - **No limit per device.** One permitted device could fill the flow table and block new flows for everyone.
-- **An approved route is not checked here.** For this part, a rule can name any block behind a gateway. The [config](04-engine.md#3-the-config-file) allows only blocks that this gateway publishes. Whether it may publish them, nobody decides yet; that will be the control server's task.
+- **An approved route is not checked here.** For this part, a rule can name any block behind a gateway. The [config](04-engine.md#3-the-config-file) allows only blocks that this gateway publishes. Whether it may publish them, nobody decides yet. The [control server](06-control-server.md) shall do that one day, but does not know such blocks so far.
 - **Rules have no end date.** They last until revoked.
 
 **Unproven:** behaviour under real traffic or many threads, and speed beyond 300 peers. A conflict is only found if we are told about the network. The agent reads the computer's networks from its routing table.

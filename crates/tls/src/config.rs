@@ -3,7 +3,7 @@
 use std::{fmt, str::FromStr};
 
 use serde::{
-    Deserialize, Deserializer,
+    Deserialize, Deserializer, Serialize, Serializer,
     de::{Error, SeqAccess, Unexpected, Visitor},
 };
 use sha2::{Digest, Sha256};
@@ -80,6 +80,17 @@ impl<'de> Deserialize<'de> for ClientTls {
     }
 }
 
+/// Written the way it is read. The control server passes it on to devices.
+impl Serialize for ClientTls {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Pinned(pins) => serializer.collect_seq(pins.iter().map(Fingerprint::to_string)),
+            Self::PublicCa => serializer.serialize_str("public-ca"),
+            Self::None => serializer.serialize_str("none"),
+        }
+    }
+}
+
 struct AsWritten;
 
 impl<'de> Visitor<'de> for AsWritten {
@@ -140,6 +151,15 @@ mod tests {
         );
         assert_eq!(read("\"public-ca\""), Ok(ClientTls::PublicCa));
         assert_eq!(read("\"none\""), Ok(ClientTls::None));
+        // And what is written out reads back as the same.
+        for tls in [
+            ClientTls::Pinned(vec![a, b]),
+            ClientTls::PublicCa,
+            ClientTls::None,
+        ] {
+            let text = toml::Value::try_from(&tls).unwrap().to_string();
+            assert_eq!(read(&text), Ok(tls));
+        }
     }
 
     /// Above all, nothing unclear may end up as "no TLS".

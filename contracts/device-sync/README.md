@@ -1,0 +1,129 @@
+# Contract: device and control server
+
+How a device joins a network and hears about changes. Built by [feature 06](../../docs/features/06-control-server.md); the types are in `crates/control-domain`. HTTP/1.1 with JSON. All numbers are whole numbers.
+
+Before the first contact a device needs one text from the admin, `http://host:port#<server key>`. The key is the server's Ed25519 public key in 64 hexadecimal digits. The device trusts nothing that this key has not signed.
+
+## Every request is signed
+
+A device has an Ed25519 key, its path key. The public half is its **path id**, 64 hexadecimal digits. Each request carries one header:
+
+```text
+authorization: MeshNet <path id>.<time>.<nonce>.<signature>
+```
+
+| Part | Meaning |
+|---|---|
+| time | Milliseconds since 1970 |
+| nonce | 16 random bytes, 32 lowercase hexadecimal digits. New for each request |
+| signature | 64 bytes in base64: Ed25519 over the bytes below |
+
+The signed bytes, one after the other:
+
+| Bytes | Content |
+|---|---|
+| 26 | the text `MeshNet device request v1` and a zero byte |
+| 32 | the server's key |
+| 8 | time, highest byte first |
+| 16 | nonce |
+| 32 | SHA-256 of the body, also if it is empty |
+| 8 | length of the method, highest byte first |
+| | method, such as `GET` |
+| | path and query exactly as sent, such as `/v1/device/snapshot?after=...` |
+
+So a proxy in front of the server must not change the path.
+
+The server accepts each request once, and only if its time is at most 60 seconds behind or 10 seconds ahead of its own. (Its own time is what its clock said when it started, plus the time since then. Setting the clock of a running server changes nothing here.) It also accepts no time that is earlier than 10 seconds after its own start, because the program that ran before may have accepted that request already. In each case the refusal `clock` contains `server_time`: sign again with a **new nonce** and that time. The device may remember the difference for later requests. It must never set its clock by it, because this answer is not signed.
+
+## POST /v1/device/register
+
+```json
+{ "name": "laptop", "tunnel_key": "3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08=" }
+```
+
+`name`: 1 to 63 characters, lowercase letters, digits, hyphens, no hyphen at either end. It is a wish; the admin can change it. `tunnel_key`: the public X25519 key in base64. Answer:
+
+```json
+{ "device": 1, "state": "pending" }
+```
+
+`state` is `pending`, `approved`, `rejected` or `removed`. Asking again is safe and changes nothing. A device cannot replace its tunnel key: new keys mean a new device.
+
+The device shows its **fingerprint** to the person in front of it: the first 10 bytes of SHA-256 over `MeshNet device fingerprint v1`, a zero byte, the 32 bytes of the path id and the 32 bytes of the tunnel key, written as `0bfc-3b74-63db-366b-49de`. It calculates this itself, because the comparison is there to catch a wrong answer from elsewhere.
+
+## GET /v1/device/snapshot
+
+With `?after=<generation>.<version>` of the snapshot in use, the answer comes when there is another one, or after 25 seconds without news. News are held back for half a second, because changes often come in groups; the answer then contains all of them. Without `after` it comes at once. So use `after` to follow the network: a device that does cannot reach the request limit.
+
+| Status | Meaning |
+|---|---|
+| 200 | A snapshot. The header `meshnet-signature` holds 64 bytes in base64 |
+| 204 | Nothing new. Ask again. **This does not renew the lease** |
+| 403 | Not a member, see below |
+| 503 | `server_went_back`: `after` names a higher version than this server ever gave out in this generation. An old backup was probably put back. Keep the snapshot in use until its lease ends, and ask again every few minutes |
+
+```json
+{
+  "format": 1,
+  "network": { "name": "home", "prefix": "10.77.0.0/24" },
+  "device": { "id": 1, "name": "laptop", "path_id": "8139...b394", "address": "10.77.0.2" },
+  "generation": "9f3c5a0b7d21e846",
+  "version": 5,
+  "request": "5d0c1f7e3b9a48d2a6e4c0917b3f5d28",
+  "issued_at": 1798628400,
+  "lease_seconds": 86400,
+  "stun_server": "203.0.113.1:3478",
+  "relay": { "address": "203.0.113.1:8080", "name": "my-relay", "tls": ["sha256:80fdbee8fdaafb5ed877aeb72720910ce411e50d63af59e355f82a2b07492b20"] },
+  "peers": [
+    { "id": 2, "name": "desk", "tunnel_key": "3p7b...K08=", "path_id": "3315...0d9d", "address": "10.77.0.3" }
+  ],
+  "rules": [ { "source": 1, "destination": 2, "service": "tcp/443" } ]
+}
+```
+
+`stun_server` and `relay` can be `null`. `relay.tls` says the same as in an [agent's config](../../docs/features/08-relay-tls.md): a list of one or more certificate fingerprints, or the text `"public-ca"`, or the text `"none"`. `peers` are only the devices that share a rule with this one. `service` is `tcp`, `udp`, `ping`, `tcp/443` or `udp/5000-5010`.
+
+### Before using a snapshot
+
+Refuse it, and keep the one in use, unless all of this holds:
+
+1. The signature is the server's, over the text `MeshNet snapshot v1`, a zero byte, and the body **exactly as received**.
+2. `format` is known, and so is every field. An unknown field may be a limit that you would otherwise ignore.
+3. `device.path_id` is your own.
+4. `request` is the nonce of the request you sent. Otherwise somebody may be handing out an old answer.
+5. If `generation` is the one you have, `version` is not lower. Another generation is fine: the admin has restored a backup.
+
+`SignedSnapshot::open_answer` does all five. After a refusal, wait a few seconds before asking again.
+
+### The lease
+
+A snapshot may be used for `lease_seconds`, counted **from the moment the request was sent**, with a clock that nobody can set. After that the device must stop its connections. To renew, ask without `after` when half of the time is over. Applying the same version again changes nothing.
+
+A snapshot stored on the device can be checked again with `SignedSnapshot::open_stored`. Then points 4 and 5 cannot be checked, and only `issued_at` tells the age.
+
+### Not a member
+
+`403` with `not_registered`, `pending`, `rejected` or `removed`. Ask again every few seconds while pending. This answer is not signed, so it is no reason to delete anything. It does not have to be: a removed device loses access because the *others* stop accepting it.
+
+## Errors
+
+```json
+{ "error": "clock", "message": "the time of this request is ...", "server_time": 1798628400123 }
+```
+
+| Status | `error` | What to do |
+|---|---|---|
+| 400 | `bad_request` | A mistake in the program |
+| 401 | `signature` | Wrong server key, or a proxy changes the path |
+| 401 | `clock` | Sign again with `server_time` |
+| 401 | `repeated` | Every request needs a new nonce |
+| 409 | `other_tunnel_key` | Make both keys anew |
+| 413 | `bad_request` | The body is larger than 16 KiB |
+| 429 | `too_many_requests` | More than 256 in about a minute. Wait |
+| 429 | `too_many_pending` | 100 devices are waiting already. Tell the admin |
+| 500 | `internal` | Try again later |
+| 503 | `server_went_back` | See above. Tell the person at the device that the admin has to act |
+
+## Reserved for later
+
+Networks behind a [gateway](../../docs/features/07-subnet-gateway.md). An agent's own config file can already say which networks a device publishes, and name an address in a rule. A snapshot cannot say either yet. Both change what a rule means, so with them `format` becomes 2.

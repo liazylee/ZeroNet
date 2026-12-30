@@ -214,7 +214,7 @@ cargo test -p meshnet-connectivity -p meshnet-relay
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-connectivity /root/.cargo/bin/cargo test -p meshnet-connectivity -p meshnet-relay
 ```
 
-Expect 63 passes on each: 15 for formats and signatures, 26 for path logic, 10 for the relay and the whole thing together, 12 for its [TLS](08-relay-tls.md).
+Expect 64 passes on each: 16 for formats and signatures, 26 for path logic, 10 for the relay and the whole thing together, 12 for its [TLS](08-relay-tls.md).
 
 ### Two traps we fell into
 

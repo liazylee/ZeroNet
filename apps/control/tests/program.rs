@@ -1,0 +1,486 @@
+//! The program itself, as somebody would start it, and as `kill -9` would stop it.
+
+mod common;
+
+use std::{
+    collections::HashSet,
+    fs,
+    io::{BufRead, BufReader},
+    path::Path,
+    process::{Child, Command, Output, Stdio},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU16, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
+};
+
+use common::{
+    TestDevice, TestFolder,
+    client::{News, send},
+    value,
+};
+use meshnet_control_domain::PeerId;
+use serde_json::{Value, json};
+use tokio::time::{sleep, timeout};
+
+fn program(arguments: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_meshnet-control"));
+    command.args(arguments);
+    command
+}
+
+fn output(arguments: &[&str]) -> Output {
+    program(arguments).output().unwrap()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// What the program says when it refuses to do something. If it does not refuse, a server
+/// would run for ever, so the time is limited.
+fn refusal(arguments: &[&str]) -> String {
+    let mut child = program(arguments)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(!status.success(), "{arguments:?} should be refused");
+            return text(&child.wait_with_output().unwrap().stderr);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("{arguments:?} should be refused, but it runs");
+}
+
+/// Makes a network that listens on any free port. Returns the admin token.
+fn init(folder: &Path) -> String {
+    let made = output(&["init", folder.to_str().unwrap(), "home", "10.77.0.0/24"]);
+    assert!(made.status.success(), "{}", text(&made.stderr));
+    listen_on(folder, "127.0.0.1:0");
+    text(&made.stdout).trim().to_owned()
+}
+
+fn listen_on(folder: &Path, address: &str) {
+    let settings = format!("listen = \"{address}\"\nlease_minutes = 60\n");
+    fs::write(folder.join("control.toml"), settings).unwrap();
+}
+
+struct Running {
+    child: Child,
+    address: String,
+    key: PeerId,
+}
+
+impl Running {
+    fn start(folder: &Path, more: &[&str]) -> Self {
+        let mut arguments = vec!["run", folder.to_str().unwrap()];
+        arguments.extend(more);
+        let complaints = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(folder.join("stderr.txt"))
+            .unwrap();
+        let mut child = program(&arguments)
+            .stdout(Stdio::piped())
+            .stderr(complaints)
+            .spawn()
+            .unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let join = lines
+            .map(|line| line.unwrap())
+            .find_map(|line| {
+                line.strip_prefix("devices join with http://")
+                    .map(str::to_owned)
+            })
+            .expect("the server should say where it is");
+        let (address, key) = join.split_once('#').unwrap();
+        Self {
+            child,
+            address: address.into(),
+            key: key.parse().unwrap(),
+        }
+    }
+
+    /// `kill -9`: the program gets no chance to finish anything.
+    fn kill(&mut self) {
+        self.child.kill().unwrap();
+        self.child.wait().unwrap();
+    }
+
+    async fn admin(&self, token: &str, method: &str, target: &str, body: &str) -> (u16, Value) {
+        let header = format!("Bearer {token}");
+        let answer = send(&self.address, method, target, &header, body)
+            .await
+            .unwrap();
+        (answer.status, value(&answer))
+    }
+
+    async fn join(&self, token: &str, name: &str) -> TestDevice {
+        let mut device = TestDevice::new(&self.address, self.key);
+        device.register(name).await;
+        let target = format!("/v1/admin/devices/{}/approve", device.id);
+        let body = json!({"fingerprint": device.fingerprint()}).to_string();
+        assert_eq!(self.admin(token, "POST", &target, &body).await.0, 200);
+        device
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// What the server confirmed. A rule is named by its port.
+#[derive(Default)]
+struct Confirmed {
+    added: HashSet<u16>,
+    removed: HashSet<u16>,
+    /// The server may or may not have got these.
+    unsure: HashSet<u16>,
+}
+
+impl Confirmed {
+    fn total(&self) -> usize {
+        self.added.len() + self.removed.len()
+    }
+}
+
+/// Adds rules, and removes every third one again, until the server is gone.
+async fn hammer(
+    address: String,
+    token: String,
+    ids: (u64, u64),
+    ports: Arc<AtomicU16>,
+    confirmed: Arc<Mutex<Confirmed>>,
+) {
+    let header = format!("Bearer {token}");
+    loop {
+        let port = ports.fetch_add(1, Relaxed);
+        let rule = json!({"source": ids.0, "destination": ids.1, "service": format!("tcp/{port}")});
+        let rule = rule.to_string();
+        let answer = send(&address, "POST", "/v1/admin/rules", &header, &rule);
+        let id = match answer.await {
+            Ok(answer) => {
+                assert_eq!(answer.status, 201);
+                confirmed.lock().unwrap().added.insert(port);
+                value(&answer)["id"].as_u64().unwrap()
+            }
+            Err(_) => {
+                confirmed.lock().unwrap().unsure.insert(port);
+                return;
+            }
+        };
+        if port % 3 == 0 {
+            let target = format!("/v1/admin/rules/{id}");
+            let answer = send(&address, "DELETE", &target, &header, "").await;
+            let mut confirmed = confirmed.lock().unwrap();
+            confirmed.added.remove(&port);
+            match answer {
+                Ok(answer) => {
+                    assert_eq!(answer.status, 204);
+                    confirmed.removed.insert(port);
+                }
+                Err(_) => {
+                    confirmed.unsure.insert(port);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn killed_in_the_middle_of_many_changes_nothing_confirmed_is_lost() {
+    let folder = TestFolder::new("kill");
+    let token = init(&folder.0);
+    let mut server = Running::start(&folder.0, &[]);
+    let (a, mut b) = (
+        server.join(&token, "a").await,
+        server.join(&token, "b").await,
+    );
+    let ports = Arc::new(AtomicU16::new(1));
+    let confirmed = Arc::new(Mutex::new(Confirmed::default()));
+    let mut last_version = 0;
+    for round in 0..6 {
+        let workers: Vec<_> = (0..6)
+            .map(|_| {
+                tokio::spawn(hammer(
+                    server.address.clone(),
+                    token.clone(),
+                    (a.id, b.id),
+                    ports.clone(),
+                    confirmed.clone(),
+                ))
+            })
+            .collect();
+        // As many as this disk manages, but enough of them. Then at some odd moment.
+        let enough = async {
+            while confirmed.lock().unwrap().total() < 60 * (round + 1) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(Duration::from_secs(60), enough)
+            .await
+            .expect("the server should confirm something");
+        sleep(Duration::from_millis(round as u64 * 3)).await;
+        server.kill();
+        for worker in workers {
+            worker.await.unwrap();
+        }
+
+        server = Running::start(&folder.0, &[]);
+        let (_, rules) = server.admin(&token, "GET", "/v1/admin/rules", "").await;
+        let present: HashSet<u16> = rules["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|rule| rule["service"].as_str().unwrap()[4..].parse().unwrap())
+            .collect();
+        {
+            let confirmed = confirmed.lock().unwrap();
+            let lost: Vec<_> = confirmed.added.difference(&present).collect();
+            assert!(lost.is_empty(), "round {round}: lost {lost:?}");
+            let back: Vec<_> = confirmed.removed.intersection(&present).collect();
+            assert!(back.is_empty(), "round {round}: came back {back:?}");
+            assert!(
+                present.iter().all(|port| {
+                    confirmed.added.contains(port) || confirmed.unsure.contains(port)
+                })
+            );
+        }
+
+        // The version, the log and what a device is told all agree.
+        b.client.address = server.address.clone();
+        let snapshot = b.snapshot().await;
+        assert_eq!(snapshot.rules.len(), present.len());
+        assert!(snapshot.version > last_version);
+        last_version = snapshot.version;
+        let mut before = String::new();
+        let mut steps = 0;
+        loop {
+            let page = format!("/v1/admin/audit{before}");
+            let (_, audit) = server.admin(&token, "GET", &page, "").await;
+            let entries = audit["entries"].as_array().unwrap().clone();
+            let Some(oldest) = entries.last() else { break };
+            let is_step = |entry: &&Value| {
+                let action = entry["action"].as_str().unwrap();
+                !["network created", "asked to join"].contains(&action)
+            };
+            steps += entries.iter().filter(is_step).count() as u64;
+            before = format!("?before={}", oldest["id"]);
+        }
+        assert_eq!(steps + 1, snapshot.version);
+    }
+    let confirmed = confirmed.lock().unwrap();
+    println!(
+        "{} confirmed, {} unsure",
+        confirmed.total(),
+        confirmed.unsure.len()
+    );
+}
+
+#[tokio::test]
+async fn a_recorded_request_does_not_work_after_a_restart() {
+    let folder = TestFolder::new("replay");
+    let token = init(&folder.0);
+    let mut server = Running::start(&folder.0, &[]);
+    let mut device = server.join(&token, "a").await;
+    device.snapshot().await; // so that it knows a time that is accepted
+    let target = "/v1/device/snapshot";
+    let (_, recorded) = device.client.authorization("GET", target, "");
+    let ask = async |address: &str| {
+        let answer = send(address, "GET", target, &recorded, "").await.unwrap();
+        (answer.status, value(&answer)["error"].clone())
+    };
+    assert_eq!(ask(&server.address).await.0, 200);
+    server.kill();
+    server = Running::start(&folder.0, &[]);
+    assert_eq!(ask(&server.address).await, (401, json!("clock")));
+    // The device itself gets through, with a new request.
+    device.client.address = server.address.clone();
+    device.snapshot().await;
+}
+
+#[tokio::test]
+async fn an_address_that_others_can_reach_needs_the_dangerous_option() {
+    let folder = TestFolder::new("public");
+    init(&folder.0);
+    // An address for documentation, which no computer has. Should the check ever be missing,
+    // this test must not open a door on the computer that runs it.
+    listen_on(&folder.0, "192.0.2.1:8070");
+    let path = folder.0.to_str().unwrap();
+    let message = refusal(&["run", path]);
+    assert!(
+        message.contains("admin token") && message.contains("--listen-without-encryption"),
+        "{message}"
+    );
+    // A mistake in the option is not taken for consent.
+    assert_eq!(output(&["run", path, "--listen"]).status.code(), Some(2));
+}
+
+#[tokio::test]
+async fn commands_beside_a_running_server() {
+    let folder = TestFolder::new("beside");
+    let old = init(&folder.0);
+    let path = folder.0.to_str().unwrap();
+    let again = refusal(&["init", path, "other", "10.78.0.0/24"]);
+    assert!(again.contains("already exists; nothing was changed"));
+
+    let server = Running::start(&folder.0, &[]);
+    for command in ["run", "restored"] {
+        assert!(refusal(&[command, path]).contains("is running with"));
+    }
+    // The token can be replaced without stopping anything.
+    let new = text(&output(&["new-admin-token", path]).stdout);
+    let status = "/v1/admin/status";
+    assert_eq!(server.admin(&old, "GET", status, "").await.0, 401);
+    assert_eq!(server.admin(new.trim(), "GET", status, "").await.0, 200);
+}
+
+/// The admin puts an old copy of the folder back. In between, the token was replaced and a
+/// device removed.
+#[tokio::test]
+async fn an_old_backup_is_noticed_and_brings_no_old_token_back() {
+    const DATABASE: [&str; 2] = ["control.db", "control.db-wal"];
+    let folder = TestFolder::new("backup");
+    let path = folder.0.to_str().unwrap();
+    let stolen = init(&folder.0);
+    let mut server = Running::start(&folder.0, &[]);
+    let (mut a, mut c) = (
+        server.join(&stolen, "a").await,
+        server.join(&stolen, "c").await,
+    );
+    let lost = server.join(&stolen, "lost").await;
+    server.kill();
+    // The program was killed, so the latest changes may still be in SQLite's other file.
+    let backup = DATABASE.map(|file| fs::read(folder.0.join(file)).unwrap());
+
+    let present = text(&output(&["new-admin-token", path]).stdout);
+    server = Running::start(&folder.0, &[]);
+    let page = format!("/v1/admin/devices/{}", lost.id);
+    let (status, _) = server.admin(present.trim(), "DELETE", &page, "").await;
+    assert_eq!(status, 200);
+    a.client.address = server.address.clone();
+    let held = a.snapshot().await.position();
+    server.kill();
+    for (file, content) in DATABASE.iter().zip(backup) {
+        fs::write(folder.0.join(file), content).unwrap();
+    }
+    let _ = fs::remove_file(folder.0.join("control.db-shm"));
+
+    // `restored` was forgotten. The first device that names its version gives it away.
+    server = Running::start(&folder.0, &[]);
+    (a.client.address, c.client.address) = (server.address.clone(), server.address.clone());
+    let warnings = || fs::read_to_string(folder.0.join("stderr.txt")).unwrap();
+    let ahead = async || {
+        let status = server.admin(&stolen, "GET", "/v1/admin/status", "").await.1;
+        status["devices_ahead"].clone()
+    };
+    c.snapshot().await; // says nothing about what it had
+    assert_eq!((ahead().await, warnings()), (json!([]), String::new()));
+    for _ in 0..2 {
+        let error = a.client.news(Some(held)).await.unwrap_err().to_string();
+        assert!(error.contains("server_went_back"), "{error}");
+    }
+    assert_eq!(ahead().await, json!([a.id]));
+    let warning = warnings();
+    assert_eq!(warning.matches("WARNING: a (device 1)").count(), 1);
+    assert!(warning.contains("meshnet-control restored"), "{warning}");
+    // A device cannot raise the alarm with a version of some other life of the server.
+    let mut other = held;
+    other.generation = meshnet_control_domain::Generation::random();
+    assert!(matches!(
+        c.client.news(Some(other)).await,
+        Ok(News::Snapshot(..))
+    ));
+    assert_eq!(ahead().await, json!([a.id]));
+    server.kill();
+
+    // Now the admin says it. Every earlier token is worthless, also the one that the
+    // backup brought back.
+    let restored = output(&["restored", path]);
+    assert!(text(&restored.stderr).contains("device 3 lost"));
+    let fresh = text(&restored.stdout);
+    server = Running::start(&folder.0, &[]);
+    for (token, expected) in [
+        (stolen.as_str(), 401),
+        (present.trim(), 401),
+        (fresh.trim(), 200),
+    ] {
+        let (status, _) = server.admin(token, "GET", "/v1/admin/status", "").await;
+        assert_eq!(status, expected);
+    }
+    a.client.address = server.address.clone();
+    let News::Snapshot(news, _) = a.client.news(Some(held)).await.unwrap() else {
+        panic!("no snapshot");
+    };
+    assert_ne!(news.generation, held.generation);
+}
+
+/// Killed at any moment, `init` leaves either a network that runs or a folder in which it
+/// can be repeated.
+#[test]
+fn init_can_be_killed_at_any_moment() {
+    const ROUNDS: u32 = 40;
+    let whole = {
+        let folder = TestFolder::new("init-whole");
+        let started = Instant::now();
+        init(&folder.0);
+        started.elapsed()
+    };
+    let mut complete = 0;
+    for round in 0..ROUNDS {
+        let folder = TestFolder::new(&format!("init-{round}"));
+        let path = folder.0.to_str().unwrap();
+        let mut child = program(&["init", path, "home", "10.77.0.0/24"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        std::thread::sleep(whole * 5 / 4 * round / ROUNDS);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        if folder.0.join("control.db").exists() {
+            complete += 1;
+            let again = refusal(&["init", path, "home", "10.77.0.0/24"]);
+            assert!(again.contains("meshnet-control new-admin-token"), "{again}");
+            assert!(output(&["new-admin-token", path]).status.success());
+        } else {
+            assert!(refusal(&["run", path]).contains("Create one with"));
+            let again = output(&["init", path, "home", "10.77.0.0/24"]);
+            assert!(again.status.success(), "{}", text(&again.stderr));
+        }
+        listen_on(&folder.0, "127.0.0.1:0");
+        Running::start(&folder.0, &[]);
+    }
+    println!("{complete} of {ROUNDS} were complete already");
+}
+
+#[test]
+fn mistakes_are_explained() {
+    let folder = TestFolder::new("mistakes");
+    let path = folder.0.to_str().unwrap();
+    for (arguments, expected) in [
+        (vec![], "usage"),
+        (vec!["run"], "usage"),
+        (vec!["run", path], "Create one with"),
+        (vec!["init", path, "My Home", "10.77.0.0/24"], "a name has"),
+        (vec!["init", path, "home", "10.77.0.1/24"], "did you mean"),
+        (vec!["init", path, "home", "10.77.0.0/32"], "no room"),
+    ] {
+        let message = refusal(&arguments);
+        assert!(message.contains(expected), "{arguments:?}: {message}");
+        assert!(!folder.0.join("control.db").exists());
+    }
+    init(&folder.0);
+    listen_on(&folder.0, "somewhere");
+    assert!(refusal(&["run", path]).contains("control.toml"));
+}

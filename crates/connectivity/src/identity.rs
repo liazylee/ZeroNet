@@ -4,12 +4,38 @@ use std::{fmt, str::FromStr};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
+/// What a signature is for. The label is signed together with the message, so a signature
+/// made for one purpose proves nothing in another. (The relay login has a label of its own,
+/// in [`relay_protocol`](crate::relay_protocol).)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// A device asks its control server for something.
+    DeviceRequest,
+    /// A control server tells a device what is in its network.
+    Snapshot,
+}
+
+impl Purpose {
+    /// No label is the beginning of another: each ends with a zero byte and has no other.
+    fn label(self) -> &'static [u8] {
+        match self {
+            Self::DeviceRequest => b"MeshNet device request v1\0",
+            Self::Snapshot => b"MeshNet snapshot v1\0",
+        }
+    }
+}
+
 /// A device's public identity: its Ed25519 public key.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct PeerId(pub [u8; PeerId::LEN]);
 
 impl PeerId {
     pub const LEN: usize = 32;
+
+    /// Whether the owner of this identity signed `message` for this purpose.
+    pub fn verify_for(&self, purpose: Purpose, message: &[u8], signature: &[u8; 64]) -> bool {
+        self.verify(&[purpose.label(), message].concat(), signature)
+    }
 
     /// Whether the owner of this identity signed `message`.
     pub(crate) fn verify(&self, message: &[u8], signature: &[u8; 64]) -> bool {
@@ -63,6 +89,11 @@ impl Identity {
         PeerId(self.0.verifying_key().to_bytes())
     }
 
+    /// An Ed25519 signature that counts for `purpose` only.
+    pub fn sign_for(&self, purpose: Purpose, message: &[u8]) -> [u8; 64] {
+        self.sign(&[purpose.label(), message].concat())
+    }
+
     pub(crate) fn sign(&self, message: &[u8]) -> [u8; 64] {
         self.0.sign(message).to_bytes()
     }
@@ -102,6 +133,25 @@ pub(crate) fn parse_hex(text: &str) -> Result<[u8; 32], InvalidHex> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_signature_counts_for_one_purpose_one_message_and_one_key() {
+        const ALL: [Purpose; 2] = [Purpose::DeviceRequest, Purpose::Snapshot];
+        let (signer, other) = (Identity::generate(), Identity::generate());
+        for made_for in ALL {
+            let signature = signer.sign_for(made_for, b"hello");
+            for used_for in ALL {
+                assert_eq!(
+                    signer.id().verify_for(used_for, b"hello", &signature),
+                    used_for == made_for
+                );
+            }
+            assert!(!signer.id().verify_for(made_for, b"hellO", &signature));
+            assert!(!other.id().verify_for(made_for, b"hello", &signature));
+            // Nor does it count as a bare signature, which is what a relay login is.
+            assert!(!signer.id().verify(b"hello", &signature));
+        }
+    }
 
     #[test]
     fn peer_id_survives_text_and_rejects_garbage() {
