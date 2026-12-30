@@ -3,9 +3,13 @@
 
   talk.py serve NAME ADDRESS PORT
   talk.py ask ADDRESS PORT TEXT [TIMES] [SOURCE_PORT]
+  talk.py hear ADDRESS PORT
+  talk.py shout OWN_ADDRESS ADDRESS PORT TEXT
 
 The server repeats each line, with its own name and the address it was called from.
 `ask` prints the last answer. It fails if any answer was meant for somebody else.
+`shout` sends one UDP packet and expects nothing. `hear` prints what arrives, and who says
+that he sent it.
 """
 
 import socket
@@ -44,8 +48,22 @@ def ask(address, port, text, times=1, source_port=0):
     print(got)
 
 
+def hear(address, port):
+    with socket.socket(type=socket.SOCK_DGRAM) as listener:
+        listener.bind((address, int(port)))
+        while True:
+            text, (sender, _) = listener.recvfrom(1000)
+            print(f"{text.decode()}, from {sender}", flush=True)
+
+
+def shout(own_address, address, port, text):
+    with socket.socket(type=socket.SOCK_DGRAM) as sender:
+        sender.bind((own_address, 0))
+        sender.sendto(text.encode(), (address, int(port)))
+
+
 try:
-    {"serve": serve, "ask": ask}[sys.argv[1]](*sys.argv[2:])
+    {"serve": serve, "ask": ask, "hear": hear, "shout": shout}[sys.argv[1]](*sys.argv[2:])
 except OSError as error:
     sys.exit(f"{type(error).__name__}: {error}")
 except KeyboardInterrupt:

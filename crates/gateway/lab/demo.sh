@@ -8,7 +8,8 @@
 #   The gateway has a second network, 172.30.0.0/24, which it does not publish.
 #   Virtual network 10.77.0.0/24: laptop .2, tablet .3, guest .4, gateway .10
 #
-# usage: demo.sh          four situations, side by side (about a minute)
+# usage: demo.sh          four situations, side by side (about half a minute)
+#        demo.sh restarts hundreds of restarts and kills at bad moments (about a minute)
 #
 # Run as root in the lab. Everything it creates starts with "gw7" and is removed
 # at the end, also after Ctrl-C. Cards called "meshnet0" and the rules of the
@@ -24,14 +25,12 @@ exec 9>/run/gw7-demo.lock
 flock -n 9 || { echo "another copy of this demo is running"; exit 1; }
 
 remove_namespaces() {
-    local ns try number
+    local ns try
     for ns in $(ip netns list | awk '/^gw7-/ {print $1}'); do
         for try in $(seq 100); do # until they are really gone
             ip netns pids "$ns" | xargs -r kill -9 2>/dev/null && [ -z "$(ip netns pids "$ns")" ] && break
             sleep 0.05
         done
-        # What a killed gateway would tell its successor in this namespace.
-        number=$(stat -L -c %i "/run/netns/$ns" 2>/dev/null) && rm -f "/run/meshnet/forwarding-$number"
         ip netns delete "$ns" || true
     done
 }
@@ -247,13 +246,15 @@ stop_agents() {
         ! in_ns "$device" ip link show meshnet0 >/dev/null 2>&1 || fail "$device still has its card"
     done
 }
+talk() { local who=$1; shift; in_ns "$who" python3 "$here/talk.py" "$@"; }
 serve() { # serve WHO ADDRESS PORT
-    in_ns "$1" python3 "$here/talk.py" serve "$1" "$2" "$3" &
+    talk "$1" serve "$1" "$2" "$3" &
     within 5 listening "$1" "$3"
 }
 listening() { in_ns "$1" ss -Hltn "sport = :$2" | grep -q .; }
+udp_listening() { in_ns "$1" ss -Hlun "sport = :$2" | grep -q .; }
 transfer() { local who=$1; shift; in_ns "$who" python3 "$repo/apps/agent/lab/transfer.py" "$@"; }
-ask() { local who=$1; shift; in_ns "$who" python3 "$here/talk.py" ask "$@"; }
+ask() { local who=$1; shift; talk "$who" ask "$@"; }
 no_answer() { # no_answer WHO ADDRESS PORT
     local result
     result=$(ask "$1" "$2" "$3" 'let me in' 2>&1) && fail "$1 reached $2 port $3: $result"
@@ -268,11 +269,12 @@ capture() { # capture WHO CARD
 # after everything sent has been written, so first something is sent that must be in it.
 seen() { grep -c -- "$2" "$dir/$1.packets" || true; }
 
-# Everything on a computer that a gateway or a laptop could change: rules, forwarding, IPv4
-# routes. Without counters, and without the virtual card, which comes and goes.
+# Everything on a computer that a gateway or a laptop could change: rules, forwarding, our
+# notes about it, IPv4 routes. Without counters, and without the virtual card, which comes
+# and goes.
 state_of() {
     in_ns "$1" nft --stateless list ruleset
-    in_ns "$1" sh -c 'grep "" /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv4/conf/*/forwarding' | grep -v meshnet0
+    in_ns "$1" sh -c 'grep "" /proc/sys/net/ipv4/ip_forward /proc/sys/net/ipv4/conf/*/forwarding /proc/sys/net/ipv4/conf/*/tag' | grep -v meshnet0
     in_ns "$1" ip -4 route show table all | grep -v meshnet0
 }
 as_before() { # as_before WHO
@@ -288,7 +290,7 @@ story() {
     head -c 3000000 /dev/urandom >"$dir/file"
     transfer camera serve 192.168.10.50 8001 "$dir/file" 200000 &
     transfer camera serve 192.168.10.50 8002 "$dir/file" &
-    in_ns laptop python3 "$here/talk.py" serve laptop 0.0.0.0 8000 &
+    talk laptop serve laptop 0.0.0.0 8000 &
     capture camera gw7eth
     capture printer gw7eth
     capture other gw7eth
@@ -341,11 +343,23 @@ story() {
     no_answer camera 10.77.0.2 8000 & jobs+=($!)
     no_answer camera 172.30.0.2 8000 & jobs+=($!)
     for job in "${jobs[@]}"; do wait "$job" || exit 1; done
+    echo 'and it pretends to be the laptop, towards a program on the gateway that hears:'
+    talk gateway hear 10.77.0.10 9000 >"$dir/heard" 2>&1 &
+    within 5 udp_listening gateway 9000
+    in_ns camera ip address add 10.77.0.2/32 dev lo
+    talk camera shout 10.77.0.2 10.77.0.10 9000 'I am the laptop'
+    in_ns camera ip address del 10.77.0.2/32 dev lo
+    talk camera shout 192.168.10.50 10.77.0.10 9000 'I am the camera'
+    talk gateway shout 10.77.0.10 10.77.0.10 9000 'I am this computer'
+    within 3 grep -q 'this computer' "$dir/heard"
+    within 3 grep -q 'the camera' "$dir/heard"
+    quote <"$dir/heard"
+    ! grep -q 'the laptop' "$dir/heard" || fail 'the gateway believed the camera'
     in_ns camera ip route del 10.77.0.0/24
     in_ns camera ip route del 172.30.0.0/24
     echo 'dropped by the rules of the gateway:'
-    in_ns gateway nft list chain ip meshnet forward | grep 'drop' | sed 's/^\s*/    /'
-    [ "$(in_ns gateway nft list chain ip meshnet forward | grep -c 'packets [1-9].* drop')" = 2 ] || fail 'two of these should have counted'
+    in_ns gateway nft list table ip meshnet | grep 'drop' | sed 's/^\s*/    /'
+    [ "$(in_ns gateway nft list table ip meshnet | grep -c 'packets [1-9].* drop')" = 3 ] || fail 'three of these should have counted'
     ask laptop 192.168.10.50 8000 'after that' >/dev/null
     within 3 grep -q '50\.8000: Flags \[F' "$dir/laptop.packets"
     local begun
@@ -421,6 +435,11 @@ same_addresses() {
     in_ns laptop ip route show 192.168.10.0/24 | quote
     ask laptop 192.168.10.50 8000 'who is there' | quote
     hears 40 laptop 'path is direct'
+    echo 'somebody deletes the route:'
+    ip -n "$net-laptop" route del 192.168.10.0/24 dev meshnet0
+    hears 10 laptop 'It is back'
+    grep 'It is back' "$dir/laptop.log" | quote
+    ask laptop 192.168.10.50 8000 'who is there' | quote
 
     echo '--- 3. It comes back'
     local before
@@ -490,11 +509,29 @@ killed() {
     within 5 gone gateway
     ! as_before gateway >/dev/null || fail 'there should be leftovers'
     mv "$dir/gateway.log" "$dir/gateway-3.log"
+    cp "$dir/gateway/agent.toml" "$dir/gateway/with-lan.toml"
     unpublish
     start_agents gateway
     as_before gateway || fail 'not as before'
     echo 'exactly as before, while it runs'
+
+    echo '--- 4. Its terminal is closed (SIGHUP)'
+    stop_agents gateway
+    cp "$dir/gateway/with-lan.toml" "$dir/gateway/agent.toml"
+    mv "$dir/gateway.log" "$dir/gateway-4.log"
+    start_agents gateway
+    signal HUP meshnet-agent gateway
+    hears 5 gateway 'stopped'
+    within 5 gone gateway
+    as_before gateway || fail 'not as before'
+    echo 'it stopped, and everything is as before'
+    in_ns gateway nohup "$agent" run "$dir/gateway/agent.toml" >"$dir/gateway.log" 2>&1 &
+    hears 5 gateway 'ready:'
+    signal HUP meshnet-agent gateway
+    within 30 ask laptop 192.168.10.50 8000 hello
+    ask laptop 192.168.10.50 8000 'started with nohup' | quote
     stop_agents gateway laptop
+    as_before gateway || fail 'not as before'
 }
 # Its threads end one after the other, so ask for what it held.
 gone() { ! in_ns "$1" ss -Hulpn 'sport = :41000' | grep -q . && ! in_ns "$1" ip link show meshnet0; }
@@ -545,28 +582,116 @@ neighbours() {
     ask camera 172.30.0.2 8000 'still' | quote
     [ -z "$(in_ns gateway nft list ruleset)" ] || fail 'rules left behind'
 }
-guard_is_gone() { ! in_ns gateway nft list table ip meshnet | grep -q 'iifname "gw7eth" counter'; }
+guard_is_gone() {
+    local rules
+    rules=$(in_ns gateway nft list chain ip meshnet forward) || return 1
+    ! grep -q 'iifname "gw7eth" counter' <<<"$rules"
+}
+
+# --------------------------------------------- many restarts and kills at bad moments
+
+# begin NAME: an agent on the gateway. Its process id is in $pid.
+begin() {
+    : >"$dir/$1.log"
+    (exec ip netns exec "$net-gateway" setsid "$agent" run "$dir/gateway/agent.toml") >"$dir/$1.log" 2>&1 &
+    pid=$!
+}
+end() { kill "-$1" "$pid"; wait "$pid" 2>/dev/null || true; }
+alive() { kill -0 "$1" 2>/dev/null; }
+random_pause() { sleep "0.0$((RANDOM % 10))$((RANDOM % 10))"; }
+one_internet() { # one_internet NAME [everywhere]
+    make_internet "$1"
+    [ "${2:-}" != everywhere ] || in_ns gateway sysctl -qw net.ipv4.ip_forward=1
+    state_of gateway >"$dir/gateway.before"
+}
+
+kills() { # kills NUMBER [everywhere]: at any moment of the start, and then a clean run
+    one_internet "kills${2:-}" "${2:-}"
+    local i left=0
+    for i in $(seq "$1"); do
+        begin killed
+        random_pause
+        end KILL
+        as_before gateway >/dev/null || left=$((left + 1))
+        begin gateway
+        hears 6 gateway 'ready:'
+        end TERM
+        as_before gateway || fail "not as before after kill $i"
+    done
+    echo "$1 kills; $left of them left changes behind; after the next start and stop everything was as before"
+    [ "$left" -gt 0 ] || fail 'no kill came at a bad moment'
+}
+
+restarts() { # restarts NUMBER: the next one starts while the last one is still busy
+    one_internet restarts
+    local i old waited=0
+    for i in $(seq "$1"); do
+        begin first
+        hears 6 first 'ready:'
+        old=$pid
+        kill -TERM "$old"
+        : >"$dir/gateway.log"
+        until said gateway 'ready:' 1; do # it may still hold the UDP port
+            begin gateway
+            until said gateway 'ready:' 1 || ! alive "$pid"; do sleep 0.002; done
+        done
+        wait "$old" 2>/dev/null || true
+        ! said gateway 'Waiting for it' 1 || waited=$((waited + 1))
+        in_ns gateway nft list table ip meshnet >/dev/null || fail "restart $i: no rules"
+        [ "$(in_ns gateway cat /proc/sys/net/ipv4/conf/gw7eth/forwarding)" = 1 ] || fail "restart $i: no forwarding"
+        if [ $((i % 3)) = 0 ]; then
+            end KILL
+            begin gateway
+            hears 6 gateway 'ready:'
+        fi
+        end TERM
+        as_before gateway || fail "not as before after restart $i"
+    done
+    echo "$1 restarts, each new agent complete; $waited of them had to wait for the old one"
+}
+
+ctrl_c() { # ctrl_c NUMBER: held down, so that it reaches every program of the terminal
+    one_internet ctrlc
+    local i
+    for i in $(seq "$1"); do
+        begin gateway
+        hears 6 gateway 'ready:'
+        while kill -INT "-$pid" 2>/dev/null; do sleep 0.01; done
+        wait "$pid" 2>/dev/null || true
+        ! said gateway 'could not' 1 || fail "$(grep 'could not' "$dir/gateway.log")"
+        as_before gateway || fail "not as before after stop $i"
+    done
+    echo "$1 stops with Ctrl-C held down, everything as before"
+}
 
 # ------------------------------------------------------------------------ main
 
-[ $# = 0 ] || { echo "usage: demo.sh"; exit 2; }
+case "${1:-}" in
+    '') jobs_to_run=(story same_addresses killed neighbours) ;;
+    restarts) jobs_to_run=('kills 80' 'kills 80 everywhere' 'restarts 60' 'ctrl_c 40') ;;
+    *) echo "usage: demo.sh [restarts]"; exit 2 ;;
+esac
 echo 'building...'
 cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-agent -p meshnet-relay
 agent=$CARGO_TARGET_DIR/debug/meshnet-agent relay=$CARGO_TARGET_DIR/debug/meshnet-relay
 
-jobs_to_run=(story same_addresses killed neighbours)
 declare -A titles=(
     [story]='One service on one machine, and nothing else'
     [same_addresses]='The laptop is at home, where the addresses are the same'
     [killed]='The gateway is killed'
     [neighbours]='Other programs change rules on the gateway'
+    ['kills 80']='Killed at any moment'
+    ['kills 80 everywhere']='Killed at any moment, on a computer that forwards anyway'
+    ['restarts 60']='Restarted in a hurry'
+    ['ctrl_c 40']='Ctrl-C held down'
 )
 begin=$(uptime_ms)
 echo "running: ${jobs_to_run[*]} ..."
 declare -A job
 for name in "${jobs_to_run[@]}"; do
+    # The words of a name are a function and its arguments.
     # They must not inherit the lock.
-    $name >"$work/$name.txt" 2>&1 9>&- &
+    $name >"$work/${name// /-}.txt" 2>&1 9>&- &
     job[$name]=$!
 done
 failed=0
@@ -574,7 +699,7 @@ for name in "${jobs_to_run[@]}"; do
     result=PASS
     wait "${job[$name]}" || result=FAIL failed=1
     printf '\n=== %s\n' "${titles[$name]}"
-    cat "$work/$name.txt"
+    cat "$work/${name// /-}.txt"
     echo "RESULT: $result"
 done
 echo "done in $((($(uptime_ms) - begin) / 1000)) s"
