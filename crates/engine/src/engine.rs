@@ -33,6 +33,13 @@ const FIRST_CONNECT_WITHIN: Duration = Duration::from_secs(2);
 /// of [`RECHECK_SPREAD`] so that devices do not all call at the same moment.
 const RECHECK_AFTER: Duration = Duration::from_secs(30);
 const RECHECK_SPREAD: Duration = Duration::from_secs(30);
+/// Never start two handshakes with one peer faster than this. boringtun remembers only
+/// its last two messages, and forgets one for each that arrives from the peer. If both
+/// sides send two at the same moment, both forget everything, refuse each other's answers
+/// and have no session, without noticing.
+const HANDSHAKE_GAP: Duration = Duration::from_secs(1);
+/// The first byte of a WireGuard message that starts a handshake.
+const HANDSHAKE_START: u8 = 1;
 
 /// Decides about every packet that enters or leaves this device.
 ///
@@ -54,6 +61,8 @@ struct PeerState {
     peer: Peer,
     /// When to make sure that we have a session with this peer.
     next_check: Instant,
+    /// When a handshake was last started, by whatever cause.
+    last_handshake: Option<Instant>,
 }
 
 /// What to do after a datagram arrived. Send `to_network` even if the datagram was dropped.
@@ -131,7 +140,7 @@ impl Engine {
         self.counters.outgoing.count(&judged);
         judged?;
         let datagram = self.tunnel.send(packet).map_err(DropReason::Encrypt)?;
-        Ok(datagram.and_then(|datagram| self.address(datagram)))
+        Ok(datagram.and_then(|datagram| self.address(now, datagram)))
     }
 
     fn judge_outgoing(&mut self, now: Instant, bytes: &[u8]) -> Result<(), DropReason> {
@@ -233,28 +242,41 @@ impl Engine {
     /// Runs the timers and returns the datagrams they want sent: handshake retries, new
     /// session keys, and fresh attempts to reach peers without a session.
     pub fn tick(&mut self, now: Instant) -> Vec<(PeerId, Vec<u8>)> {
-        let mut due = self.tunnel.tick();
-        for (key, state) in &mut self.peers {
-            if state.next_check <= now {
-                state.next_check = now + RECHECK_AFTER + random_part_of(RECHECK_SPREAD);
-                due.extend(self.tunnel.connect(key));
-            }
+        let retries = self.tunnel.tick();
+        let mut to_network: Vec<_> = retries
+            .into_iter()
+            .filter_map(|datagram| self.address(now, datagram))
+            .collect();
+        let due = self.peers.iter().filter(|(_, s)| s.next_check <= now);
+        for key in due.map(|(key, _)| *key).collect::<Vec<_>>() {
+            to_network.extend(self.connect(now, key));
         }
-        due.into_iter()
-            .filter_map(|datagram| self.address(datagram))
-            .collect()
+        to_network
     }
 
     /// Call this when a peer becomes reachable (again), to skip the wait for the next
-    /// attempt. Returns a handshake to send, unless a session exists already.
+    /// attempt. Returns a handshake to send, unless a session exists already. If one was
+    /// sent a moment ago, the next [`tick`](Self::tick) after a short pause sends another.
     pub fn path_restored(&mut self, now: Instant, path_id: PeerId) -> Option<(PeerId, Vec<u8>)> {
-        let (key, state) = self
+        let (&key, _) = self
             .peers
-            .iter_mut()
+            .iter()
             .find(|(_, state)| state.peer.path_id == path_id)?;
+        self.connect(now, key)
+    }
+
+    /// Makes sure that we have a session with a peer, or are getting one.
+    fn connect(&mut self, now: Instant, key: PublicKey) -> Option<(PeerId, Vec<u8>)> {
+        let state = self.peers.get_mut(&key)?;
+        if let Some(last) = state.last_handshake
+            && now < last + HANDSHAKE_GAP
+        {
+            state.next_check = last + HANDSHAKE_GAP;
+            return None;
+        }
         state.next_check = now + RECHECK_AFTER + random_part_of(RECHECK_SPREAD);
-        let datagram = self.tunnel.connect(key)?;
-        self.address(datagram)
+        let datagram = self.tunnel.connect(&key)?;
+        self.address(now, datagram)
     }
 
     /// Switches to a new configuration. If it is refused, nothing changes.
@@ -317,6 +339,7 @@ impl Engine {
                 self.tunnel.remove_peer(&peer.tunnel_key);
                 add_to_tunnel(&mut self.tunnel, peer);
                 state.next_check = now;
+                state.last_handshake = None;
             }
         }
 
@@ -328,8 +351,12 @@ impl Engine {
             add_to_tunnel(&mut self.tunnel, &peer);
             self.by_address.insert(peer.address, peer.tunnel_key);
             let next_check = now + random_part_of(FIRST_CONNECT_WITHIN);
-            self.peers
-                .insert(peer.tunnel_key, PeerState { peer, next_check });
+            let state = PeerState {
+                peer,
+                next_check,
+                last_handshake: None,
+            };
+            self.peers.insert(state.peer.tunnel_key, state);
         }
         for entry in &new.rules {
             // One rule list may serve every device; rules between others are not ours.
@@ -401,8 +428,11 @@ impl Engine {
     }
 
     /// Replaces the tunnel's name for a peer by the path finder's.
-    fn address(&self, datagram: Datagram) -> Option<(PeerId, Vec<u8>)> {
-        let state = self.peers.get(&datagram.peer)?;
+    fn address(&mut self, now: Instant, datagram: Datagram) -> Option<(PeerId, Vec<u8>)> {
+        let state = self.peers.get_mut(&datagram.peer)?;
+        if datagram.bytes.first() == Some(&HANDSHAKE_START) {
+            state.last_handshake = Some(now);
+        }
         Some((state.peer.path_id, datagram.bytes))
     }
 }
