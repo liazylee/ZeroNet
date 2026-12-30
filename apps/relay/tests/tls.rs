@@ -157,6 +157,22 @@ async fn a_device_without_tls_gets_nowhere_at_a_relay_with_tls() {
     assert_eq!(relay.connected(), 0);
 }
 
+/// Otherwise one relay that hangs would keep a device waiting for ever.
+#[tokio::test]
+async fn a_device_gives_up_on_a_relay_that_says_nothing_and_tries_again() {
+    let folder = Folder::new("mute");
+    let certificate = Certificate::make(&folder).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let [alice] = people();
+    let address = listener.local_addr().unwrap();
+    let (device, _) = device(address, &alice, pinned(&certificate)).await;
+
+    let (_first, _) = within("an attempt", listener.accept()).await.unwrap();
+    let (_second, _) = within("another attempt", listener.accept()).await.unwrap();
+    let problem = device.relay_problem().unwrap();
+    assert!(problem.contains("does not answer in time"), "{problem}");
+}
+
 fn copy(from: &Path, to: &Path, file: &str) {
     fs::write(to.join(file), fs::read(from.join(file)).unwrap()).unwrap();
 }

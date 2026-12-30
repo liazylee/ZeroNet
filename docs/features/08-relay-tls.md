@@ -161,7 +161,7 @@ cargo test -p meshnet-tls -p meshnet-relay
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-relay-tls /root/.cargo/bin/cargo test -p meshnet-tls -p meshnet-relay
 ```
 
-Expect 26 passes on each: 11 for certificates and fingerprints, 10 for the relay, 5 for both together. One more is skipped because it is slow. It sends almost 18 million small messages over one connection, since a TLS key may only be used for about 17 million, and must then be replaced on the way:
+Expect 27 passes on each: 11 for certificates and fingerprints, 10 for the relay, 6 for both together. One more is skipped because it is slow. It sends almost 18 million small messages over one connection, since a TLS key may only be used for about 17 million, and must then be replaced on the way:
 
 ```powershell
 cargo test --release -p meshnet-tls --test tls -- --ignored --nocapture
@@ -242,7 +242,7 @@ relay = { address = "PUBLIC-ADDRESS-OF-THIS-COMPUTER:8080", name = "my-relay", t
 | No silent fallback: a device that expects TLS tells a plain relay nothing, one without TLS gets nowhere at a relay with TLS, and a config without `tls` is refused | Tests on both systems |
 | Two fingerprints: either is accepted. An expired pinned certificate too | Tests on both systems |
 | A changed certificate drops nobody and is used for new connections; a broken or mixed pair changes nothing | Tests on both systems; Linux lab, seen by `openssl` |
-| Someone who connects and says nothing delays nobody, and is thrown out after 5 seconds. The same if they stop in the middle of TLS, or after it | Test on both systems |
+| Someone who connects and says nothing delays nobody, and is thrown out after 5 seconds. The same if they stop in the middle of TLS, or after it. A device gives up on a silent relay just as fast, and tries again | Tests on both systems |
 | A connection outlives its first TLS key | Slow test, both systems |
 | `"public-ca"` refuses a wrong name, an expired and a self-made certificate | Tests with an authority of our own. Once by hand against two public websites: accepted, and refused under a wrong name |
 | The secret key can be read by its owner only, from its first moment | Test on Linux |
