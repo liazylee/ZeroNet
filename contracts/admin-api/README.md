@@ -16,7 +16,7 @@ Never put it in an address or on a command line, where others can see it. With c
 
 | Request | Body | Answer |
 |---|---|---|
-| `GET /v1/admin/status` | | The network, its version, how many devices are in which state |
+| `GET /v1/admin/status` | | The network, its version, how many devices are in which state, how many addresses cannot be given out yet, and `devices_ahead` |
 | `GET /v1/admin/devices` | | `{ "devices": [ ... ] }`. Also `?state=pending`, `approved`, `rejected`, `removed` |
 | `POST /v1/admin/devices/{id}/approve` | `{ "fingerprint": "0bfc-..." }` | The device, now with an address |
 | `POST /v1/admin/devices/{id}/reject` | | The device. Only for one that waits |
@@ -37,6 +37,8 @@ A device:
 }
 ```
 
+`devices_ahead` in the status is a list of device numbers, normally empty. These members have proved that they hold a newer version than the server knows: an old backup was put back, and `meshnet-control restored` was forgotten. The list starts empty whenever the server starts.
+
 An audit entry. `version` is the version of the network after this:
 
 ```json
@@ -49,8 +51,8 @@ An audit entry. `version` is the version of the network after this:
 - When an answer says that something was changed, it is on the disk, together with its audit entry. If no answer comes, simply ask again: a repeated request changes nothing and returns what there is. (A rule that is already deleted gives 404.)
 - **Approving needs the fingerprint**, as the device itself shows it. The server compares, so nobody can approve another device by mistake or because the list changed in the meantime.
 - Approving works from every state. A device that was removed comes back with a new address and without its old rules.
-- A rule allows `source` to use `service` on `destination`. Everything else is forbidden. Both must be members.
-- Every change reaches the devices that wait at once. Those that cannot be reached go on until their lease ends.
+- A rule allows `source` to use `service` on `destination`. Everything else is forbidden. Both must be numbers of members. A machine or network behind a gateway is refused: snapshots cannot carry that yet.
+- Every change reaches the devices that wait after about half a second. Those that cannot be reached go on until their lease ends.
 
 ## Errors
 

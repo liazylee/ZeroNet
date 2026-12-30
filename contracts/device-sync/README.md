@@ -53,13 +53,14 @@ The device shows its **fingerprint** to the person in front of it: the first 10 
 
 ## GET /v1/device/snapshot
 
-With `?after=<generation>.<version>` of the snapshot in use, the answer comes when there is another one, or after 25 seconds without news. Without `after` it comes at once.
+With `?after=<generation>.<version>` of the snapshot in use, the answer comes when there is another one, or after 25 seconds without news. News are held back for half a second, because changes often come in groups; the answer then contains all of them. Without `after` it comes at once. So use `after` to follow the network: a device that does cannot reach the request limit.
 
 | Status | Meaning |
 |---|---|
 | 200 | A snapshot. The header `meshnet-signature` holds 64 bytes in base64 |
 | 204 | Nothing new. Ask again. **This does not renew the lease** |
 | 403 | Not a member, see below |
+| 503 | `server_went_back`: `after` names a higher version than this server ever gave out in this generation. An old backup was probably put back. Keep the snapshot in use until its lease ends, and ask again every few minutes |
 
 ```json
 {
@@ -121,6 +122,7 @@ A snapshot stored on the device can be checked again with `SignedSnapshot::open_
 | 429 | `too_many_requests` | More than 256 in about a minute. Wait |
 | 429 | `too_many_pending` | 100 devices are waiting already. Tell the admin |
 | 500 | `internal` | Try again later |
+| 503 | `server_went_back` | See above. Tell the person at the device that the admin has to act |
 
 ## Reserved for later
 

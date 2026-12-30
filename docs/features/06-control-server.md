@@ -38,6 +38,8 @@ It does **not** carry your data. That still goes directly from device to device,
 
 Asking every second would be wasteful. Asking every minute would be slow. So a device asks once, "anything newer than version 4?", and the server **does not answer until there is**. If nothing happens for 25 seconds, it says "nothing new", and the device asks again. This is called a **long poll**. A lost connection is no problem: the device asks again, with the version it has.
 
+When something changes, the server still waits **half a second** before it answers. Changes often come in groups: you add five rules, or a program adds five hundred. The device then gets one answer with all of them. So a change is heard after about half a second, not at once. Without this pause, each of the five hundred cost every device an answer and a new question. After 256 questions the server told it to be quiet, and the removal of a stolen laptop at the end of the list was heard only a minute later. A reviewer found that.
+
 The answer is a **snapshot**: everything this device needs, and nothing else. Always the whole, never "add this, delete that". So a device that was away for a week needs one answer, like everybody else.
 
 ### Why the answer is signed
@@ -196,6 +198,16 @@ What to look for:
 - **9: the clock.** The server alone is shown a clock that runs five minutes ahead and is then set back.
 - **11: the admin token can be read** on the way. No secret key can.
 
+A second run takes a little less than a minute. There a [device written in Python](../../apps/control/lab/stranger.py), from the contract alone, meets the server; the disk gets full; and four admins and twelve devices do everything at once while the server is killed again and again:
+
+```powershell
+wsl -d MeshNetLab -u root -- bash apps/control/lab/demo.sh stress
+```
+
+```text
+STRESS_OUTPUT
+```
+
 ### By hand, on Windows
 
 Nothing here needs administrator rights, and the server can only be reached from your own computer. Build it first:
@@ -293,7 +305,7 @@ Remove-Item -Recurse "$env:TEMP\mn-control", "$env:TEMP\mn-laptop", "$env:TEMP\m
 | Command | Use |
 |---|---|
 | `meshnet-control new-admin-token <folder>` | The token was lost or seen by somebody. The old one stops working at once, also while the server runs |
-| `meshnet-control restored <folder>` | You put a backup back. See below |
+| `meshnet-control restored <folder>` | You put a backup back. Shows a new admin token. See below |
 
 Settings are in `control.toml` in the server's folder: address, lease, STUN server and relay. They count from the next start. The line about the relay is the one that the relay [prints itself](08-relay-tls.md). The server reads it exactly as an agent would. So a mistake shows when the server starts, and not on every device:
 
@@ -302,7 +314,19 @@ error: ...\mn-control\control.toml: the relay needs a `tls` entry. Copy it from 
 ```
  Everything the admin and the devices can ask is described in [the admin contract](../../contracts/admin-api/README.md) and [the device contract](../../contracts/device-sync/README.md).
 
-**Backup:** stop the server and copy the whole folder. The copy contains the server's secret key, so protect it. If you ever put it back, whoever you removed since then **is a member again**. The devices notice that the version went back and refuse it, until you run `restored`. That command lists the members. Remove those who should not be there while no device can reach the server yet.
+**Backup:** stop the server and copy the whole folder. The copy contains the server's secret key, so protect it. If you ever put it back, whoever you removed since then **is a member again**. The devices notice that the version went back and refuse it, until you run `restored`. That command does three things:
+
+- Devices accept the older state from now on.
+- There is a **new admin token**, shown once. All earlier ones stop working. Perhaps you had replaced a stolen one after the backup, and the backup would bring it back.
+- It lists the members. Remove those who should not be there while no device can reach the server yet.
+
+If you forget it, the first device that names its newer version gives it away. The server then says so loudly, once for each device, and lists the device under `devices_ahead` in the status:
+
+```text
+WARNING_TEXT
+```
+
+(A member that lies can cause this warning too, but nothing more.) One case stays unseen: no device asks while the server is behind, and then you make exactly as many new changes as were lost. The numbers are equal again, although the content is not. A device that has the old version of that number notices nothing until the next change, or until it renews its lease.
 
 ### The tests
 
@@ -327,7 +351,12 @@ Expect 55 passes on each: 13 for what travels, 17 for the database, 25 for the s
 | A device that is not approved, rejected or removed gets no snapshot, also if it was waiting | Real waiting requests |
 | A forged, changed, repeated or old request is refused, also after a restart, and when the clock is set back | One by one; the restart with `kill -9`; the clock in the demo, with a server that is shown a false one |
 | A snapshot that is changed, for another device, for another question or older is refused | One by one, and with OpenSSL as a second opinion |
-| `kill -9` loses nothing that was confirmed | Six times during several hundred changes, and in the demo |
+| `kill -9` loses nothing that was confirmed | Six times during several hundred changes, and in both demos |
+| A full disk loses nothing that was confirmed either, and the server goes on when there is space again | Linux lab, a disk of 700 kB |
+| After hundreds of quick changes a removal is still heard in time | 400 rules, then a removal: a handful of snapshots, heard in less than 2 seconds |
+| An old backup is noticed, and brings no old admin token back | A real copy of the database, put back after a removal and a new token |
+| `init` can be interrupted at any moment | Killed 40 times; then there is a complete network, or `init` can be repeated |
+| The contract is enough to write a device | A device in Python that shares no code with ours: twelve of them, four admins, and `kill -9` now and then, for half a minute |
 | A device hears nothing about devices it shares no rule with | Four devices, three rules |
 | An address rests until the last lease has ended, also if the lease was made shorter meanwhile | With a pretended clock |
 | A snapshot is enough to run a device | Two [engines](04-engine.md) built from two snapshots pass a packet, and stop when the rule is gone |
@@ -355,7 +384,7 @@ We also removed or changed 41 single checks in the code, one at a time, and ran 
 - **After a restored backup**, addresses given out since then are unknown to the server, and it may give them to somebody else within the lease.
 - **No web page.**
 
-**Unproven:** a power failure (`kill -9` is not one; we only checked that the database is told to wait for the disk each time); more than 300 devices; running for days; a proxy in front of the server.
+**Unproven:** macOS (the server has never run there); a power failure (`kill -9` is not one; we only checked that the database is told to wait for the disk each time); more than 300 devices; running for days; a proxy in front of the server.
 
 ## 6. Where is the code?
 

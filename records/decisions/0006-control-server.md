@@ -35,6 +35,8 @@ The options in bold, with axum 0.8. Each device gets a full **snapshot**, never 
 
 Four additions to the plan: approving needs the fingerprint; a snapshot repeats the nonce of the request, or old answers could be collected and used later to stretch a lease; after a restart no time is accepted that the previous run could have accepted, and a running server measures time in a way that nobody can set back; tunnel keys are unique among members only, or a stranger could register yours first and lock you out.
 
+After the review: news are held back for half a second, or hundreds of quick changes would cost a device as many requests, and it would be told to be quiet just before the change that matters. `restored` always makes a new admin token, because the one in a backup may have been replaced since for a good reason.
+
 ## What this does not solve
 The server is trusted completely: whoever controls it can invent a member. The lease is a compromise: short means a server failure soon stops the network, long means a removed device keeps reaching others that have lost the server.
 
