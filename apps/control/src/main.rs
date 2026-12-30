@@ -9,17 +9,20 @@ use std::{
 
 use meshnet_control::{
     admin::AdminToken,
-    folder::{Folder, join_text},
-    server::{LONGEST_WAIT, Server},
+    connections::Limits,
+    folder::{Folder, join},
+    server::Server,
 };
-use meshnet_control_domain::{DeviceName, DeviceState, Prefix};
+use meshnet_control_domain::{ClientTls, DeviceName, DeviceState, Prefix};
+use meshnet_tls::{Acceptor, LOOK_EVERY};
 use tokio::net::TcpListener;
 
 const USAGE: &str = "usage:
   meshnet-control init <folder> <network name> <addresses>
                                    create a network, for example: init ~/control home 10.77.0.0/24
   meshnet-control run <folder> [--listen-without-encryption]
-                                   serve it until Ctrl-C
+                                   serve it until Ctrl-C. Uses TLS, unless you say otherwise:
+                                   for a proxy on this computer, or for experiments
   meshnet-control new-admin-token <folder>
                                    the old token stops working at once
   meshnet-control restored <folder>
@@ -93,14 +96,11 @@ async fn run(path: &Path, without_encryption: bool) -> Result<(), String> {
         .overview(SystemTime::now())
         .map_err(|error| error.to_string())?;
     let file = folder.read_settings(overview.prefix)?;
-    if !file.is_private() && !without_encryption {
-        return Err(format!(
-            "{} can be reached from other computers, and this server has no encryption yet.\n\
-             Anyone on the way could read the admin token and take over the network. Listen on\n\
-             127.0.0.1, or add {NO_ENCRYPTION} if you know that nobody can listen.",
-            file.listen
-        ));
-    }
+    let certificate = if without_encryption {
+        None
+    } else {
+        Some(folder.certificate().map_err(|error| error.to_string())?)
+    };
     if store
         .apply_settings(&file.settings, SystemTime::now())
         .map_err(|error| error.to_string())?
@@ -115,17 +115,44 @@ async fn run(path: &Path, without_encryption: bool) -> Result<(), String> {
     let address = listener.local_addr().map_err(|error| error.to_string())?;
     let key = store.server_key().map_err(|error| error.to_string())?;
     let version = store.version().map_err(|error| error.to_string())?;
-    let server = Server::new(store, LONGEST_WAIT).map_err(|error| error.to_string())?;
+    let server = Server::new(store, Limits::default()).map_err(|error| error.to_string())?;
+    let (scheme, tls) = match &certificate {
+        Some(certificate) => ("https", ClientTls::Pinned(vec![certificate.fingerprint()])),
+        None => ("http", ClientTls::None),
+    };
     say(&format!(
-        "ready: network {} with {}, version {version}, on http://{address}",
+        "ready: network {} with {}, version {version}, on {scheme}://{address}",
         overview.name, overview.prefix
     ));
-    say(&format!("devices join with {}", join_text(address, &key)));
-    if !file.is_private() {
-        say("warning: no encryption. Anyone on the way can read the admin token");
-    }
+    say(&format!(
+        "devices join with {}",
+        join(address, key.id(), tls)
+    ));
+    let acceptor = match certificate {
+        None => {
+            if !file.is_private() {
+                say(
+                    "warning: no encryption. Anyone on the way can read the admin token, and take\n\
+                     over the network",
+                );
+            }
+            Acceptor::plain()
+        }
+        Some(certificate) => {
+            if certificate.has_issuer() {
+                say(
+                    "This certificate comes with its issuer's. If that is a public authority, leave out the\n\
+                     comma and everything after it, and write the name in the certificate as the address:\n\
+                     the fingerprint changes with every renewal.",
+                );
+            }
+            let acceptor = Acceptor::tls(&certificate);
+            tokio::spawn(async move { certificate.watch(LOOK_EVERY, |line| say(&line)).await });
+            acceptor
+        }
+    };
     tokio::select! {
-        result = server.serve(listener) => result.map_err(|error| error.to_string()),
+        never = server.serve(listener, acceptor) => never,
         // No need to wait for open requests: whatever was confirmed is on the disk.
         () = stop => {
             say("stopped");

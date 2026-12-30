@@ -84,7 +84,7 @@ async fn from_registration_to_a_shared_rule() {
 
     let (_, status) = server.admin("GET", "/v1/admin/status", Value::Null).await;
     assert_eq!(status["devices"]["approved"], 2);
-    assert_eq!(status["server_key"], server.key.to_string());
+    assert_eq!(status["server_key"], server.join.server.to_string());
     let (_, audit) = server.admin("GET", "/v1/admin/audit", Value::Null).await;
     let actions: Vec<_> = audit["entries"]
         .as_array()
@@ -265,7 +265,7 @@ async fn requests_that_are_not_genuine_and_fresh_are_refused() {
     device.snapshot().await; // now it knows a time that the server accepts
     let client = &device.client;
     let ask = async |header: String, method: &str, target: &str, body: &str| {
-        let answer = send(&server.address, method, target, &header, body)
+        let answer = send(&server.join, method, target, &header, body)
             .await
             .unwrap();
         let word = value(&answer)["error"].as_str().map(str::to_owned);
@@ -307,7 +307,7 @@ async fn requests_that_are_not_genuine_and_fresh_are_refused() {
     assert_eq!(ask(header, "GET", SNAPSHOT, "").await, refused("signature"));
     // Meant for another server.
     let mut astray = client.clone();
-    astray.server = Identity::generate().id();
+    astray.server.server = Identity::generate().id();
     let (_, header) = astray.authorization("GET", SNAPSHOT, "");
     assert_eq!(ask(header, "GET", SNAPSHOT, "").await, refused("signature"));
 
@@ -380,14 +380,14 @@ async fn every_admin_page_needs_the_token() {
     ];
     for (method, target) in &pages {
         for authorization in &wrong {
-            let answer = send(&server.address, method, target, authorization, "{}")
+            let answer = send(&server.join, method, target, authorization, "{}")
                 .await
                 .unwrap();
             assert_eq!(answer.status, 401, "{method} {target} {authorization}");
             assert_eq!(value(&answer)["error"], "not_admin");
         }
         let in_the_address = format!("{target}?token={right}");
-        let answer = send(&server.address, method, &in_the_address, "", "{}").await;
+        let answer = send(&server.join, method, &in_the_address, "", "{}").await;
         assert_eq!(answer.unwrap().status, 401);
     }
     // Nothing happened.
@@ -404,7 +404,7 @@ async fn every_admin_page_needs_the_token() {
     let (status, _) = server.admin("GET", "/v1/admin/status", Value::Null).await;
     assert_eq!(status, 401);
     let page = "/v1/admin/status";
-    let (status, _) = common::admin(&server.address, &new, "GET", page, Value::Null).await;
+    let (status, _) = common::admin(&server.join, &new, "GET", page, Value::Null).await;
     assert_eq!(status, 200);
 }
 
@@ -422,16 +422,14 @@ async fn approvals_at_the_same_time_and_a_full_network() {
         .iter()
         .chain(&devices)
         .map(|device| {
-            let (address, header) = (
-                server.address.clone(),
+            let (join, header) = (
+                server.join.clone(),
                 format!("Bearer {}", server.token.expose()),
             );
             let target = format!("/v1/admin/devices/{}/approve", device.id);
             let body = json!({"fingerprint": device.fingerprint()}).to_string();
             tokio::spawn(async move {
-                let answer = send(&address, "POST", &target, &header, &body)
-                    .await
-                    .unwrap();
+                let answer = send(&join, "POST", &target, &header, &body).await.unwrap();
                 (answer.status, value(&answer))
             })
         })
@@ -512,7 +510,7 @@ async fn nonsense_gets_a_polite_answer() {
         let body = Some(body).filter(|body| !body.is_empty());
         let authorization = format!("Bearer {}", server.token.expose());
         let answer = send(
-            &server.address,
+            &server.join,
             method,
             target,
             &authorization,
@@ -542,7 +540,7 @@ async fn an_unfinished_request_holds_nobody_up() {
         "POST /v1/device/register HTTP/1.1\r\nhost: x\r\ncontent-length: 100\r\n\r\n{",
     ] {
         for _ in 0..20 {
-            let mut stream = TcpStream::connect(&server.address).await.unwrap();
+            let mut stream = TcpStream::connect(&server.join.address).await.unwrap();
             stream.write_all(text.as_bytes()).await.unwrap();
             slow.push(stream);
         }
@@ -566,8 +564,8 @@ async fn an_answer_belongs_to_one_question() {
         body: b"",
     };
     let time = now().saturating_add_signed(device.client.clock_difference);
-    let header = request::sign(&device.client.path, server.key, time, nonce, asked);
-    let answer = send(&server.address, "GET", SNAPSHOT, &header, "")
+    let header = request::sign(&device.client.path, server.join.server, time, nonce, asked);
+    let answer = send(&server.join, "GET", SNAPSHOT, &header, "")
         .await
         .unwrap();
     assert_eq!(value(&answer)["request"], nonce.to_string());

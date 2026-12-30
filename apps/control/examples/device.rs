@@ -7,7 +7,7 @@
 //! device <folder> header <join>            one signed request, for use with curl
 //! ```
 //!
-//! `<join>` is what the server prints: `http://host:port#<server key>`.
+//! `<join>` is the line that the server prints.
 //! The last accepted snapshot is kept in the folder, with its signature beside it.
 
 #[path = "../tests/common/client.rs"]
@@ -117,14 +117,9 @@ fn describe(snapshot: &Snapshot) -> String {
 }
 
 fn device(folder: &Path, join: &str) -> Result<Device, Error> {
-    let (address, server) = join
-        .strip_prefix("http://")
-        .and_then(|rest| rest.split_once('#'))
-        .ok_or("<join> looks like http://host:port#<server key>")?;
     let (path, tunnel) = keys(folder)?;
     Ok(Device {
-        address: address.into(),
-        server: server.parse()?,
+        server: join.parse()?,
         path,
         tunnel_key: tunnel.public_key(),
         clock_difference: 0,

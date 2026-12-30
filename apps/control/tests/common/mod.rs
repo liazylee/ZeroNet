@@ -12,10 +12,16 @@ use std::{
 };
 
 use client::{Answer, Device, News, send};
-use meshnet_control::{admin::AdminToken, folder::Folder, server::Server};
-use meshnet_control_domain::{Fingerprint, Identity, PeerId, Position, Snapshot};
+use meshnet_control::{
+    admin::AdminToken,
+    connections::Limits,
+    folder::{self, Folder},
+    server::Server,
+};
+use meshnet_control_domain::{ClientTls, Fingerprint, Identity, Join, Position, Snapshot};
 use meshnet_engine::PrivateKey;
 use meshnet_storage::Settings;
+use meshnet_tls::Acceptor;
 use serde_json::{Value, json};
 use tokio::{runtime, sync::oneshot, task::JoinHandle};
 
@@ -37,8 +43,7 @@ impl Drop for TestFolder {
 }
 
 pub struct TestServer {
-    pub address: String,
-    pub key: PeerId,
+    pub join: Join,
     pub token: AdminToken,
     pub folder: TestFolder,
     stop: Option<oneshot::Sender<()>>,
@@ -58,12 +63,32 @@ impl Drop for TestServer {
 /// How long a question stays open here. Short, so that "nothing new" can be waited for.
 pub const WAIT: Duration = Duration::from_secs(3);
 
+/// What a server for a test is like, if the test does not care.
+pub fn limits() -> Limits {
+    Limits {
+        question: WAIT,
+        ..Limits::default()
+    }
+}
+
 impl TestServer {
     pub fn start(name: &str, prefix: &str) -> Self {
         Self::start_with(name, prefix, &Settings::default())
     }
 
+    /// Without TLS, like behind a proxy. What TLS changes is in `tls.rs`, and in
+    /// `program.rs`, which starts the program as people do.
     pub fn start_with(name: &str, prefix: &str, settings: &Settings) -> Self {
+        Self::start_as(name, prefix, settings, limits(), false)
+    }
+
+    pub fn start_as(
+        name: &str,
+        prefix: &str,
+        settings: &Settings,
+        limits: Limits,
+        with_tls: bool,
+    ) -> Self {
         let folder = TestFolder::new(name);
         let files = Folder::new(&folder.0);
         let token = files
@@ -72,10 +97,17 @@ impl TestServer {
         let (lock, mut store) = files.open().unwrap();
         store.apply_settings(settings, SystemTime::now()).unwrap();
         let key = store.server_key().unwrap().id();
-        let server = Server::new(store, WAIT).unwrap();
+        let server = Server::new(store, limits).unwrap();
+        let (acceptor, tls) = if with_tls {
+            let certificate = files.certificate().unwrap();
+            let pins = vec![certificate.fingerprint()];
+            (Acceptor::tls(&certificate), ClientTls::Pinned(pins))
+        } else {
+            (Acceptor::plain(), ClientTls::None)
+        };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let address = listener.local_addr().unwrap().to_string();
+        let join = folder::join(listener.local_addr().unwrap(), key, tls);
         let (stop, stopped) = oneshot::channel();
         let thread = thread::spawn(move || {
             let _lock = lock;
@@ -87,14 +119,13 @@ impl TestServer {
             runtime.block_on(async {
                 let listener = tokio::net::TcpListener::from_std(listener).unwrap();
                 tokio::select! {
-                    result = server.serve(listener) => result.unwrap(),
+                    never = server.serve(listener, acceptor) => never,
                     _ = stopped => {}
                 }
             });
         });
         Self {
-            address,
-            key,
+            join,
             token,
             folder,
             stop: Some(stop),
@@ -103,11 +134,11 @@ impl TestServer {
     }
 
     pub fn device(&self) -> TestDevice {
-        TestDevice::new(&self.address, self.key)
+        TestDevice::new(&self.join)
     }
 
     pub async fn admin(&self, method: &str, target: &str, body: Value) -> (u16, Value) {
-        admin(&self.address, &self.token, method, target, body).await
+        admin(&self.join, &self.token, method, target, body).await
     }
 
     /// Registers and approves, as a careful admin does.
@@ -126,7 +157,7 @@ impl TestServer {
 }
 
 pub async fn admin(
-    address: &str,
+    server: &Join,
     token: &AdminToken,
     method: &str,
     target: &str,
@@ -138,7 +169,7 @@ pub async fn admin(
     } else {
         body.to_string()
     };
-    let answer = send(address, method, target, &authorization, &body)
+    let answer = send(server, method, target, &authorization, &body)
         .await
         .unwrap();
     (answer.status, value(&answer))
@@ -157,11 +188,10 @@ pub struct TestDevice {
 }
 
 impl TestDevice {
-    pub fn new(address: &str, server: PeerId) -> Self {
+    pub fn new(server: &Join) -> Self {
         let tunnel = PrivateKey::generate();
         let client = Device {
-            address: address.into(),
-            server,
+            server: server.clone(),
             path: Identity::generate(),
             tunnel_key: tunnel.public_key(),
             clock_difference: 0,
@@ -185,7 +215,7 @@ impl TestDevice {
         self.register(name).await;
         let target = format!("/v1/admin/devices/{}/approve", self.id);
         let body = json!({"fingerprint": self.fingerprint()});
-        let (status, answer) = admin(&self.client.address, token, "POST", &target, body).await;
+        let (status, answer) = admin(&self.client.server, token, "POST", &target, body).await;
         assert_eq!(status, 200, "{answer}");
     }
 

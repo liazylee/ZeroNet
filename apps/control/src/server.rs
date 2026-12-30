@@ -6,7 +6,7 @@ use std::{
     fmt::Display,
     io::Write,
     sync::{Arc, Mutex, PoisonError},
-    time::{Duration, Instant, SystemTime},
+    time::{Instant, SystemTime},
 };
 
 use axum::{
@@ -18,19 +18,24 @@ use axum::{
 };
 use meshnet_control_domain::{DeviceId, ErrorAnswer, Identity, snapshot::Device};
 use meshnet_storage::{self as storage, Refusal, Store};
+use meshnet_tls::Acceptor;
 use serde::de::DeserializeOwned;
 use tokio::{
     net::TcpListener,
     sync::{Mutex as AsyncMutex, watch},
     task::spawn_blocking,
+    time::timeout,
 };
 
-use crate::{admin, device, guard::Guard};
+use crate::{
+    admin,
+    connections::{self, Limits},
+    device,
+    guard::Guard,
+};
 
 /// Nothing that we expect is nearly this long.
 const LARGEST_BODY: usize = 16 * 1024;
-/// How long a device's question may stay open. Proxies often give up after a minute.
-pub const LONGEST_WAIT: Duration = Duration::from_secs(25);
 
 pub type Shared = Arc<Server>;
 
@@ -41,7 +46,7 @@ pub struct Server {
     pub(crate) guard: Mutex<Guard>,
     /// Signs the snapshots.
     pub(crate) key: Identity,
-    pub(crate) longest_wait: Duration,
+    pub(crate) limits: Limits,
     /// Members that have a newer version than this database ever had.
     ahead: Mutex<BTreeSet<DeviceId>>,
 }
@@ -49,19 +54,20 @@ pub struct Server {
 impl Server {
     /// `store` must not be used by another server at the same time: neither would notice
     /// the other's changes.
-    pub fn new(store: Store, longest_wait: Duration) -> Result<Shared, storage::Error> {
+    pub fn new(store: Store, limits: Limits) -> Result<Shared, storage::Error> {
         Ok(Arc::new(Self {
             version: watch::Sender::new(store.version()?),
             guard: Mutex::new(Guard::new(Instant::now(), SystemTime::now())),
             key: store.server_key()?,
             store: Arc::new(AsyncMutex::new(store)),
-            longest_wait,
+            limits,
             ahead: Mutex::default(),
         }))
     }
 
     /// Answers requests until the program ends.
-    pub async fn serve(self: Shared, listener: TcpListener) -> std::io::Result<()> {
+    pub async fn serve(self: Shared, listener: TcpListener, acceptor: Acceptor) -> ! {
+        let limits = self.limits;
         let router = Router::new()
             .merge(admin::routes(&self))
             .merge(device::routes())
@@ -75,7 +81,7 @@ impl Server {
             })
             .layer(DefaultBodyLimit::max(LARGEST_BODY))
             .with_state(self);
-        axum::serve(listener, router).await
+        connections::serve(listener, acceptor, router, limits).await
     }
 
     /// Runs `work` with the database, one at a time, on a thread that may wait for the disk.
@@ -225,21 +231,25 @@ impl IntoResponse for Failure {
 /// be tricked into sending one of ours: it has no token and no key.
 pub(crate) struct Body<T>(pub T);
 
-impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
+impl<T: DeserializeOwned> FromRequest<Shared> for Body<T> {
     type Rejection = Failure;
 
-    async fn from_request(request: Request, state: &S) -> Result<Self, Failure> {
-        parse(&read_body(request, state).await?).map(Self)
+    async fn from_request(request: Request, server: &Shared) -> Result<Self, Failure> {
+        parse(&read_body(request, server).await?).map(Self)
     }
 }
 
-pub(crate) async fn read_body<S: Send + Sync>(
-    request: Request,
-    state: &S,
-) -> Result<Bytes, Failure> {
-    Bytes::from_request(request, state)
-        .await
-        .map_err(|error| Failure::new(error.status(), "bad_request", error.body_text()))
+pub(crate) async fn read_body(request: Request, server: &Shared) -> Result<Bytes, Failure> {
+    match timeout(server.limits.patience, Bytes::from_request(request, server)).await {
+        Ok(body) => {
+            body.map_err(|error| Failure::new(error.status(), "bad_request", error.body_text()))
+        }
+        Err(_) => Err(Failure::new(
+            StatusCode::REQUEST_TIMEOUT,
+            "too_slow",
+            "the rest of this request did not come in time",
+        )),
+    }
 }
 
 pub(crate) fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, Failure> {
