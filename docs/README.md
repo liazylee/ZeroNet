@@ -70,7 +70,13 @@ tests/network-lab/run.sh agent outage    # one of them, with its option
 tests/network-lab/run.sh shell           # a root shell in the lab
 ```
 
-You need Linux, a Rust toolchain from [rustup](https://rustup.rs) and [Docker](https://docs.docker.com/engine/install/). Whoever may use Docker is as powerful as root. The kernel is your own; it loads modules such as `nf_tables`, or WireGuard for `tunnel kernel`, when a demo asks for them.
+You need Linux, a Rust toolchain from [rustup](https://rustup.rs) and [Docker](https://docs.docker.com/engine/install/). After a fresh installation, `sudo usermod -aG docker $USER` and a new login let you use it. Whoever may use Docker is as powerful as root. The kernel is your own; it loads modules such as `nf_tables`, or WireGuard for `tunnel kernel`, when a demo asks for them.
+
+What is built stays in a Docker volume, 1 to 3 GB for each copy of the repository, also after a git worktree is deleted. This removes the one of the copy you are in, and without the last part of the filter those of all copies:
+
+```sh
+docker volume ls -q --filter "label=meshnet-lab=$PWD" | xargs -r docker volume rm
+```
 
 Without Docker, for example in a virtual machine, root can run the scripts directly. Root itself needs Rust then, and on Ubuntu 24.04 the packages that `tests/network-lab/Dockerfile` lists: `bash apps/agent/lab/demo.sh`. They build into `/root/meshnet-target`, which stays until you delete it.
 

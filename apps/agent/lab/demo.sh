@@ -630,7 +630,7 @@ esac
 echo "building ($profile)..."
 build=(cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-agent -p meshnet-relay)
 [ "$profile" = debug ] || build+=(--release)
-"${build[@]}"
+[ -n "${MESHNET_BUILT:-}" ] || "${build[@]}"
 agent=$CARGO_TARGET_DIR/$profile/meshnet-agent relay=$CARGO_TARGET_DIR/$profile/meshnet-relay
 
 declare -A titles=(

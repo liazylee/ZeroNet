@@ -335,7 +335,7 @@ replaced() {
 # ------------------------------------------------------------------------ main
 
 echo "building..."
-cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-agent -p meshnet-relay
+[ -n "${MESHNET_BUILT:-}" ] || cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-agent -p meshnet-relay
 agent=$CARGO_TARGET_DIR/debug/meshnet-agent relay=$CARGO_TARGET_DIR/debug/meshnet-relay
 declare -A titles=(
     [plain]='1. Without TLS, somebody listens'

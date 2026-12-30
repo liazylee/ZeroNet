@@ -214,7 +214,7 @@ open files of the agent before: 14, after: 14
 RESULT: PASS
 ```
 
-One client never read, while in six seconds 18,900 others came, 100 at a time. All got the complete document. The ping beside them lost nothing and did not become slower. The demo has a small ping of its own, because the program `ping` measures with the time of day, and that [jumps in our lab](../README.md#the-test-lab).
+One client never read, while in six seconds 18,900 others came, 100 at a time. All got the complete document. The ping beside them lost nothing and did not become slower. The demo has a small ping of its own, because the program `ping` measures with the time of day, and that [jumped in our first lab](../README.md#the-test-lab).
 
 The third part is about networks with the same addresses, and about the relay:
 

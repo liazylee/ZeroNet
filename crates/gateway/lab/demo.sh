@@ -706,7 +706,7 @@ case "${1:-}" in
     *) echo "usage: demo.sh [restarts]"; exit 2 ;;
 esac
 echo 'building...'
-cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-agent -p meshnet-relay
+[ -n "${MESHNET_BUILT:-}" ] || cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-agent -p meshnet-relay
 agent=$CARGO_TARGET_DIR/debug/meshnet-agent relay=$CARGO_TARGET_DIR/debug/meshnet-relay
 
 declare -A titles=(

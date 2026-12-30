@@ -409,7 +409,7 @@ case "$mode" in
     *) echo "usage: demo.sh [idle]"; exit 2 ;;
 esac
 echo 'building...'
-cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-agent -p meshnet-relay -p meshnet-cli
+[ -n "${MESHNET_BUILT:-}" ] || cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-agent -p meshnet-relay -p meshnet-cli
 # Where "nobody" can reach them. Keys and logs stay in folders that only root can open.
 chmod 711 "$work"
 mkdir "$work/bin"
