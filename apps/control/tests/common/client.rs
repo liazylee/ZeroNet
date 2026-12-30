@@ -1,0 +1,164 @@
+//! A small HTTP client, and a device that uses it the way the contract asks for. Shared by
+//! the tests and `examples/device.rs`.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use http_body_util::{BodyExt, Full};
+use hyper::{Request, body::Bytes, client::conn::http1, header::AUTHORIZATION};
+use hyper_util::rt::TokioIo;
+use meshnet_control_domain::{
+    ErrorAnswer, Identity, Nonce, PeerId, Position, PublicKey, Registration, RegistrationAnswer,
+    SignedSnapshot, Snapshot,
+    request::{self, Asked},
+    snapshot::snapshot_target,
+};
+use tokio::{net::TcpStream, task::JoinHandle};
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub struct Answer {
+    pub status: u16,
+    pub signature: Option<String>,
+    pub body: Bytes,
+}
+
+impl Answer {
+    /// The word for programs in an answer that is not a success.
+    pub fn error(&self) -> Option<ErrorAnswer> {
+        serde_json::from_slice(&self.body).ok()
+    }
+}
+
+/// Ends the connection when the answer is no longer wanted.
+struct Connection(JoinHandle<()>);
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// One request on a connection of its own.
+pub async fn send(
+    address: &str,
+    method: &str,
+    target: &str,
+    authorization: &str,
+    body: &str,
+) -> Result<Answer, Error> {
+    let stream = TcpStream::connect(address).await?;
+    let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+    let _connection = Connection(tokio::spawn(async {
+        let _ = connection.await;
+    }));
+    let request = Request::builder()
+        .method(method)
+        .uri(target)
+        .header("host", address)
+        .header(AUTHORIZATION, authorization)
+        .body(Full::new(Bytes::from(body.to_owned())))?;
+    let answer = sender.send_request(request).await?;
+    Ok(Answer {
+        status: answer.status().as_u16(),
+        signature: match answer.headers().get("meshnet-signature") {
+            Some(signature) => Some(signature.to_str()?.to_owned()),
+            None => None,
+        },
+        body: answer.into_body().collect().await?.to_bytes(),
+    })
+}
+
+/// Milliseconds since 1970, by this computer's clock.
+pub fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("after 1970")
+        .as_millis() as u64
+}
+
+/// The device's side of the contract.
+#[derive(Clone)]
+pub struct Device {
+    /// `host:port` of the server.
+    pub address: String,
+    /// The key of the server. Known before the first contact, from the admin.
+    pub server: PeerId,
+    pub path: Identity,
+    pub tunnel_key: PublicKey,
+    /// What the server's clock shows more than ours. We use it for signing and never set
+    /// a clock by it.
+    pub clock_difference: i64,
+}
+
+/// What came back when asking for a snapshot.
+#[derive(Debug)]
+pub enum News {
+    Snapshot(Box<Snapshot>, SignedSnapshot),
+    Nothing,
+    /// Not a member: the error word and the sentence.
+    Refused(String, String),
+}
+
+impl Device {
+    pub fn authorization(&self, method: &str, target: &str, body: &str) -> (Nonce, String) {
+        let nonce = Nonce::random();
+        let time = now().saturating_add_signed(self.clock_difference);
+        let asked = Asked {
+            method,
+            target,
+            body: body.as_bytes(),
+        };
+        let header = request::sign(&self.path, self.server, time, nonce, asked);
+        (nonce, header)
+    }
+
+    /// Signs and sends. If the server finds our clock wrong, asks again with its time.
+    pub async fn ask(
+        &mut self,
+        method: &str,
+        target: &str,
+        body: &str,
+    ) -> Result<(Nonce, Answer), Error> {
+        for _ in 0..3 {
+            let (nonce, header) = self.authorization(method, target, body);
+            let answer = send(&self.address, method, target, &header, body).await?;
+            match answer.error().and_then(|error| error.server_time) {
+                Some(server_time) => self.clock_difference = server_time as i64 - now() as i64,
+                None => return Ok((nonce, answer)),
+            }
+        }
+        Err("the server keeps refusing our clock".into())
+    }
+
+    pub async fn register(&mut self, name: &str) -> Result<RegistrationAnswer, Error> {
+        let wish = Registration {
+            name: name.parse()?,
+            tunnel_key: self.tunnel_key,
+        };
+        let body = serde_json::to_string(&wish)?;
+        let (_, answer) = self.ask("POST", "/v1/device/register", &body).await?;
+        match answer.error() {
+            Some(error) => Err(error.message.into()),
+            None => Ok(serde_json::from_slice(&answer.body)?),
+        }
+    }
+
+    /// Asks for something newer than `held`, and accepts nothing that is not proved.
+    pub async fn news(&mut self, held: Option<Position>) -> Result<News, Error> {
+        let (request, answer) = self.ask("GET", &snapshot_target(held), "").await?;
+        match (answer.status, answer.error()) {
+            (200, _) => {
+                let signed = SignedSnapshot {
+                    signature: answer.signature.ok_or("no signature")?.parse()?,
+                    document: answer.body.to_vec(),
+                };
+                let snapshot = signed.open_answer(self.server, self.path.id(), request, held)?;
+                Ok(News::Snapshot(Box::new(snapshot), signed))
+            }
+            (204, _) => Ok(News::Nothing),
+            (403, Some(error)) => Ok(News::Refused(error.error, error.message)),
+            (status, error) => Err(format!("status {status}: {error:?}").into()),
+        }
+    }
+}
