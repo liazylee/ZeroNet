@@ -15,7 +15,7 @@ use meshnet_agent::{
     config_file::{self, LOOK_EVERY},
     keygen,
 };
-use meshnet_connectivity::{Endpoint, EndpointConfig, PathConfig, RelayConfig};
+use meshnet_connectivity::{ClientTls, Endpoint, EndpointConfig, PathConfig, RelayConfig};
 use meshnet_engine::{Config, Engine, Keys, PeerChanges};
 use tokio::sync::mpsc;
 
@@ -97,6 +97,13 @@ fn load(file: &Path) -> Result<Loaded, String> {
         let file = exposed.display();
         eprintln!("warning: other users can read {file}. Fix it with: chmod 600 {file}");
     }
+    let relay = config.connection().relay.as_ref();
+    if relay.is_some_and(|relay| relay.tls == ClientTls::None) {
+        eprintln!(
+            "warning: the relay is used without TLS, as the config says. Anyone on the way sees\n\
+             which devices talk and when, and can take over the connection."
+        );
+    }
     Ok(Loaded {
         file: file.to_owned(),
         text,
@@ -159,6 +166,7 @@ async fn run(file: &Path) -> Result<(), String> {
         relay: connection.relay.as_ref().map(|relay| RelayConfig {
             address: relay.address.clone(),
             name: relay.name.clone(),
+            tls: relay.tls.clone(),
         }),
         path: PathConfig::default(),
         // A path to a peer that leads through the tunnel would lead nowhere.

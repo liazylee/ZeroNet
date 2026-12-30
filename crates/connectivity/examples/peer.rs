@@ -12,7 +12,7 @@ use std::{
 };
 
 use meshnet_connectivity::{
-    Endpoint, EndpointConfig, Identity, PathConfig, PeerId, RelayConfig, Route,
+    ClientTls, Endpoint, EndpointConfig, Identity, PathConfig, PeerId, RelayConfig, Route,
 };
 use tokio::time::{interval, sleep};
 
@@ -75,6 +75,10 @@ async fn run(options: HashMap<&str, &str>) -> Result<()> {
         relay: Some(RelayConfig {
             address: option("--relay")?.into(),
             name: option("--relay-name")?.into(),
+            tls: match option("--relay-tls")? {
+                "none" => ClientTls::None,
+                fingerprint => ClientTls::Pinned(vec![fingerprint.parse()?]),
+            },
         }),
         path: PathConfig::default(),
         exclude: Vec::new(),

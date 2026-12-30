@@ -104,7 +104,8 @@ path_key_file = "path.key"            # secret: our postal address on the relay
 [connection]                          # for the agent program; the engine ignores it
 listen = "0.0.0.0:41000"              # local UDP port
 stun_server = "203.0.113.1:3478"      # tells us what our public address is
-relay = { address = "203.0.113.1:8080", name = "relay.example" }
+# The relay itself prints this line when it starts. "tls" is how we recognise it.
+relay = { address = "203.0.113.1:8080", name = "relay.example", tls = ["sha256:80fdbee8fdaafb5ed877aeb72720910ce411e50d63af59e355f82a2b07492b20"] }
 
 [[peers]]                             # one block for each other device
 name = "server"
@@ -132,6 +133,8 @@ rule 2: no device is named "sever"
 peer "server": 10.78.0.3 is outside the network 10.77.0.0/24
 peer "backup": the tunnel key is already used by peer "server"
 ```
+
+`tls` must be there. The [relay's page](08-relay-tls.md#three-things-a-config-can-say) explains its values.
 
 Private keys are never in this file, only the names of files that hold them. Error messages never repeat a key field, because someone may have pasted the wrong key there.
 
@@ -203,7 +206,7 @@ cargo test -p meshnet-engine
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-engine /root/.cargo/bin/cargo test -p meshnet-engine
 ```
 
-Expect 24 passes on each: 1 for the probe secret, 7 for the config, 16 for the engine. One more is skipped because it waits for the real 90 seconds. To run it, which takes about two and a half minutes at most:
+Expect 25 passes on each: 1 for the probe secret, 8 for the config, 16 for the engine. One more is skipped because it waits for the real 90 seconds. To run it, which takes about two and a half minutes at most:
 
 ```powershell
 cargo test -p meshnet-engine --test engine -- --ignored

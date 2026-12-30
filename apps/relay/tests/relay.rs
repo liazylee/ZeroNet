@@ -1,85 +1,34 @@
 //! The relay against real sockets on this machine.
 
-use std::{future::Future, net::SocketAddr, time::Duration};
+mod common;
 
+use std::time::Duration;
+
+use common::*;
 use futures_util::{SinkExt, StreamExt};
 use meshnet_connectivity::{
-    Endpoint, EndpointConfig, Identity, PathConfig, PeerId, ProbeKey, RelayConfig, Route,
+    ClientTls, Endpoint, EndpointConfig, Identity, PathConfig, ProbeKey, RelayConfig, Route,
     SendError,
     probe::{Kind, Probe},
-    relay_protocol::{
-        MAX_FRAME, MAX_PAYLOAD, WELCOME, decode_datagram, encode_datagram, encode_login,
-    },
+    relay_protocol::{MAX_FRAME, MAX_PAYLOAD, encode_login},
     stun,
 };
-use meshnet_relay::{Config, Relay, Traffic};
+use meshnet_relay::{Config, Traffic};
+use meshnet_tls::{Acceptor, Certificate, Connector};
 use tokio::{
-    net::{TcpListener, TcpSocket, TcpStream, UdpSocket},
+    net::{TcpSocket, TcpStream, UdpSocket},
     time::{sleep, timeout},
 };
-use tokio_tungstenite::{WebSocketStream, client_async, tungstenite::Message};
-
-const NAME: &str = "test-relay";
-type Client = WebSocketStream<TcpStream>;
-
-async fn start(config: Config) -> (Relay, SocketAddr) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let relay = Relay::new(config);
-    let server = relay.clone();
-    tokio::spawn(async move { server.serve(listener).await });
-    (relay, address)
-}
-
-/// Connects without any help from the real client, so tests can misbehave.
-/// Returns `None` if the relay does not welcome us.
-async fn login(relay: SocketAddr, identity: &Identity, name: &str) -> Option<Client> {
-    login_over(TcpStream::connect(relay).await.ok()?, identity, name).await
-}
-
-async fn login_over(tcp: TcpStream, identity: &Identity, name: &str) -> Option<Client> {
-    let (mut client, _) = client_async("ws://relay/", tcp).await.ok()?;
-    let challenge = client.next().await?.ok()?.into_data();
-    let login = encode_login(identity, name, challenge.as_ref().try_into().unwrap());
-    client.send(Message::binary(login)).await.ok()?;
-    (client.next().await?.ok()?.into_data() == WELCOME).then_some(client)
-}
-
-async fn receive(client: &mut Client) -> Option<(PeerId, Vec<u8>)> {
-    let message = timeout(Duration::from_secs(5), client.next())
-        .await
-        .expect("in time")?
-        .ok()?;
-    let (source, payload) = decode_datagram(&message.into_data())?;
-    Some((source, payload.to_vec()))
-}
-
-async fn send(client: &mut Client, to: &Identity, payload: &[u8]) {
-    client
-        .send(Message::Binary(encode_datagram(&to.id(), payload)))
-        .await
-        .unwrap();
-}
-
-async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
-    let waiting = async {
-        while !condition() {
-            sleep(Duration::from_millis(5)).await;
-        }
-    };
-    timeout(Duration::from_secs(5), waiting)
-        .await
-        .unwrap_or_else(|_| panic!("never happened: {what}"));
-}
-
-fn people<const N: usize>() -> [Identity; N] {
-    std::array::from_fn(|_| Identity::generate())
-}
+use tokio_tungstenite::{client_async, tungstenite::Message};
 
 #[tokio::test]
 async fn forwards_an_allowed_pair_and_stamps_the_source() {
     let [alice, bob] = people();
-    let (relay, address) = start(Config::new(NAME, vec![(alice.id(), bob.id())])).await;
+    let (relay, address) = start(
+        Config::new(NAME, vec![(alice.id(), bob.id())]),
+        Acceptor::plain(),
+    )
+    .await;
     let mut a = login(address, &alice, NAME).await.unwrap();
     let mut b = login(address, &bob, NAME).await.unwrap();
 
@@ -110,7 +59,7 @@ async fn forwards_an_allowed_pair_and_stamps_the_source() {
 async fn refuses_a_pair_that_is_not_allowed() {
     let [alice, bob, carol, dave] = people();
     let pairs = vec![(alice.id(), bob.id()), (carol.id(), dave.id())];
-    let (relay, address) = start(Config::new(NAME, pairs)).await;
+    let (relay, address) = start(Config::new(NAME, pairs), Acceptor::plain()).await;
     let mut b = login(address, &bob, NAME).await.unwrap();
     let mut a = login(address, &alice, NAME).await.unwrap();
     let mut c = login(address, &carol, NAME).await.unwrap();
@@ -125,7 +74,11 @@ async fn refuses_a_pair_that_is_not_allowed() {
 #[tokio::test]
 async fn refuses_identities_that_are_unknown_or_not_proven() {
     let [alice, bob, stranger] = people();
-    let (relay, address) = start(Config::new(NAME, vec![(alice.id(), bob.id())])).await;
+    let (relay, address) = start(
+        Config::new(NAME, vec![(alice.id(), bob.id())]),
+        Acceptor::plain(),
+    )
+    .await;
 
     assert!(login(address, &stranger, NAME).await.is_none(), "unknown");
     assert!(
@@ -149,7 +102,11 @@ async fn refuses_identities_that_are_unknown_or_not_proven() {
 #[tokio::test]
 async fn an_oversized_frame_ends_that_connection_only() {
     let [alice, bob] = people();
-    let (relay, address) = start(Config::new(NAME, vec![(alice.id(), bob.id())])).await;
+    let (relay, address) = start(
+        Config::new(NAME, vec![(alice.id(), bob.id())]),
+        Acceptor::plain(),
+    )
+    .await;
     let mut a = login(address, &alice, NAME).await.unwrap();
     let mut b = login(address, &bob, NAME).await.unwrap();
 
@@ -167,19 +124,23 @@ async fn an_oversized_frame_ends_that_connection_only() {
     assert_eq!(receive(&mut b).await, Some((alice.id(), b"back".to_vec())));
 }
 
+/// With TLS, which has buffers of its own between the relay and the sleeper.
 #[tokio::test]
 async fn a_client_that_stops_reading_does_not_slow_others() {
+    let folder = Folder::new("sleeper");
+    let certificate = Certificate::make(&folder).unwrap();
+    let connector = Connector::new(&ClientTls::Pinned(vec![certificate.fingerprint()]));
     let [alice, sleeper, bob] = people();
     let pairs = vec![(alice.id(), sleeper.id()), (alice.id(), bob.id())];
-    let (relay, address) = start(Config::new(NAME, pairs)).await;
+    let (relay, address) = start(Config::new(NAME, pairs), Acceptor::tls(&certificate)).await;
     // A small receive buffer fills quickly.
     let socket = TcpSocket::new_v4().unwrap();
     socket.set_recv_buffer_size(4096).unwrap();
-    let _asleep = login_over(socket.connect(address).await.unwrap(), &sleeper, NAME)
-        .await
-        .unwrap();
-    let mut a = login(address, &alice, NAME).await.unwrap();
-    let mut b = login(address, &bob, NAME).await.unwrap();
+    let tcp = socket.connect(address).await.unwrap();
+    let asleep = connector.connect("127.0.0.1", tcp).await.unwrap();
+    let _asleep = login_over(asleep, &sleeper, NAME).await.unwrap();
+    let mut a = login_tls(address, &connector, &alice).await.unwrap();
+    let mut b = login_tls(address, &connector, &bob).await.unwrap();
 
     let dropped = || relay.traffic(alice.id(), sleeper.id()).unwrap().dropped;
     timeout(Duration::from_secs(20), async {
@@ -207,7 +168,7 @@ async fn connections_over_the_limit_are_closed_and_slots_are_reused() {
     let [alice, bob, carol] = people();
     let mut config = Config::new(NAME, vec![(alice.id(), bob.id()), (alice.id(), carol.id())]);
     config.max_connections = 2;
-    let (relay, address) = start(config).await;
+    let (relay, address) = start(config, Acceptor::plain()).await;
     let a = login(address, &alice, NAME).await.unwrap();
     let _b = login(address, &bob, NAME).await.unwrap();
     assert!(login(address, &carol, NAME).await.is_none());
@@ -226,7 +187,11 @@ async fn connections_over_the_limit_are_closed_and_slots_are_reused() {
 #[tokio::test]
 async fn a_second_login_replaces_the_first() {
     let [alice, bob] = people();
-    let (relay, address) = start(Config::new(NAME, vec![(alice.id(), bob.id())])).await;
+    let (relay, address) = start(
+        Config::new(NAME, vec![(alice.id(), bob.id())]),
+        Acceptor::plain(),
+    )
+    .await;
     let mut old = login(address, &bob, NAME).await.unwrap();
     let mut new = login(address, &bob, NAME).await.unwrap();
     let mut a = login(address, &alice, NAME).await.unwrap();
@@ -240,18 +205,15 @@ async fn a_second_login_replaces_the_first() {
     );
 }
 
-async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
-    timeout(Duration::from_secs(10), future)
-        .await
-        .unwrap_or_else(|_| panic!("timed out: {what}"))
-}
-
-/// Everything together: STUN, probes and payload on one socket per side,
-/// starting on the relay and ending up direct, with no help from the caller.
+/// Everything together: TLS to the relay, and STUN, probes and payload on one socket per
+/// side, starting on the relay and ending up direct, with no help from the caller.
 #[tokio::test]
 async fn two_endpoints_start_on_the_relay_and_go_direct() {
     let [alice, bob] = people();
-    let (relay, relay_address) = start(Config::new(NAME, vec![(alice.id(), bob.id())])).await;
+    let folder = Folder::new("two-endpoints");
+    let certificate = Certificate::make(&folder).unwrap();
+    let config = Config::new(NAME, vec![(alice.id(), bob.id())]);
+    let (relay, relay_address) = start(config, Acceptor::tls(&certificate)).await;
     let stun_socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let stun_server = stun_socket.local_addr().unwrap();
     tokio::spawn(stun::serve(stun_socket));
@@ -264,6 +226,7 @@ async fn two_endpoints_start_on_the_relay_and_go_direct() {
             relay: Some(RelayConfig {
                 address: relay_address.to_string(),
                 name: NAME.into(),
+                tls: ClientTls::Pinned(vec![certificate.fingerprint()]),
             }),
             path: PathConfig {
                 fast_interval: Duration::from_millis(50),
