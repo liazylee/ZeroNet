@@ -209,18 +209,42 @@ async fn run(file: &Path) -> Result<(), String> {
     result.map_err(|failure| failure.to_string())
 }
 
-/// Completes when somebody wants us to end: Ctrl-C, or `kill` and service managers.
+/// Completes when somebody wants us to end: Ctrl-C, `kill` and service managers, or a
+/// terminal that was closed.
 #[cfg(unix)]
 fn stop_signal() -> io::Result<impl Future<Output = ()>> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    // Listening would undo what `nohup` does.
+    let mut hang_up = match ignores_hang_up() {
+        true => None,
+        false => Some(signal(SignalKind::hangup())?),
+    };
     Ok(async move {
+        let hung_up = async {
+            match &mut hang_up {
+                Some(signal) => signal.recv().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             _ = interrupt.recv() => {}
             _ = terminate.recv() => {}
+            _ = hung_up => {}
         }
     })
+}
+
+/// Whether we were started with this signal ignored. Only Linux says so in a file.
+#[cfg(unix)]
+fn ignores_hang_up() -> bool {
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let ignored = status.lines().find_map(|line| line.strip_prefix("SigIgn:"));
+    // One bit for each signal, and this one is number 1.
+    ignored
+        .and_then(|bits| u64::from_str_radix(bits.trim(), 16).ok())
+        .is_some_and(|bits| bits & 1 != 0)
 }
 
 /// Completes on Ctrl-C or Ctrl-Break. Windows has no other polite way to ask.
