@@ -1,6 +1,6 @@
 //! The device's side: opens connections and checks who answers.
 
-use std::{io, sync::Arc};
+use std::{io, mem::discriminant, sync::Arc};
 
 use thiserror::Error;
 use tokio::net::TcpStream;
@@ -25,7 +25,7 @@ use crate::{ClientTls, Fingerprint, Stream, VERSIONS, provider};
 pub struct Connector(Option<TlsConnector>);
 
 /// Why there is no connection, in words for the person who wrote the config.
-#[derive(Debug, Error)]
+#[derive(Debug, Clone, Error)]
 pub enum ConnectError {
     #[error("{0:?} is not a host name or an IP address")]
     BadHost(String),
@@ -49,7 +49,19 @@ pub enum ConnectError {
     #[error("it hung up when TLS began. Perhaps it runs without TLS, or is full")]
     HungUp,
     #[error("the TLS handshake failed: {0}")]
-    Failed(io::Error),
+    Failed(String),
+}
+
+impl ConnectError {
+    /// Whether both have the same cause. Details such as the time do not count.
+    pub fn same_kind(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::NotConfirmed(one), Self::NotConfirmed(two)) => {
+                discriminant(one) == discriminant(two)
+            }
+            _ => discriminant(self) == discriminant(other),
+        }
+    }
 }
 
 impl Connector {
@@ -99,7 +111,7 @@ fn explain(error: io::Error) -> ConnectError {
         },
         Some(rustls::Error::InvalidMessage(_)) => ConnectError::NotTls,
         None if error.kind() == io::ErrorKind::UnexpectedEof => ConnectError::HungUp,
-        _ => ConnectError::Failed(error),
+        _ => ConnectError::Failed(error.to_string()),
     }
 }
 
@@ -219,17 +231,21 @@ mod tests {
         visit("relay.example", "relay.example", 4000).await.unwrap();
         visit("192.0.2.1", "192.0.2.1", 4000).await.unwrap();
         visit("2001:db8::1", "2001:db8::1", 4000).await.unwrap();
-        let refusal = async |host, name, until| match visit(host, name, until).await {
-            Err(ConnectError::NotConfirmed(why)) => why,
-            other => panic!("{other:?}"),
-        };
+
+        let refusal = async |host, name, until| visit(host, name, until).await.unwrap_err();
+        let wrong_name = refusal("relay.example", "other.example", 4000).await;
+        let expired = refusal("relay.example", "relay.example", 2001).await;
         assert!(matches!(
-            refusal("relay.example", "other.example", 4000).await,
-            CertificateError::NotValidForNameContext { .. }
+            wrong_name,
+            ConnectError::NotConfirmed(CertificateError::NotValidForNameContext { .. })
         ));
         assert!(matches!(
-            refusal("relay.example", "relay.example", 2001).await,
-            CertificateError::ExpiredContext { .. }
+            expired,
+            ConnectError::NotConfirmed(CertificateError::ExpiredContext { .. })
         ));
+        // Somebody whose certificate has expired should still hear of an attacker's.
+        assert!(!expired.same_kind(&wrong_name));
+        let expired_earlier = refusal("relay.example", "relay.example", 2000).await;
+        assert!(expired.same_kind(&expired_earlier));
     }
 }

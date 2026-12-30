@@ -13,7 +13,7 @@ use std::{
 use common::*;
 use meshnet_connectivity::{
     ClientTls, Endpoint, EndpointConfig, Fingerprint, Identity, PathConfig, PathStatus, ProbeKey,
-    RelayConfig,
+    RelayConfig, RelayProblem,
 };
 use meshnet_relay::Config;
 use meshnet_tls::{Acceptor, CERTIFICATE_FILE, Certificate, ConnectError, Connector, KEY_FILE};
@@ -56,7 +56,7 @@ fn pinned(certificate: &Certificate) -> ClientTls {
 
 async fn problem_of(device: &Endpoint) -> String {
     eventually("a problem", || device.relay_problem().is_some()).await;
-    device.relay_problem().unwrap()
+    device.relay_problem().unwrap().to_string()
 }
 
 /// Accepts connections and keeps everything that can be read in them.
@@ -170,7 +170,7 @@ async fn a_device_gives_up_on_a_relay_that_says_nothing_and_tries_again() {
     let (_first, _) = within("an attempt", listener.accept()).await.unwrap();
     let (_second, _) = within("another attempt", listener.accept()).await.unwrap();
     let problem = device.relay_problem().unwrap();
-    assert!(problem.contains("does not answer in time"), "{problem}");
+    assert!(matches!(problem, RelayProblem::Silent), "{problem}");
 }
 
 fn copy(from: &Path, to: &Path, file: &str) {

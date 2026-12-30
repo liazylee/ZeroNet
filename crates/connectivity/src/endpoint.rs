@@ -37,7 +37,7 @@ use crate::{
     identity::{Identity, PeerId},
     path::{PathConfig, PathMachine, PathStatus, Route, first_sequence},
     probe::{self, ProbeKey},
-    relay_client::{self, Event},
+    relay_client::{self, Event, RelayProblem},
     relay_protocol::{MAX_PAYLOAD, encode_datagram},
     stun,
 };
@@ -143,7 +143,7 @@ pub struct Endpoint {
     received: mpsc::Receiver<(Weak<()>, Received)>,
     public_address: watch::Receiver<Option<SocketAddr>>,
     offered_addresses: watch::Receiver<Vec<SocketAddr>>,
-    relay_problem: watch::Receiver<Option<String>>,
+    relay_problem: watch::Receiver<Option<RelayProblem>>,
     drops: Arc<DropCounters>,
 }
 
@@ -220,9 +220,9 @@ impl Endpoint {
         self.offered_addresses.clone()
     }
 
-    /// Why the last attempt to log in to the relay failed, in words for people. `None`
-    /// before the first failure and after every success.
-    pub fn relay_problem(&self) -> Option<String> {
+    /// Why the last attempt to log in to the relay failed. `None` before the first
+    /// failure and after every success.
+    pub fn relay_problem(&self) -> Option<RelayProblem> {
         self.relay_problem.borrow().clone()
     }
 

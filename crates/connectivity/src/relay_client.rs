@@ -1,9 +1,9 @@
 //! Keeps one connection to the relay alive, reconnecting when it breaks.
 
-use std::{io, net::SocketAddr, time::Duration};
+use std::{fmt, io, mem::discriminant, net::SocketAddr, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
-use meshnet_tls::{ClientTls, Connector, Stream};
+use meshnet_tls::{ClientTls, ConnectError, Connector, Stream};
 use tokio::{
     net::TcpStream,
     sync::{mpsc, watch},
@@ -30,6 +30,46 @@ pub(crate) enum Event {
     Datagram(PeerId, Bytes),
 }
 
+/// Why there is no connection to the relay. Its text is for the person who wrote the
+/// config.
+#[derive(Debug, Clone)]
+pub enum RelayProblem {
+    Unreachable(String),
+    Silent,
+    /// TLS did not come about. Mostly: this is not our relay.
+    Tls(ConnectError),
+    /// Completes the sentence "it does not answer like a relay".
+    NotARelay(String),
+    /// Holds the name that the relay should have.
+    LoginRefused(String),
+}
+
+impl RelayProblem {
+    /// Whether both have the same cause. Details in the text may differ, and the one at
+    /// the other end can choose some of them.
+    pub fn same_kind(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Tls(one), Self::Tls(two)) => one.same_kind(two),
+            _ => discriminant(self) == discriminant(other),
+        }
+    }
+}
+
+impl fmt::Display for RelayProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unreachable(error) => write!(f, "cannot connect: {error}"),
+            Self::Silent => f.write_str("it does not answer in time"),
+            Self::Tls(error) => error.fmt(f),
+            Self::NotARelay(why) => write!(f, "it does not answer like a relay{why}"),
+            Self::LoginRefused(name) => write!(
+                f,
+                "it refuses the login. Is its name {name:?}, and does it allow this device?"
+            ),
+        }
+    }
+}
+
 /// Runs until the endpoint goes away. `outgoing` holds ready-made frames, `problem` why
 /// the last attempt failed.
 pub(crate) async fn run(
@@ -37,7 +77,7 @@ pub(crate) async fn run(
     identity: Identity,
     mut outgoing: mpsc::Receiver<Bytes>,
     events: mpsc::Sender<Event>,
-    problem: watch::Sender<Option<String>>,
+    problem: watch::Sender<Option<RelayProblem>>,
 ) {
     let connector = Connector::new(&config.tls);
     let mut retry = FIRST_RETRY;
@@ -48,7 +88,7 @@ pub(crate) async fn run(
             connect(&config, &connector, &identity),
         )
         .await
-        .unwrap_or_else(|_| Err("it does not answer in time".into()));
+        .unwrap_or(Err(RelayProblem::Silent));
         match login {
             Ok((stream, address)) => {
                 problem.send_replace(None);
@@ -79,8 +119,8 @@ async fn connect(
     config: &RelayConfig,
     connector: &Connector,
     identity: &Identity,
-) -> Result<(WebSocketStream<Stream>, SocketAddr), String> {
-    let unreachable = |error: io::Error| format!("cannot connect: {error}");
+) -> Result<(WebSocketStream<Stream>, SocketAddr), RelayProblem> {
+    let unreachable = |error: io::Error| RelayProblem::Unreachable(error.to_string());
     let tcp = TcpStream::connect(&config.address)
         .await
         .map_err(unreachable)?;
@@ -92,34 +132,27 @@ async fn connect(
     let stream = connector
         .connect(host, tcp)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(RelayProblem::Tls)?;
 
     // From here on we know who listens, unless the config asks for no TLS.
     let url = format!("ws://{}/", config.address);
     let (mut stream, _) = client_async_with_config(url, stream, Some(protocol::websocket_config()))
         .await
-        .map_err(|error| match config.tls {
-            ClientTls::None => {
-                format!("it does not answer like a relay without TLS, as `tls` says: {error}")
-            }
-            _ => format!("it does not answer like a relay: {error}"),
+        .map_err(|error| {
+            RelayProblem::NotARelay(match config.tls {
+                ClientTls::None => format!(" without TLS, as `tls` says: {error}"),
+                _ => format!(": {error}"),
+            })
         })?;
 
-    let refused = || {
-        format!(
-            "it refuses the login. Is its name {:?}, and does it allow this device?",
-            config.name
-        )
+    let other_login = || RelayProblem::NotARelay(": it does not begin the login".into());
+    let Some(Ok(challenge)) = stream.next().await else {
+        return Err(other_login());
     };
-    let challenge = match stream.next().await {
-        Some(Ok(message)) => message.into_data(),
-        _ => return Err("it hung up before the login".into()),
-    };
-    let challenge = challenge
-        .as_ref()
-        .try_into()
-        .map_err(|_| "it does not speak our login")?;
+    let challenge = challenge.into_data();
+    let challenge = challenge.as_ref().try_into().map_err(|_| other_login())?;
     let login = protocol::encode_login(identity, &config.name, &challenge);
+    let refused = || RelayProblem::LoginRefused(config.name.clone());
     stream
         .send(Message::binary(login))
         .await
