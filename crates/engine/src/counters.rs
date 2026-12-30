@@ -12,7 +12,7 @@ pub enum DropReason {
     Ipv6,
     #[error("{0}")]
     Unparseable(ParseError),
-    /// Outgoing: no peer has this address. Incoming: it is not ours.
+    /// Outgoing: no peer has or publishes this address. Incoming: neither do we.
     #[error("nobody here has the address {0}")]
     WrongDestination(Ipv4Addr),
     #[error("{0}")]

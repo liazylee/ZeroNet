@@ -1,6 +1,6 @@
 # 03: Addresses, route conflicts and access rules
 
-> **This is decision logic only.** The code answers "may this packet pass?" and "do these networks clash?". The [engine](04-engine.md) asks the first question for every packet, and the [agent](05-agent.md) runs that engine. Nothing asks the second question yet, so clashes are not detected in practice.
+> **This is decision logic only.** The code answers "may this packet pass?" and "do these networks clash?". The [engine](04-engine.md) asks the first question for every packet, and the [agent](05-agent.md) runs that engine. The agent also asks the second one, for networks behind a [gateway](07-subnet-gateway.md).
 
 ## First, what does `192.168.10.0/24` mean?
 
@@ -177,17 +177,17 @@ What it means: a full 1 Gbit/s connection carries about 89,000 large packets per
 
 **Does not work yet:**
 
-- **This part does not enforce anything itself.** The [engine](04-engine.md) does: it calls it for every packet, in both directions, with the proven identity of the sender. Conflict detection is not used by any program yet.
+- **This part does not enforce anything itself.** The [engine](04-engine.md) does: it calls it for every packet, in both directions, with the proven identity of the sender. The [agent](07-subnet-gateway.md) checks networks behind gateways for conflicts every few seconds. Nothing checks yet whether the virtual network itself clashes with a real one.
 - **This part saves nothing itself.** The [control server](06-control-server.md) keeps addresses, resting periods and rules in its database, and rebuilds the pool from there. Open flows are forgotten when a program restarts.
 - **IPv4 only.** Of the protocols, only TCP, UDP and ping can be allowed.
 - **Network error messages are refused**, including "your packet is too big". Some connections could stall until that is handled.
 - **E cannot start a conversation with B.** It has no identity of its own to put in a rule.
 - **Closed TCP connections are not noticed.** Their flow stays until it times out.
 - **No limit per device.** One permitted device could fill the flow table and block new flows for everyone.
-- **An approved route is not checked here.** A rule can name any block behind a gateway. The [control server](06-control-server.md) must make sure that block was published and approved, and does not know published blocks yet.
+- **An approved route is not checked here.** For this part, a rule can name any block behind a gateway. The [config](04-engine.md#3-the-config-file) allows only blocks that this gateway publishes. Whether it may publish them, nobody decides yet. The [control server](06-control-server.md) shall do that one day, but does not know such blocks so far.
 - **Rules have no end date.** They last until revoked.
 
-**Unproven:** behaviour under real traffic or many threads, and speed beyond 300 peers. A conflict is only found if we are told about the network: nothing reads a computer's real Wi-Fi address yet.
+**Unproven:** behaviour under real traffic or many threads, and speed beyond 300 peers. A conflict is only found if we are told about the network. The agent reads the computer's networks from its routing table.
 
 ## 6. Where is the code?
 

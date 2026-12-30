@@ -59,6 +59,8 @@ pub struct Parts<C> {
     pub first_peers: PeerChanges,
     pub endpoint: Endpoint,
     pub reloads: mpsc::Receiver<Reload>,
+    /// Hears each new config, once it is in force. Must not wait for anything.
+    pub config_changed: Box<dyn Fn(&Config) + Send>,
 }
 
 /// Why the agent stopped without being asked to.
@@ -79,8 +81,8 @@ impl fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
-/// Runs until `stop` completes or something breaks. When this returns, the card
-/// and the network connection are gone. `say` gets short lines for people.
+/// Runs until `stop` completes or something breaks. When this returns, it has let
+/// go of the card and the network connection. `say` gets short lines for people.
 pub async fn run<C: Card>(
     parts: Parts<C>,
     say: impl Fn(String),
@@ -92,6 +94,7 @@ pub async fn run<C: Card>(
         first_peers,
         endpoint,
         mut reloads,
+        config_changed,
     } = parts;
     let (queue, mut from_card) = mpsc::channel(CARD_QUEUE);
     let queue_full = Arc::new(AtomicU64::new(0));
@@ -107,6 +110,7 @@ pub async fn run<C: Card>(
         reported: Totals::default(),
         next_report: Instant::now() + REPORT_EVERY,
         report_wait: REPORT_EVERY,
+        config_changed,
         say,
     };
 
@@ -174,6 +178,7 @@ struct Agent<C, S> {
     reported: Totals,
     next_report: Instant,
     report_wait: Duration,
+    config_changed: Box<dyn Fn(&Config) + Send>,
     say: S,
 }
 
@@ -318,6 +323,7 @@ impl<C: Card, S: Fn(String)> Agent<C, S> {
             Ok(changes) => {
                 // From here on, the new rules are in force.
                 (self.say)(difference(&old, self.engine.config()));
+                (self.config_changed)(self.engine.config());
                 self.change_peers(changes).await
             }
             Err(why) => {
@@ -395,6 +401,9 @@ fn describe(name: &str, status: &PathStatus, usable: Option<Route>) -> String {
 fn difference(old: &Config, new: &Config) -> String {
     let find = |config: &Config, id: DeviceId| config.peers().iter().find(|p| p.id == id).cloned();
     let mut parts = Vec::new();
+    if old.device().publishes != new.device().publishes {
+        parts.push("what this device publishes changed".into());
+    }
     for peer in old.peers() {
         match find(new, peer.id) {
             None => parts.push(format!("peer {} removed", peer.name)),

@@ -14,6 +14,8 @@ use meshnet_agent::{
     card,
     config_file::{self, LOOK_EVERY},
     keygen,
+    lans::{self, ThisComputer},
+    local_networks::local_networks,
 };
 use meshnet_connectivity::{ClientTls, Endpoint, EndpointConfig, PathConfig, RelayConfig};
 use meshnet_engine::{Config, Engine, Keys, PeerChanges};
@@ -122,19 +124,30 @@ fn check(file: &Path) -> Result<(), String> {
         summary(&config),
         keygen::peer_entry(keys.tunnel.public_key(), keys.path.id())
     );
+    // Only a hint: the file may be meant for another computer, or for another day.
+    let networks = local_networks(card::NAME).unwrap_or_default();
+    for (prefix, way) in lans::ways(&config, &networks) {
+        if let Err(why) = way {
+            eprintln!("warning: {prefix} would not be published: {why}");
+        }
+    }
     Ok(())
 }
 
 fn summary(config: &Config) -> String {
     let device = config.device();
-    format!(
+    let mut text = format!(
         "{} is {} in {}, peers: {}, rules: {}",
         device.name,
         device.address,
         device.network,
         config.peers().len(),
         config.rules().len()
-    )
+    );
+    for prefix in &device.publishes {
+        text += &format!(", gateway to {prefix}");
+    }
+    text
 }
 
 #[tokio::main]
@@ -158,7 +171,6 @@ async fn run(file: &Path) -> Result<(), String> {
 
     // If any step below fails, returning drops what the earlier ones made.
     let connection = config.connection();
-    let network = config.device().network.net();
     let endpoint = Endpoint::bind(EndpointConfig {
         bind: connection.listen,
         identity: keys.path,
@@ -170,12 +182,16 @@ async fn run(file: &Path) -> Result<(), String> {
         }),
         path: PathConfig::default(),
         // A path to a peer that leads through the tunnel would lead nowhere.
-        exclude: vec![network.network().into()..=network.broadcast().into()],
+        exclude: vec![lans::range(config.device().network)],
     })
     .await
     .map_err(|error| format!("cannot use udp {}: {error}", connection.listen))?;
     let listening = endpoint.local_address();
-    let card = Arc::new(card::create(config.device())?);
+    // We keep it until everything is put back, so that the next agent waits for that.
+    let card = Arc::new(card::create(config.device(), say).await?);
+    let computer = ThisComputer::new(&config, endpoint.excluder(), say)
+        .map_err(|error| format!("cannot put back what a killed run left behind: {error}"))?;
+    let lans = lans::start(computer, config.clone(), lans::LOOK_EVERY, say).await?;
     say(format!(
         "ready: {}; card {}, udp {listening}",
         summary(&config),
@@ -185,31 +201,58 @@ async fn run(file: &Path) -> Result<(), String> {
     let (reloads, reload_queue) = mpsc::channel(1);
     let watcher = tokio::spawn(config_file::watch(file, text, LOOK_EVERY, reloads));
     let parts = Parts {
-        card,
+        card: Arc::clone(&card),
         engine,
         first_peers,
         endpoint,
         reloads: reload_queue,
+        config_changed: Box::new(lans.config_changed()),
     };
     let (totals, result) = agent::run(parts, say, stop).await;
     watcher.abort();
+    lans.stop().await;
+    drop(card);
     say(format!("total {totals}"));
     say(format!("stopped, card {} removed", card::NAME));
     result.map_err(|failure| failure.to_string())
 }
 
-/// Completes when somebody wants us to end: Ctrl-C, or `kill` and service managers.
+/// Completes when somebody wants us to end: Ctrl-C, `kill` and service managers, or a
+/// terminal that was closed.
 #[cfg(unix)]
 fn stop_signal() -> io::Result<impl Future<Output = ()>> {
     use tokio::signal::unix::{SignalKind, signal};
     let mut interrupt = signal(SignalKind::interrupt())?;
     let mut terminate = signal(SignalKind::terminate())?;
+    // Listening would undo what `nohup` does.
+    let mut hang_up = match ignores_hang_up() {
+        true => None,
+        false => Some(signal(SignalKind::hangup())?),
+    };
     Ok(async move {
+        let hung_up = async {
+            match &mut hang_up {
+                Some(signal) => signal.recv().await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             _ = interrupt.recv() => {}
             _ = terminate.recv() => {}
+            _ = hung_up => {}
         }
     })
+}
+
+/// Whether we were started with this signal ignored. Only Linux says so in a file.
+#[cfg(unix)]
+fn ignores_hang_up() -> bool {
+    let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let ignored = status.lines().find_map(|line| line.strip_prefix("SigIgn:"));
+    // One bit for each signal, and this one is number 1.
+    ignored
+        .and_then(|bits| u64::from_str_radix(bits.trim(), 16).ok())
+        .is_some_and(|bits| bits & 1 != 0)
 }
 
 /// Completes on Ctrl-C or Ctrl-Break. Windows has no other polite way to ask.

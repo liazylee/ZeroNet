@@ -9,6 +9,7 @@ given, it always holds the number of bytes received so far.
 """
 
 import hashlib
+import os
 import socket
 import sys
 import threading
@@ -50,8 +51,10 @@ def get(address, port, progress=None):
             digest.update(data)
             received += len(data)
             if progress:
-                with open(progress, "w") as file:
+                # In one step, so that nobody finds it empty.
+                with open(progress + ".new", "w") as file:
                     file.write(str(received))
+                os.replace(progress + ".new", progress)
     print(f"bytes={received} seconds={last - start:.2f} longest_pause={longest:.2f} sha256={digest.hexdigest()}")
 
 

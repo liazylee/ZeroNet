@@ -371,6 +371,35 @@ async fn removing_a_peer_stops_probes_and_excluded_addresses_get_none() {
             .unwrap();
     }
 
+    // The other way round: what was fine is excluded, and what was excluded is tried.
+    let exclude = |range| {
+        let excluder = a.excluder();
+        tokio::task::spawn_blocking(move || excluder.set(vec![range]))
+    };
+    let used = "127.0.0.1".parse().unwrap();
+    within("exclude", exclude(used..=used))
+        .await
+        .unwrap()
+        .unwrap();
+    while elsewhere.try_recv_from(&mut buffer).is_ok() {}
+    let more = timeout(Duration::from_millis(300), elsewhere.recv_from(&mut buffer)).await;
+    assert!(more.is_err(), "still probing");
+    if let Ok(excluded) = &excluded {
+        // From 127.0.0.1 to 127.0.0.2 works on both systems.
+        within("probe", excluded.recv_from(&mut buffer))
+            .await
+            .unwrap();
+        let excluded_again = "127.0.0.2".parse().unwrap();
+        within("exclude", exclude(excluded_again..=excluded_again))
+            .await
+            .unwrap()
+            .unwrap();
+        while excluded.try_recv_from(&mut buffer).is_ok() {}
+        within("probe", elsewhere.recv_from(&mut buffer))
+            .await
+            .unwrap();
+    }
+
     a.remove_peer(bob.id()).await.unwrap();
     a.remove_peer(carol.id()).await.unwrap();
     // Whatever was sent before that has arrived by now.

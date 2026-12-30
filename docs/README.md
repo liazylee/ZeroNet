@@ -19,6 +19,7 @@ MeshNet is a learning project: build a mesh VPN to understand the technology and
 | 4 | [The engine](features/04-engine.md) | Joins identity, access rules and tunnel; tested in memory on Windows and Linux |
 | 5 | [The agent](features/05-agent.md) | The first program you can run; works in the Linux lab, its network card is untested on Windows |
 | 6 | [The control server](features/06-control-server.md) | Knows who is in the network; runs on Windows and Linux, but only an example program talks to it so far |
+| 7 | [The subnet gateway](features/07-subnet-gateway.md) | Reaches machines that cannot run MeshNet, through a Linux gateway; works in the Linux lab |
 | 8 | [TLS for the relay](features/08-relay-tls.md) | TLS 1.3 with a self-made certificate that every device knows; tested on Windows and Linux, attacked in the Linux lab |
 
 ## Every feature page answers
@@ -40,7 +41,7 @@ A feature is finished only when its page is, and its commands have been run as w
 Traps we found:
 - A simulated router must **drop** uninvited incoming packets in its `input` chain, or hole punching fails for a reason real routers don't have.
 - This kernel has no `netem`. Packet loss can be made with an nft rule (`numgen random mod 100 < 5 drop`); delay must be injected in our own test code.
-- The clock in WSL can jump. Measure time with `/proc/uptime`, not the time of day.
+- The clock in WSL can jump. We measured 12.5 seconds ahead for a tenth of a second, every five seconds. Measure time with `/proc/uptime`, not the time of day, and suspect the clock when a test fails once in fifty runs.
 - Network namespaces do not separate processes: `pkill` in one also hits programs in the others.
 
 ## The original plan

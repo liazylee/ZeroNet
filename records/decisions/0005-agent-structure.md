@@ -34,7 +34,7 @@ in:  best path -> decrypt, proves who sent it -> allowed? -> virtual card
 Peers behind routers must also learn each other's addresses at run time. They will send them over the relay, authenticated like probes, as Tailscale does.
 
 ## Left for later
-IPv6 inside the network, "packet too big" messages (we use a card size of 1280 everywhere), and devices whose clock went backwards.
+IPv6 inside the network, and "packet too big" messages (we use a card size of 1280 everywhere). Devices whose clock went backwards were on this list too; since 2026-12-30 their peers [call them back](../../docs/features/04-engine.md#a-clock-that-was-set-back).
 
 ## Revisit if
 A measurement shows encryption filling one core below the speed we need, or tun-rs fails its first Windows test.
