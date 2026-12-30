@@ -47,6 +47,8 @@ fn errors_name_the_entry() {
     let cases = [
         ("name = \"b\"", "name = \"a\"", r#"peer "a": the name is already used by peer "a""#.into()),
         ("name = \"b\"", "name = \"\"", r#"peer "": the name is empty"#.into()),
+        ("name = \"b\"", r#"name = "b\u001b[2J\n""#, r#"peer "b\u{1b}[2J\n": a name must not contain control characters, such as a line end"#.into()),
+        ("name = \"me\"", r#"name = "me\u009b""#, "this device: a name must not contain control characters, such as a line end".into()),
         ("id = 3", "id = 2", r#"peer "b": the device id is already used by peer "a""#.into()),
         ("id = 3", "id = 1", r#"peer "b": the device id is already used by this device"#.into()),
         (b_key.as_str(), a_key.as_str(), r#"peer "b": the tunnel key is already used by peer "a""#.into()),

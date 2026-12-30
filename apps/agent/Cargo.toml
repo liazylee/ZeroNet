@@ -9,6 +9,7 @@ meshnet-connectivity = { version = "0.1.0", path = "../../crates/connectivity" }
 meshnet-engine = { version = "0.1.0", path = "../../crates/engine" }
 meshnet-gateway = { version = "0.1.0", path = "../../crates/gateway" }
 meshnet-ipam = { version = "0.1.0", path = "../../crates/ipam" }
+meshnet-telemetry = { version = "0.1.0", path = "../../crates/telemetry" }
 route_manager = "0.2.19"
 tokio = { version = "1.55.1", features = ["macros", "rt-multi-thread", "sync", "time", "signal", "net", "fs"] }
 

@@ -250,6 +250,8 @@ relay = { address = "PUBLIC-ADDRESS-OF-THIS-COMPUTER:8080", name = "my-relay", t
 | `it refuses the login` | TLS is fine. The relay's `--name` or `--allow` does not match |
 | `cannot connect`, or `it does not answer in time` | Wrong address, a firewall, or the relay is not running |
 
+[`meshnet diagnose`](09-status-and-diagnose.md) shows the same reason, with what to do about it.
+
 **With a public authority**, let a program such as certbot get the certificate, and copy its `privkey.pem` to `tls.key` and its `fullchain.pem` to `tls.crt` after every renewal. In the configs write `tls = "public-ca"` and the relay's domain name as its address. **We have not tried this with a real certificate.**
 
 ## 5. What works, what doesn't, what is unproven

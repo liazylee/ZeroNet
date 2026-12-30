@@ -265,6 +265,7 @@ impl Endpoint {
             reason: crate::path::Reason::Start,
             rtt: None,
             relay_connected: false,
+            last_answer: None,
         };
         let (sender, status) = watch::channel(initial);
         self.command(Command::AddPeer(peer, key, sender)).await?;

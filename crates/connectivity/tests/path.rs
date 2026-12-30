@@ -229,6 +229,28 @@ fn recovers_after_a_long_outage_too() {
     assert_eq!(network.alice(), Route::Direct(address(1)));
 }
 
+/// The route stays "relay" when the peer disappears, so the age of its last answer is the
+/// only sign.
+#[test]
+fn the_last_answer_tells_whether_the_peer_is_still_there() {
+    let gone_at = Duration::from_secs(60);
+    let mut network = Network::new(|_| false);
+    network.relay_works = Box::new(move |t| t < gone_at);
+    let age = |network: &Network| {
+        let answer = network.machines[0].status().last_answer;
+        answer.map(|answer| network.now - answer)
+    };
+    assert_eq!(age(&network), None);
+    for second in 1..=60 {
+        network.run_until(Duration::from_secs(second));
+        assert!(age(&network).unwrap() <= Duration::from_secs(5));
+    }
+    network.run_until(gone_at + Duration::from_secs(30));
+    let status = network.machines[0].status();
+    assert_eq!((status.route, status.rtt), (Route::Relay, Some(ms(80))));
+    assert!(age(&network).unwrap() >= Duration::from_secs(30));
+}
+
 #[test]
 fn a_direct_path_that_keeps_coming_and_going_does_not_cause_flapping() {
     // Four seconds up, four seconds down, for ten minutes: 75 cycles.
@@ -556,6 +578,31 @@ fn recorded_pings_are_hardly_answered_and_cannot_move_the_path() {
     // Bob's own address is answered, because he might have restarted; the attacker never.
     assert_eq!(pongs, [Route::Direct(address(1)); 51]);
     assert_eq!(bench.alice.route(), Route::Relay);
+}
+
+/// Only an answer to our own question is a sign of life. Anybody can send us recordings.
+#[test]
+fn pings_do_not_count_as_a_sign_of_life() {
+    let mut bench = Bench::new();
+    let ping = Probe {
+        kind: Kind::Ping,
+        sender: BOB,
+        transaction: [7; 12],
+        sequence: 5,
+    }
+    .seal(&key(), &ALICE);
+    assert_eq!(bench.receive(address(1), &ping), Ok(Kind::Ping));
+    assert_eq!(bench.receive(address(1), &ping), Err(Rejected::Replayed));
+    assert_eq!(bench.alice.status().last_answer, None);
+
+    let answered = pong_to(&bench.next_direct_ping()).seal(&key(), &ALICE);
+    bench.receive(address(1), &answered).unwrap();
+    let heard = bench.alice.status().last_answer;
+    assert_eq!(heard, Some(bench.now));
+    bench.now += ms(5000);
+    assert!(bench.receive(address(1), &answered).is_err());
+    assert_eq!(bench.receive(address(1), &ping), Err(Rejected::Replayed));
+    assert_eq!(bench.alice.status().last_answer, heard);
 }
 
 #[test]

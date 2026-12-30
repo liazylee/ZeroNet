@@ -159,7 +159,7 @@ start_relay() { # start_relay --no-tls | --tls FOLDER
     wait_for 5 '^relay = ' "$dir/relay.log"
 }
 start_agent() {
-    in_ns "$1" "$agent" run "$dir/$1/agent.toml" >"$dir/$1.log" 2>&1 &
+    in_ns "$1" "$agent" run "$dir/$1/agent.toml" --socket "$dir/$1/agent.sock" >"$dir/$1.log" 2>&1 &
     wait_for 5 'ready:' "$dir/$1.log"
 }
 stop_agent() {

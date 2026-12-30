@@ -1,6 +1,6 @@
 # 03: Addresses, route conflicts and access rules
 
-> **This is decision logic only.** The code answers "may this packet pass?" and "do these networks clash?". The [engine](04-engine.md) asks the first question for every packet, and the [agent](05-agent.md) runs that engine. The agent also asks the second one, for networks behind a [gateway](07-subnet-gateway.md).
+> **This is decision logic only.** The code answers "may this packet pass?" and "do these networks clash?". The [engine](04-engine.md) asks the first question for every packet, and the [agent](05-agent.md) runs that engine. The agent also asks the second one every few seconds: for networks behind a [gateway](07-subnet-gateway.md), and for [the virtual network itself](09-status-and-diagnose.md#two-networks-with-the-same-addresses).
 
 ## First, what does `192.168.10.0/24` mean?
 
@@ -177,7 +177,7 @@ What it means: a full 1 Gbit/s connection carries about 89,000 large packets per
 
 **Does not work yet:**
 
-- **This part does not enforce anything itself.** The [engine](04-engine.md) does: it calls it for every packet, in both directions, with the proven identity of the sender. The [agent](07-subnet-gateway.md) checks networks behind gateways for conflicts every few seconds. Nothing checks yet whether the virtual network itself clashes with a real one.
+- **This part does not enforce anything itself.** The [engine](04-engine.md) does: it calls it for every packet, in both directions, with the proven identity of the sender. The agent looks for conflicts every few seconds. A network behind a [gateway](07-subnet-gateway.md) then gives way to a real one here. About the virtual network itself it only [warns](09-status-and-diagnose.md).
 - **This part saves nothing itself.** The [control server](06-control-server.md) keeps addresses, resting periods and rules in its database, and rebuilds the pool from there. Open flows are forgotten when a program restarts.
 - **IPv4 only.** Of the protocols, only TCP, UDP and ping can be allowed.
 - **Network error messages are refused**, including "your packet is too big". Some connections could stall until that is handled.

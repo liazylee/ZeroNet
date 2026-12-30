@@ -1,4 +1,4 @@
-//! `meshnet-agent keygen <folder> | check <config> | run <config>`
+//! `meshnet-agent keygen <folder> | check <config> | run <config> [--socket <place>]`
 
 use std::{
     fs,
@@ -6,37 +6,40 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use meshnet_agent::{
     agent::{self, Parts},
-    card,
+    card, clashes,
     config_file::{self, LOOK_EVERY},
     keygen,
     lans::{self, ThisComputer},
     local_networks::local_networks,
+    status::{Publisher, Sources},
 };
 use meshnet_connectivity::{ClientTls, Endpoint, EndpointConfig, PathConfig, RelayConfig};
 use meshnet_engine::{Config, Engine, Keys, PeerChanges};
+use meshnet_telemetry::{Listener, Location, printable, serve};
 use tokio::sync::mpsc;
 
 const USAGE: &str = "usage:
   meshnet-agent keygen <folder>    create this device's two secret keys
   meshnet-agent check <config>     look for mistakes, change nothing
-  meshnet-agent run <config>       join the virtual network until Ctrl-C";
+  meshnet-agent run <config>       join the virtual network until Ctrl-C
+
+  run <config> --socket <place>    answer `meshnet --socket <place>` there, instead of at
+                                   the usual place";
 
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    let [command, path] = &arguments[..] else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
-    };
-    let path = Path::new(path);
-    let result = match command.to_str() {
-        Some("keygen") => keygen(path),
-        Some("check") => check(path),
-        Some("run") => run(path),
+    let result = match &arguments[..] {
+        [command, folder] if command == "keygen" => keygen(Path::new(folder)),
+        [command, config] if command == "check" => check(Path::new(config)),
+        [command, config] if command == "run" => run(Path::new(config), &Location::default()),
+        [command, config, option, place] if command == "run" && option == "--socket" => {
+            Location::try_from(place.clone()).and_then(|place| run(Path::new(config), &place))
+        }
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -124,8 +127,11 @@ fn check(file: &Path) -> Result<(), String> {
         summary(&config),
         keygen::peer_entry(keys.tunnel.public_key(), keys.path.id())
     );
-    // Only a hint: the file may be meant for another computer, or for another day.
+    // Only hints: the file may be meant for another computer, or for another day.
     let networks = local_networks(card::NAME).unwrap_or_default();
+    for clash in clashes::find(config.device().network, &networks) {
+        eprintln!("warning: address clash: {clash}");
+    }
     for (prefix, way) in lans::ways(&config, &networks) {
         if let Err(why) = way {
             eprintln!("warning: {prefix} would not be published: {why}");
@@ -138,7 +144,7 @@ fn summary(config: &Config) -> String {
     let device = config.device();
     let mut text = format!(
         "{} is {} in {}, peers: {}, rules: {}",
-        device.name,
+        printable(&device.name),
         device.address,
         device.network,
         config.peers().len(),
@@ -151,12 +157,11 @@ fn summary(config: &Config) -> String {
 }
 
 #[tokio::main]
-async fn run(file: &Path) -> Result<(), String> {
+async fn run(file: &Path, place: &Location) -> Result<(), String> {
     let started = Instant::now();
     // Nobody may be reading what we print. That is no reason to stop.
     let say = move |line: String| {
-        let seconds = started.elapsed().as_secs_f64();
-        let _ = writeln!(io::stdout(), "[{seconds:8.2}s] {line}");
+        let _ = writeln!(io::stdout(), "{}", log_line(started.elapsed(), &line));
     };
     let Loaded {
         file,
@@ -200,6 +205,20 @@ async fn run(file: &Path) -> Result<(), String> {
 
     let (reloads, reload_queue) = mpsc::channel(1);
     let watcher = tokio::spawn(config_file::watch(file, text, LOOK_EVERY, reloads));
+    let (status, latest_status) = Publisher::new(Sources {
+        started,
+        listening,
+        public_address: endpoint.public_address(),
+        networks: lans.found(),
+    });
+    // Carrying traffic matters more than being asked about it.
+    let server = match Listener::bind(place) {
+        Ok(listener) => Some(tokio::spawn(serve(listener, latest_status))),
+        Err(error) => {
+            say(format!("`meshnet status` will not work: {error}"));
+            None
+        }
+    };
     let parts = Parts {
         card: Arc::clone(&card),
         engine,
@@ -207,14 +226,27 @@ async fn run(file: &Path) -> Result<(), String> {
         endpoint,
         reloads: reload_queue,
         config_changed: Box::new(lans.config_changed()),
+        status,
     };
     let (totals, result) = agent::run(parts, say, stop).await;
     watcher.abort();
+    if let Some(server) = server {
+        server.abort();
+        // The socket is gone when this returns, so before the next agent can have the card.
+        let _ = server.await;
+    }
     lans.stop().await;
     drop(card);
     say(format!("total {totals}"));
     say(format!("stopped, card {} removed", card::NAME));
     result.map_err(|failure| failure.to_string())
+}
+
+/// Some words in a message come from others, such as the reason why the relay failed, and a
+/// terminal obeys what is in them. A few messages have several lines, on purpose.
+fn log_line(uptime: Duration, message: &str) -> String {
+    let lines: Vec<_> = message.split('\n').map(printable).collect();
+    format!("[{:8.2}s] {}", uptime.as_secs_f64(), lines.join("\n"))
 }
 
 /// Completes when somebody wants us to end: Ctrl-C, `kill` and service managers, or a
@@ -266,4 +298,18 @@ fn stop_signal() -> io::Result<impl Future<Output = ()>> {
             _ = terminate.recv() => {}
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_message_can_control_the_terminal() {
+        let message = "relay: \x1b[2J\r. Run:\n    nft \u{9b}1m";
+        assert_eq!(
+            log_line(Duration::from_millis(1500), message),
+            "[    1.50s] relay: \\u{1b}[2J\\u{d}. Run:\n    nft \\u{9b}1m"
+        );
+    }
 }
