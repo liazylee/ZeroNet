@@ -33,6 +33,8 @@ const NEW_ADDRESS_BURST: u32 = 16;
 const NEW_ADDRESS_INTERVAL: Duration = Duration::from_secs(5);
 /// However often the peer's list changes, ours is not repeated faster.
 const LIST_REPLY_GAP: Duration = Duration::from_secs(1);
+/// Pings that look recorded are answered at most this often, for each address.
+const DOUBTFUL_PONG_GAP: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Route {
@@ -135,6 +137,8 @@ struct Candidate {
     /// Only known from the peer's list so far. Dropped when it leaves the list.
     only_listed: bool,
     last_useful: Instant,
+    /// Until then, pings from here that look recorded get no answer.
+    next_doubtful_pong: Instant,
 }
 
 impl Candidate {
@@ -150,6 +154,7 @@ impl Candidate {
             proven: false,
             only_listed: false,
             last_useful: now,
+            next_doubtful_pong: now,
         }
     }
 
@@ -425,7 +430,7 @@ impl PathMachine {
     }
 
     /// Takes a probe that arrived over `from`. Anything rejected leaves the
-    /// machine exactly as it was.
+    /// machine exactly as it was, but a ping that looks recorded may get an answer.
     pub fn handle_probe(
         &mut self,
         from: Route,
@@ -445,6 +450,14 @@ impl PathMachine {
     /// the path: that takes answers to our own pings.
     fn handle_ping(&mut self, from: Route, ping: Probe, now: Instant) -> Result<(), Rejected> {
         if !self.replay.accept(ping.sequence) {
+            // Perhaps the peer restarted with an earlier clock and does not listen to us
+            // either: only a pong can tell it our number. If two devices refused each other
+            // without a word, neither would ever hear a pong again.
+            let known = self.candidates.iter_mut().find(|c| c.route == from);
+            if let Some(candidate) = known.filter(|c| now >= c.next_doubtful_pong) {
+                candidate.next_doubtful_pong = now + DOUBTFUL_PONG_GAP;
+                self.answer(from, &ping);
+            }
             return Err(Rejected::Replayed);
         }
         if let Route::Direct(address) = from {
@@ -460,6 +473,11 @@ impl PathMachine {
                 candidate.next_ping = min(candidate.next_ping, now + self.config.fast_interval);
             }
         }
+        self.answer(from, &ping);
+        Ok(())
+    }
+
+    fn answer(&mut self, from: Route, ping: &Probe) {
         let pong = Probe {
             kind: Kind::Pong,
             sender: self.local,
@@ -468,7 +486,6 @@ impl PathMachine {
         };
         self.outgoing
             .push_back((from, pong.seal(&self.key, &self.peer)));
-        Ok(())
     }
 
     fn handle_pong(&mut self, from: Route, pong: Probe, now: Instant) -> Result<(), Rejected> {

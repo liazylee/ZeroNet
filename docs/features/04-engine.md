@@ -88,6 +88,8 @@ Each handshake carries the time, and a device refuses one that is older than the
 
 We cannot tell the two apart by looking. So we **call back**: the engine starts a handshake of its own with that device. If the device is really there, it answers, and the session exists. A recording cannot answer. There is at most one such call in five seconds, so playing us a recording again and again achieves next to nothing.
 
+One case is left. If the clocks of **both** devices were set back, for example after a power cut at a place where no computer has a clock with a battery, and somebody plays each of them a handshake recorded earlier, then both refuse each other's calls. They stay apart until one of them restarts with the right clock, or has caught up. Without such an attacker, two wrong clocks do no harm.
+
 ### The secret for path probes
 
 The path finder's test messages need a secret shared by two devices. Both can compute it from their own private tunnel key and the other's public one (Diffie-Hellman), so it is never sent. All four public keys are mixed in. If one side has a wrong key for the other, the secrets differ and nothing is accepted, instead of half working.

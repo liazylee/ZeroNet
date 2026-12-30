@@ -506,7 +506,7 @@ fn only_an_answer_to_our_own_question_makes_us_forget_old_numbers() {
 }
 
 #[test]
-fn pings_are_answered_once_and_cannot_move_the_path() {
+fn recorded_pings_are_hardly_answered_and_cannot_move_the_path() {
     let mut bench = Bench::new();
     for sequence in 1..=50 {
         let ping = Probe {
@@ -523,10 +523,13 @@ fn pings_are_answered_once_and_cannot_move_the_path() {
         assert_eq!(bench.receive(attacker, &packet), Err(Rejected::Replayed));
         assert!(!bench.alice.has_proven(attacker));
     }
-    let pongs = std::iter::from_fn(|| bench.alice.poll_transmit())
+    let pongs: Vec<_> = std::iter::from_fn(|| bench.alice.poll_transmit())
         .filter(|(_, packet)| Probe::open(packet, &key(), &BOB, &ALICE).unwrap().kind == Kind::Pong)
-        .count();
-    assert_eq!(pongs, 50);
+        .map(|(route, _)| route)
+        .collect();
+    // One for each new ping. Of the repetitions, all in the same moment, only one from
+    // Bob's own address is answered, because he might have restarted; the attacker never.
+    assert_eq!(pongs, [Route::Direct(address(1)); 51]);
     assert_eq!(bench.alice.route(), Route::Relay);
 }
 
