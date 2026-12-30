@@ -846,6 +846,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "meshnet-gateway"
+version = "0.1.0"
+dependencies = [
+ "meshnet-ipam",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "meshnet-ipam"
 version = "0.1.0"
 dependencies = [
