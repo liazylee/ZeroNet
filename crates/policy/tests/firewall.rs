@@ -64,6 +64,16 @@ fn tcp(source: u16, destination: u16) -> Transport {
     Transport::Tcp {
         source,
         destination,
+        opens: false,
+    }
+}
+
+/// The first segment of a connection.
+fn syn(source: u16, destination: u16) -> Transport {
+    Transport::Tcp {
+        source,
+        destination,
+        opens: true,
     }
 }
 
@@ -262,6 +272,55 @@ fn replies_must_match_an_open_flow_exactly() {
     }
 }
 
+/// A server with modified software keeps its answers coming, and one day connects back to
+/// whatever listens on the client's old port by then.
+#[test]
+fn a_segment_that_opens_a_connection_is_never_an_answer() {
+    let mut firewall = firewall(10);
+    let start = Instant::now();
+    let at = |seconds| start + Duration::from_secs(seconds);
+    firewall
+        .add_rule(rule(1, B, Destination::Device(A), "tcp/443"))
+        .unwrap();
+    let to_a = |transport| packet(address(B), address(A), transport);
+    let to_b = |transport| packet(address(A), address(B), transport);
+    let no_rule = Decision::Deny(DenyReason::NoRuleForDestination);
+
+    // B may ask, and ask again if nobody answers. It is all one conversation.
+    for transport in [syn(50000, 443), syn(50000, 443), tcp(50000, 443)] {
+        assert_eq!(
+            firewall.check(at(0), peers(B, A), &to_a(transport)),
+            allow(1)
+        );
+    }
+    assert_eq!(firewall.flow_count(), 1);
+    for second in (0..600).step_by(50) {
+        let mut check = |transport| firewall.check(at(second), peers(A, B), &to_b(transport));
+        assert_eq!(check(syn(443, 50000)), no_rule);
+        assert_eq!(check(tcp(443, 50000)), reply(1), "after {second} s");
+    }
+    // The refused attempts did not keep the flow open, only the answers did.
+    let late = at(550 + 59);
+    assert_eq!(
+        firewall.check(late, peers(A, B), &to_b(syn(443, 50000))),
+        no_rule
+    );
+    assert_eq!(
+        firewall.check(late + TIMEOUT, peers(A, B), &to_b(tcp(443, 50000))),
+        no_rule
+    );
+
+    // With a rule of its own, A may, also in the middle of B's conversation. The two then
+    // are two flows.
+    firewall
+        .add_rule(rule(2, A, Destination::Device(B), "tcp"))
+        .unwrap();
+    firewall.check(late, peers(B, A), &to_a(syn(50000, 443)));
+    let decision = firewall.check(late, peers(A, B), &to_b(syn(443, 50000)));
+    assert_eq!(decision, allow(2));
+    assert_eq!(firewall.flow_count(), 2);
+}
+
 #[test]
 fn flows_expire_and_traffic_keeps_them_open() {
     let mut firewall = firewall(10);
@@ -445,7 +504,8 @@ fn random_use_matches_a_simple_model() {
                 });
             }
             2..=10 => {
-                let request = packet(address(from), address(to), tcp(client, server));
+                let kind = [syn, tcp][pick(2) as usize];
+                let request = packet(address(from), address(to), kind(client, server));
                 let expected = rules.iter().any(|&(_, n, f, t, first, last)| {
                     (n, f, t) == (network, from, to) && first <= server && server <= last
                 });
@@ -459,14 +519,16 @@ fn random_use_matches_a_simple_model() {
                 }
             }
             _ => {
-                let answer = packet(address(from), address(to), tcp(server, client));
+                let opens = pick(4) == 0;
+                let kind = if opens { syn } else { tcp };
+                let answer = packet(address(from), address(to), kind(server, client));
                 let flow = flows.get_mut(&(network, to, from, client, server));
                 let expected = flow.is_some_and(|last_seen| {
                     let open = now - *last_seen < TIMEOUT;
-                    if open {
+                    if open && !opens {
                         *last_seen = now;
                     }
-                    open
+                    open && !opens
                 });
                 let decision = firewall.check(now, peers, &answer);
                 assert_eq!(matches!(decision, Decision::AllowReply(_)), expected);

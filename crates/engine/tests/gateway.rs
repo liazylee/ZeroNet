@@ -9,7 +9,7 @@ use std::{net::Ipv4Addr, time::Instant};
 
 use common::{Device, Rule};
 use meshnet_engine::{ConfigError, DenyReason, DropReason, ReceiveError};
-use net::{NO_RULE, Net, WRONG_SERVICE, ip_packet, ping, pong};
+use net::{ACK, NO_RULE, Net, SYN, WRONG_SERVICE, ip_packet, ping, pong, with_flags};
 
 const LAN: &str = "192.168.10.0/24";
 const CAMERA: Ipv4Addr = Ipv4Addr::new(192, 168, 10, 50);
@@ -127,12 +127,16 @@ fn a_machine_behind_the_gateway_cannot_start_a_conversation() {
     let started_by_camera = [
         tcp((CAMERA, 40000), (laptop.ip, 22)),
         tcp((CAMERA, 443), (laptop.ip, 5001)),
+        // Exactly where an answer would be let in, but it asks for a new connection.
+        with_flags(tcp((CAMERA, 443), (laptop.ip, 5000)), SYN),
         ip_packet(1, CAMERA, laptop.ip, &[8, 0, 0, 0, 0, 1, 0, 0]),
     ];
     for packet in &started_by_camera {
         let refused = Err(claims(CAMERA, &gateway));
         assert_eq!(net.send(&gateway, packet), refused);
     }
+    let answer = with_flags(tcp((CAMERA, 443), (laptop.ip, 5000)), SYN | ACK);
+    net.delivers(&gateway, answer);
 
     // A gateway without any checks. It is a new device to the laptop: no open flows.
     let mut net = Net::new(&[&laptop], &[]);

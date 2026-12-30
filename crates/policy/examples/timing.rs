@@ -61,6 +61,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         transport: Transport::Tcp {
             source,
             destination,
+            opens: false,
         },
     };
 

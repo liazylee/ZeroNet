@@ -243,6 +243,7 @@ impl RuleSet {
 /// Permitted requests we have seen, so that their answers can be recognised.
 #[derive(Debug)]
 struct FlowTable {
+    /// By who asked whom, and [the request](Packet::as_request).
     open: HashMap<(Peers, Packet), Flow>,
     timeout: Duration,
     max: usize,
@@ -283,7 +284,7 @@ impl FlowTable {
     ) -> Result<RuleId, DenyReason> {
         // A later fragment has no ports to recognise an answer by.
         if !matches!(packet.transport, Transport::LaterFragment { .. }) {
-            let key = (peers, *packet);
+            let key = (peers, packet.as_request());
             if !self.open.contains_key(&key) && !self.has_room(now) {
                 return Err(DenyReason::FlowTableFull);
             }
