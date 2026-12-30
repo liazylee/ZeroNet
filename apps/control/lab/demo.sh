@@ -6,13 +6,17 @@
 #   desk ------------+
 #   guest -----------+
 #
-# usage: demo.sh      (about 20 seconds after the build)
+# usage: demo.sh          the story (a few seconds after the build)
+#        demo.sh stress   a device written in Python from the contract alone; a full disk; and
+#                         everybody at once (less than a minute; needs python3-cryptography)
 #
 # Run as root in the lab. Everything happens on the loopback card of a network namespace
 # of its own. Everything it creates starts with "ct6" and is removed at the end, also
 # after Ctrl-C.
 set -euo pipefail
 
+mode=${1:-story}
+case "$mode" in story | stress) ;; *) echo "usage: demo.sh [stress]"; exit 2 ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
 export PATH="$PATH:/root/.cargo/bin"
@@ -89,6 +93,16 @@ newest() { tail -n 1 "$work/$1.log" | sed "s/^\[ *[0-9.]*s\]/  $1 heard:/"; }
 
 ip netns add "$ns"
 ip -n "$ns" link set lo up
+
+if [ "$mode" = stress ]; then
+    mkdir "$work/stress"
+    # Its own view of the mounted disks as well, for the one that gets full.
+    result=PASS
+    in_ns unshare -m python3 "$here/stranger.py" "$control" "$work/stress" || result=FAIL
+    echo "RESULT: $result"
+    [ "$result" = PASS ]
+    exit
+fi
 
 # ------------------------------------------------------------------- the story
 
