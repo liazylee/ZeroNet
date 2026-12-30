@@ -105,6 +105,9 @@ pub enum Entry {
 pub enum Problem {
     #[error("the name is empty")]
     EmptyName,
+    /// Names are printed, and a terminal would obey them.
+    #[error("a name must not contain control characters, such as a line end")]
+    ControlCharacterInName,
     /// Or a rule could mean the device or the machine.
     #[error("a name must not look like an address")]
     NameIsAddress,
@@ -486,7 +489,9 @@ fn check_relay_address(address: &str, network: Prefix) -> Result<(), ConfigError
         return check_outer_address(address, network, &entry);
     }
     let is_host_and_port = address.rsplit_once(':').is_some_and(|(host, port)| {
-        !host.is_empty() && !host.contains(['/', ':']) && port.parse::<u16>().is_ok_and(|p| p > 0)
+        let is_host =
+            !host.is_empty() && !host.contains(|c: char| "/:".contains(c) || c.is_control());
+        is_host && port.parse::<u16>().is_ok_and(|p| p > 0)
     });
     if is_host_and_port {
         Ok(())
@@ -498,6 +503,8 @@ fn check_relay_address(address: &str, network: Prefix) -> Result<(), ConfigError
 fn check_name(name: &str, entry: &Entry) -> Result<(), ConfigError> {
     if name.is_empty() {
         Err(entry.error(Problem::EmptyName))
+    } else if name.contains(char::is_control) {
+        Err(entry.error(Problem::ControlCharacterInName))
     } else if looks_like_address(name) {
         Err(entry.error(Problem::NameIsAddress))
     } else {
