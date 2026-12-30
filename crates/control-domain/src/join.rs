@@ -9,11 +9,12 @@ use thiserror::Error;
 ///
 /// - `https://host:port#<server key>,sha256:<fingerprint>`: exactly this certificate. There
 ///   can be several, each after a comma.
-/// - `https://host:port#<server key>`: a public authority must confirm the certificate.
+/// - `https://host:port#<server key>,public-ca`: a public authority must confirm the
+///   certificate.
 /// - `http://host:port#<server key>`: no encryption.
 ///
-/// Somebody will copy it by hand and lose the end. What is left then asks for a public
-/// authority, which never confirms a certificate that the server made itself.
+/// Somebody will copy it by hand and lose the end. So the way to recognise a server with TLS
+/// is always written down, and what is left without it is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Join {
     /// `host:port`
@@ -30,6 +31,9 @@ pub struct Join {
 )]
 pub struct InvalidJoin;
 
+/// The same word as in a device's config.
+const PUBLIC_CA: &str = "public-ca";
+
 impl Join {
     /// The part of the address that a certificate is about.
     pub fn host(&self) -> &str {
@@ -40,13 +44,16 @@ impl Join {
 
 impl fmt::Display for Join {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (scheme, pins) = match &self.tls {
-            ClientTls::None => ("http", &[][..]),
-            ClientTls::PublicCa => ("https", &[][..]),
-            ClientTls::Pinned(pins) => ("https", &pins[..]),
+        let scheme = match &self.tls {
+            ClientTls::None => "http",
+            ClientTls::PublicCa | ClientTls::Pinned(_) => "https",
         };
         write!(f, "{scheme}://{}#{}", self.address, self.server)?;
-        pins.iter().try_for_each(|pin| write!(f, ",{pin}"))
+        match &self.tls {
+            ClientTls::None => Ok(()),
+            ClientTls::PublicCa => write!(f, ",{PUBLIC_CA}"),
+            ClientTls::Pinned(pins) => pins.iter().try_for_each(|pin| write!(f, ",{pin}")),
+        }
     }
 }
 
@@ -56,15 +63,17 @@ impl FromStr for Join {
     fn from_str(text: &str) -> Result<Self, InvalidJoin> {
         let (place, proofs) = text.trim().split_once('#').ok_or(InvalidJoin)?;
         let (scheme, address) = place.split_once("://").ok_or(InvalidJoin)?;
-        let mut proofs = proofs.split(',');
-        let server = proofs.next().and_then(|key| key.parse().ok());
-        let pins = proofs
-            .map(|pin| pin.parse().map_err(|_| InvalidJoin))
-            .collect::<Result<Vec<_>, _>>()?;
-        let tls = match (scheme, pins.is_empty()) {
-            ("http", true) => ClientTls::None,
-            ("https", true) => ClientTls::PublicCa,
-            ("https", false) => ClientTls::Pinned(pins),
+        let (server, proofs) = match proofs.split_once(',') {
+            Some((server, proofs)) => (server, Some(proofs)),
+            None => (proofs, None),
+        };
+        let tls = match (scheme, proofs) {
+            ("http", None) => ClientTls::None,
+            ("https", Some(PUBLIC_CA)) => ClientTls::PublicCa,
+            ("https", Some(pins)) => {
+                let pins = pins.split(',').map(str::parse).collect::<Result<_, _>>();
+                ClientTls::Pinned(pins.map_err(|_| InvalidJoin)?)
+            }
             _ => return Err(InvalidJoin),
         };
         if !is_host_and_port(address) {
@@ -72,7 +81,7 @@ impl FromStr for Join {
         }
         Ok(Self {
             address: address.to_owned(),
-            server: server.ok_or(InvalidJoin)?,
+            server: server.parse().map_err(|_| InvalidJoin)?,
             tls,
         })
     }
@@ -103,7 +112,10 @@ mod tests {
         let (a, b) = (Fingerprint::of(b"a"), Fingerprint::of(b"b"));
         for (tls, expected) in [
             (ClientTls::None, format!("http://x.example:1#{server}")),
-            (ClientTls::PublicCa, format!("https://x.example:1#{server}")),
+            (
+                ClientTls::PublicCa,
+                format!("https://x.example:1#{server},public-ca"),
+            ),
             (
                 ClientTls::Pinned(vec![a]),
                 format!("https://x.example:1#{server},{a}"),
@@ -123,16 +135,25 @@ mod tests {
         }
     }
 
-    /// Wherever the line is cut off, what is left must not work without protection, or with
-    /// another check than the admin meant, unless that check fails.
+    /// Wherever the line is cut off, what is left must not work with another check than the
+    /// admin meant.
     #[test]
-    fn a_line_that_lost_its_end_never_asks_for_less() {
+    fn a_line_that_lost_its_end_is_refused() {
         let server = Identity::generate().id();
-        let line = format!("https://h:1#{server},{}", Fingerprint::of(b"a"));
+        let (a, b) = (Fingerprint::of(b"a"), Fingerprint::of(b"b"));
+        for proof in [a.to_string(), "public-ca".into()] {
+            let line = format!("https://h:1#{server},{proof}");
+            assert!(line.parse::<Join>().is_ok());
+            for end in 0..line.len() {
+                let rest = &line[..end];
+                assert_eq!(rest.parse::<Join>(), Err(InvalidJoin), "{rest}");
+            }
+        }
+        // Of two fingerprints one can be lost. The other is still checked.
+        let line = format!("https://h:1#{server},{a},{b}");
         for end in 0..line.len() {
-            match line[..end].parse::<Join>() {
-                Err(InvalidJoin) => {}
-                Ok(join) => assert_eq!((join.server, join.tls), (server, ClientTls::PublicCa)),
+            if let Ok(join) = line[..end].parse::<Join>() {
+                assert_eq!(join.tls, ClientTls::Pinned(vec![a]));
             }
         }
     }
@@ -150,22 +171,27 @@ mod tests {
             format!("http://h:1#{key},{pin}"),
             format!("https://h:1#{key},"),
             format!("https://h:1#{key},{pin},"),
-            format!("https://h:1#{key},public-ca"),
+            format!("https://h:1#{key}"),
+            format!("http://h:1#{key},public-ca"),
+            format!("https://h:1#{key},none"),
+            format!("https://h:1#{key},Public-CA"),
+            format!("https://h:1#{key},public-ca,{pin}"),
+            format!("https://h:1#{key},{pin},public-ca"),
             format!("https://h:1#{key} {pin}"),
             format!("https://h:1#{pin}"),
             "https://h:1".into(),
-            format!("https://h:1/#{key}"),
-            format!("https://h#{key}"),
-            format!("https://h:0#{key}"),
-            format!("https://h:+1#{key}"),
-            format!("https://h:65536#{key}"),
-            format!("https://:1#{key}"),
-            format!("https://user@h:1#{key}"),
-            format!("https://1.2.3:1#{key}"),
-            format!("https://0.0.0.0:1#{key}"),
-            format!("https://[::]:1#{key}"),
+            format!("https://h:1/#{key},{pin}"),
+            format!("https://h#{key},{pin}"),
+            format!("https://h:0#{key},{pin}"),
+            format!("https://h:+1#{key},{pin}"),
+            format!("https://h:65536#{key},{pin}"),
+            format!("https://:1#{key},{pin}"),
+            format!("https://user@h:1#{key},{pin}"),
+            format!("https://1.2.3:1#{key},{pin}"),
+            format!("https://0.0.0.0:1#{key},{pin}"),
+            format!("https://[::]:1#{key},{pin}"),
             // The server does not know its own address, and says so in the line.
-            format!("https://<address of this computer>:1#{key}"),
+            format!("https://<address of this computer>:1#{key},{pin}"),
         ] {
             assert_eq!(bad.parse::<Join>(), Err(InvalidJoin), "{bad}");
         }
@@ -179,7 +205,7 @@ mod tests {
             ("203.0.113.1:8070", "203.0.113.1"),
             ("[2001:db8::1]:8070", "2001:db8::1"),
         ] {
-            let join: Join = format!("https://{address}#{key}").parse().unwrap();
+            let join: Join = format!("http://{address}#{key}").parse().unwrap();
             assert_eq!((join.address.as_str(), join.host()), (address, host));
         }
     }

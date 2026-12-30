@@ -249,11 +249,11 @@ impl ControlFile {
             },
         })
     }
+}
 
-    /// Whether only programs on this computer can connect.
-    pub fn is_private(&self) -> bool {
-        self.listen.ip().to_canonical().is_loopback()
-    }
+/// Whether only programs on this computer can connect to it.
+pub fn is_private(address: SocketAddr) -> bool {
+    address.ip().to_canonical().is_loopback()
 }
 
 /// Lets the agent's own config reader look at the settings that are meant for devices.
@@ -309,7 +309,7 @@ mod tests {
         let file = parse(FIRST_SETTINGS).unwrap();
         assert_eq!(file.listen, "127.0.0.1:8070".parse().unwrap());
         assert_eq!(file.settings, Settings::default());
-        assert!(file.is_private());
+        assert!(is_private(file.listen));
 
         // The examples in the comments work too.
         let text = FIRST_SETTINGS
@@ -396,7 +396,11 @@ mod tests {
             ("192.168.1.5:1", false),
         ] {
             let text = format!("listen = \"{listen}\"\nlease_minutes = 5\n");
-            assert_eq!(parse(&text).unwrap().is_private(), expected, "{listen}");
+            assert_eq!(
+                is_private(parse(&text).unwrap().listen),
+                expected,
+                "{listen}"
+            );
         }
     }
 }

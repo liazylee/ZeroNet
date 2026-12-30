@@ -217,6 +217,18 @@ async fn an_open_question_keeps_its_place_until_the_device_is_gone() {
     assert!(!questions[1].is_finished() && !questions[2].is_finished());
 }
 
+/// Everybody at once could fill the memory with requests that never end.
+#[tokio::test]
+async fn a_request_with_an_endless_head_is_refused_at_once() {
+    let server = start("tls-head", limits());
+    let mut stream = connect(&server.join).await.unwrap();
+    let began = Instant::now();
+    let head = format!("GET / HTTP/1.1\r\nhost: x\r\nx: {}", "x".repeat(40_000));
+    let _ = stream.write_all(head.as_bytes()).await; // it may hang up in the middle
+    until_closed(&mut stream).await;
+    assert!(began.elapsed() < limits().patience / 2, "it wants more");
+}
+
 /// So the longest time for a connection can be calculated.
 #[tokio::test]
 async fn a_connection_carries_one_request() {

@@ -131,9 +131,11 @@ grep -q "$token" -r "$work/control" && fail 'the token is stored somewhere'
 sed -i 's/^# \(stun_server\|relay\) =/\1 =/' "$work/control/control.toml"
 start_server
 start_capture with-tls.pcap
-# The admin needs a copy of the certificate, and trusts nothing else.
+# The admin needs a copy of the certificate, and accepts no other key than the one in it.
 cp "$work/control/tls.crt" "$work/admin.crt"
-printf '%s\n' silent "cacert = \"$work/admin.crt\"" 'connect-to = "::127.0.0.1:8070"' >"$work/server.curl"
+openssl x509 -in "$work/admin.crt" -pubkey -noout >"$work/admin.pub"
+printf '%s\n' silent "cacert = \"$work/admin.crt\"" "pinnedpubkey = \"$work/admin.pub\"" \
+    'connect-to = "::127.0.0.1:8070"' >"$work/server.curl"
 join=$(sed -n 's/^devices join with //p' "$work/server.log")
 server_key=${join#*#} server_key=${server_key%%,*}
 cat "$work/server.log"
@@ -371,12 +373,21 @@ for which in "with-tls", "without-tls":
 sys.exit(found["with-tls"] != [0, 0, 0] or found["without-tls"][0] == 0 or found["without-tls"][1] == 0 or found["without-tls"][2] != 0)
 PYTHON
 
-echo '--- 12. Somebody on the way plays the server, with a certificate of their own'
+echo '--- 12. Somebody on the way plays the server'
+echo "The certificate says \"meshnet\", and an authority that the admin's computer trusts signed it."
 kill "$server"
 wait "$server" || true
 start_server
-openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 30 -subj /CN=meshnet \
-    -addext subjectAltName=DNS:meshnet -keyout "$work/false.key" -out "$work/false.crt" 2>/dev/null
+new_key=(-newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes)
+openssl req -x509 "${new_key[@]}" -days 30 -subj /CN=authority -keyout "$work/ca.key" -out "$work/ca.crt" 2>/dev/null
+openssl req "${new_key[@]}" -subj /CN=meshnet -keyout "$work/false.key" 2>/dev/null |
+    openssl x509 -req -days 30 -CA "$work/ca.crt" -CAkey "$work/ca.key" \
+        -extfile <(echo subjectAltName=DNS:meshnet) -out "$work/false.crt" 2>/dev/null
+# Only this one program sees the additional authority.
+admin_computer() {
+    in_ns unshare -m bash -c 'mount -t tmpfs none /etc/ssl/certs && cp "$1" "/etc/ssl/certs/$2.0" && shift 2 && exec "$@"' \
+        - "$work/ca.crt" "$(openssl x509 -in "$work/ca.crt" -hash -noout)" "$@"
+}
 : >"$work/heard"
 # Shares no code with us. Passes everything on to the real server, and reads along.
 in_ns python3 "$repo/apps/relay/lab/attacker.py" intercept 8071 127.0.0.1:8070 \
@@ -398,15 +409,22 @@ in_ns "$device" "$work/desk" header "$through_attacker" >/dev/null 2>"$work/refu
 echo "desk says: $(sed 's/^error: //' "$work/refusal" | cut -c1-89)..."
 code=0
 sed 's/:8070/:8071/' "$work/server.curl" >"$work/attacker.curl"
-in_ns curl -K "$work/attacker.curl" -S -H "@$work/admin.header" "$url/v1/admin/devices" \
+admin_computer curl -K "$work/attacker.curl" -S -H "@$work/admin.header" "$url/v1/admin/devices" \
     >/dev/null 2>"$work/refusal" || code=$?
 echo "the admin's $(head -n 1 "$work/refusal")"
-[ "$code" = 60 ] || fail 'curl spoke to the attacker'
+[ "$code" = 90 ] || fail 'curl spoke to the attacker'
 wait_for 5 refused "$work/heard"
 sleep 0.2
 result=$(heard)
 echo "the attacker: $result"
-[[ $result == '0 connections accepted, 2 refused, 0 bytes'* ]] || fail 'the attacker got something'
+[[ $result == *' 0 bytes read, the admin token 0 times'* ]] || fail 'the attacker got something'
+echo 'the same if curl is given the certificate only, and not its key:'
+sed -i '/^pinnedpubkey/d' "$work/attacker.curl"
+admin_computer curl -K "$work/attacker.curl" -H "@$work/admin.header" "$url/v1/admin/devices" >/dev/null || true
+sleep 0.2
+result=$(heard)
+echo "the attacker: $result"
+[[ $result != *'token 0 times'* ]] || fail 'the attacker does not work, so this proves nothing'
 echo 'the same with the fingerprint of the attacker in the join line:'
 false=$(openssl x509 -in "$work/false.crt" -outform DER | sha256sum | cut -d' ' -f1)
 in_ns "$device" "$work/desk" header "${through_attacker%%,*},sha256:$false" >/dev/null

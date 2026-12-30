@@ -40,7 +40,7 @@ The laptop's first words already say who it is, and yours contain the admin toke
 
 The other key signs the snapshots. A proxy or a certificate authority can stand between device and server, and still nobody but the server itself can say who is in the network.
 
-If somebody copies the line and loses its end, what is left is `https://...#7a68...`. It means "a public authority must confirm the certificate". None ever confirms one that the server made itself, so the laptop gets an error and never a connection with less protection.
+If somebody copies the line and loses its end, what is left is `https://...#7a68...`. It no longer says how to recognise the server, so the laptop refuses it. If a public authority shall confirm the certificate, the line says so: `https://...#7a68...,public-ca`.
 
 ### How a device hears of a change
 
@@ -292,10 +292,12 @@ device 2 is pending
 **Terminal 1 again.** Tell curl once where the server is, how to recognise it, and who you are. Only you can read that file. Then see who waits, and compare:
 
 ```sh
+openssl x509 -in /tmp/mn-control/tls.crt -pubkey -noout > /tmp/mn-admin.pub
 (umask 077; cat > /tmp/mn-admin.curl) <<END
 silent
 show-error
 cacert = "/tmp/mn-control/tls.crt"
+pinnedpubkey = "/tmp/mn-admin.pub"
 connect-to = "::127.0.0.1:8070"
 header = "authorization: Bearer $token"
 END
@@ -315,7 +317,7 @@ admin $api/devices | grep -E '"(id|name|state|fingerprint)"'
             "fingerprint": "386d-25ec-bdcb-c73c-a15c",
 ```
 
-(The certificate says `meshnet` wherever the server runs, so that is the name in the address. To work from another computer, copy `tls.crt` there. It is public.)
+(The certificate says `meshnet` wherever the server runs, so that is the name in the address. To work from another computer, copy `tls.crt` there. It is public. [Why the key is in there twice](../../contracts/admin-api/README.md#is-it-the-right-server).)
 
 Approve both, with the fingerprints that **your** devices showed, and allow something:
 
@@ -348,7 +350,7 @@ Terminal 3 shows:
 Stop both programs with Ctrl-C and clean up:
 
 ```sh
-rm -r /tmp/mn-control /tmp/mn-laptop /tmp/mn-desk /tmp/mn-admin.curl
+rm -r /tmp/mn-control /tmp/mn-laptop /tmp/mn-desk /tmp/mn-admin.curl /tmp/mn-admin.pub
 ```
 
 ### For other computers
@@ -364,7 +366,13 @@ The server cannot know which of its addresses the devices can reach, so you fill
 
 `tls.key` and `tls.crt` lie in the server's folder. If one of them is missing, the server does not start, because a new pair would lock out every device. If both are missing, for example in a backup made before there was TLS, it makes a new pair, and every device needs the new line.
 
-**With a public authority**, copy its `privkey.pem` to `tls.key` and its `fullchain.pem` to `tls.crt`, after every renewal too; the server notices within seconds and disconnects nobody. Give devices the line without the comma and what follows, with the name in the certificate as the address. The same goes for a proxy that has such a certificate; then start the server with `--listen-without-encryption` on `127.0.0.1`. **We have tried neither with a real certificate.**
+**With a public authority**, copy its `privkey.pem` to `tls.key` and its `fullchain.pem` to `tls.crt`, after every renewal too; the server notices within seconds and disconnects nobody. The fingerprint changes each time, so the server prints a second line for devices, with a gap for the name:
+
+```text
+https://<name in the certificate>:8070#6870eade...,public-ca
+```
+
+**Behind a proxy** on the same computer that has such a certificate, start the server with `--listen-without-encryption` on `127.0.0.1`. It prints that line too. Put the proxy's port in. Never give a device the line with `http://`: it is only right on this computer. **We have tried neither with a real certificate.**
 
 ### The other commands
 
@@ -430,8 +438,10 @@ Expect 80 passes: 17 for what travels, 19 for the database, 44 for the server. O
 | A device that is not approved, rejected or removed gets no snapshot, also if it was waiting | Real waiting requests |
 | With TLS, neither the admin token nor a virtual address can be read on the way | Linux lab: a recording of a whole story, searched by a program that finds both without TLS |
 | Somebody with another certificate hears nothing, neither from a device nor from `curl` | In memory with our own client; in the lab with an attacker and a client that share no code with ours |
-| Neither side falls back to an open connection, and a join line that lost its end gives no connection | Tests; the line was cut at every single place |
+| Neither side falls back to an open connection, and a join line that lost its end is refused | Tests; the line was cut at every single place |
 | A replaced certificate is used without a restart, and open questions are still answered | The real program |
+| Not even an authority that the admin's computer trusts can help an attacker | In the lab, with such an authority: refused with the recipe of the contract. With the certificate alone, `curl` gave the token away |
+| Whoever never reads an answer loses the place after the longest time that a connection may take, and a question may take all of its time | A server with one place and pages made for this |
 | Whoever is silent or slow is thrown out, and a member that goes away leaves its place | Clients that stop at five different places, and one that sends a letter now and then. In the lab 1,000 silent strangers, while the server may have no more than 1,024 files open: a member got in after 5 seconds |
 | A forged, changed, repeated or old request is refused, also after a restart, and when the clock is set back | One by one; the restart with `kill -9`; the clock in the demo, with a server that is shown a false one |
 | A snapshot that is changed, for another device, for another question or older is refused | One by one, and with OpenSSL as a second opinion |
@@ -456,7 +466,8 @@ We also removed or changed 65 single checks in the code, one at a time, and ran 
 
 - **You must trust the server completely.** Whoever controls it can invent a device and approve it.
 - **Anybody who can reach it can fill the waiting list.** It has 100 places. New devices must then wait until you reject some.
-- **Strangers can still take all places**, for 5 seconds at a time, again and again. There are 900, because each connection needs an open file and Linux gives a program 1024 of them by default. Devices then keep what they have until their lease ends, but hear of no change. There is no limit for each address, because a whole office can be behind one.
+- **Strangers can still take all places**, for up to 15 seconds at a time, again and again. There are 900, because each connection needs an open file and Linux gives a program 1024 of them by default. Devices then keep what they have until their lease ends, but hear of no change. There is no limit for each address, because a whole office can be behind one.
+- **One member can take a quarter of the places**, with 250 questions at once. A few stolen devices together could keep everybody else out, the admin too. Then restart the server where only you can reach it, and remove them.
 - **A new certificate must be told to every device by hand.** It is rarely needed: whoever could read `tls.key` could read `control.db` beside it, and then only a new network helps.
 - **The server's secret key lies unencrypted in `control.db`.** On Linux only its owner can read the file. On **Windows it gets the permissions of the folder**.
 - **There is one admin.** Whoever has the token can do everything, and the log only says "admin".

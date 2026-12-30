@@ -14,12 +14,19 @@ Never put it in an address or on a command line, where others can see it. A toke
 
 ## Is it the right server?
 
-Whoever gets the token rules the network, so check that before sending it. The server's certificate is `tls.crt` in its folder. It is public: copy it to where you work. It always says `meshnet`, wherever the server runs. With curl, one file that only you can read holds all of this:
+Whoever gets the token rules the network, so check that before sending it. The server's certificate is `tls.crt` in its folder. It is public: copy it to where you work. It always says `meshnet`, wherever the server runs. Take its key out:
+
+```sh
+openssl x509 -in admin.crt -pubkey -noout > admin.pub
+```
+
+With curl, one file that only you can read holds everything:
 
 ```text
 silent
 show-error
 cacert = "admin.crt"
+pinnedpubkey = "admin.pub"
 connect-to = "::203.0.113.1:8070"
 header = "authorization: Bearer meshnet-admin-..."
 ```
@@ -28,7 +35,7 @@ header = "authorization: Bearer meshnet-admin-..."
 curl -K admin.curl https://meshnet/v1/admin/status
 ```
 
-curl trusts nothing but that certificate then. **Never use `-k`:** it sends the token to whoever answers. Each connection carries one request, and the server ends slow ones, see [the other contract](../device-sync/README.md#the-join-line).
+**Do not leave out `pinnedpubkey`.** With `cacert` alone, curl also believes the authorities that your computer trusts anyway, for example one of your company, and each of them can make a certificate for `meshnet`. **Never use `-k` without it:** that sends the token to whoever answers. If the server gets a new certificate, do this again. Each connection carries one request, and the server ends slow ones, see [the other contract](../device-sync/README.md#the-join-line).
 
 ## Pages
 

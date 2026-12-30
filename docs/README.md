@@ -38,7 +38,7 @@ Smaller things, each explained on its page:
 | UDP answers over 1252 bytes from a machine behind a gateway are lost. This matters for cameras | [07](features/07-subnet-gateway.md) |
 | Direct test messages show the sender's path id to anybody on the way | [08](features/08-relay-tls.md) |
 | Somebody who keeps breaking a connection can fill the agent's log with `path is` and `no path` lines | [08](features/08-relay-tls.md) |
-| Strangers can take all places of the control server for five seconds at a time, again and again | [06](features/06-control-server.md) |
+| Strangers can take all places of the control server for up to 15 seconds at a time, again and again. One member can take a quarter of them | [06](features/06-control-server.md) |
 | If the clocks of two devices were both set back, an attacker with recordings can keep them apart | [04](features/04-engine.md) |
 | No real network card yet on Windows, none at all on macOS; nothing tried on the real internet | [05](features/05-agent.md) |
 | No system service, no installer, no web page | [plan](TODO/12-开发顺序与验证计划.md) |

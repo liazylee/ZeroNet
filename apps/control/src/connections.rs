@@ -16,6 +16,10 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+/// For a client's bytes that wait to be understood, so the head of a request must be shorter.
+/// Ours have a few hundred bytes. hyper would take 400 kB, and that from everybody at once.
+const LARGEST_HEAD: usize = 16 * 1024;
+
 /// How much of the server one client can use, and for how long.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -86,7 +90,90 @@ async fn answer(tcp: TcpStream, acceptor: Acceptor, router: Router, patience: Du
     let _ = http1::Builder::new()
         .timer(TokioTimer::new())
         .header_read_timeout(patience)
+        .max_buf_size(LARGEST_HEAD)
         .keep_alive(false)
         .serve_connection(TokioIo::new(stream), TowerToHyperService::new(router))
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{net::SocketAddr, time::Instant};
+
+    use axum::routing::get;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    const PATIENCE: Duration = Duration::from_millis(100);
+    const LIMITS: Limits = Limits {
+        connections: 1,
+        patience: PATIENCE,
+        question: Duration::from_secs(1),
+    };
+
+    /// A server with a single place. Its pages are as bad as a page can be.
+    async fn start() -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = Router::new()
+            .route("/huge", get(async || vec![b'x'; 50_000_000]))
+            .route(
+                "/late",
+                get(async || {
+                    sleep(LIMITS.question).await;
+                    "news"
+                }),
+            );
+        tokio::spawn(serve(listener, Acceptor::plain(), router, LIMITS));
+        address
+    }
+
+    async fn ask(server: SocketAddr, page: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(server).await.unwrap();
+        let request = format!("GET {page} HTTP/1.1\r\nhost: x\r\n\r\n");
+        let _ = stream.write_all(request.as_bytes()).await;
+        stream
+    }
+
+    async fn answer_to(server: SocketAddr, page: &str) -> String {
+        let mut answer = Vec::new();
+        let _ = ask(server, page).await.read_to_end(&mut answer).await;
+        String::from_utf8_lossy(&answer).into_owned()
+    }
+
+    /// It is not silent, and it is not slow with its request. Only the limit for everything
+    /// together ends it.
+    #[tokio::test]
+    async fn whoever_never_reads_the_answer_loses_the_place() {
+        let server = start().await;
+        let began = Instant::now();
+        let _greedy = ask(server, "/huge").await;
+        sleep(PATIENCE).await;
+        assert_eq!(answer_to(server, "/none").await, "", "there is one place");
+        while !answer_to(server, "/none").await.contains("404") {
+            assert!(
+                began.elapsed() < Duration::from_secs(10),
+                "it keeps the place"
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+        assert!(began.elapsed() >= LIMITS.longest_connection() - PATIENCE);
+    }
+
+    #[tokio::test]
+    async fn a_question_may_take_all_the_time_it_is_given() {
+        let answer = answer_to(start().await, "/late").await;
+        assert!(answer.ends_with("news"), "{answer:?}");
+    }
+
+    /// The contract for devices and the page of the control server name these numbers.
+    #[test]
+    fn the_limits_are_the_documented_ones() {
+        let limits = Limits::default();
+        assert_eq!(limits.connections, 900);
+        assert_eq!(limits.patience, Duration::from_secs(5));
+        assert_eq!(limits.question, Duration::from_secs(25));
+        assert_eq!(limits.longest_connection(), Duration::from_secs(45));
+    }
 }
