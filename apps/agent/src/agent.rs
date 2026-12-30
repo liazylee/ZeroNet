@@ -82,8 +82,8 @@ impl fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
-/// Runs until `stop` completes or something breaks. When this returns, the card
-/// and the network connection are gone. `say` gets short lines for people.
+/// Runs until `stop` completes or something breaks. When this returns, it has let
+/// go of the card and the network connection. `say` gets short lines for people.
 pub async fn run<C: Card>(
     parts: Parts<C>,
     say: impl Fn(String),

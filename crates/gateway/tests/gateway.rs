@@ -2,17 +2,13 @@
 
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     rc::Rc,
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
 
-use meshnet_gateway::{Error, Gateway, Lan, Mesh, Nft, Places};
-
-/// Every setting: `ip_forward`, and `forwarding` of each card.
-type Settings = BTreeMap<String, String>;
+use meshnet_gateway::{Error, Gateway, Lan, Mesh, Nft, Settings};
 
 struct Computer {
     folder: PathBuf,
@@ -24,8 +20,17 @@ struct Kernel {
     /// Our table, as it was last sent.
     table: Option<String>,
     broken: bool,
-    /// The settings at the moment of each change, and whether there was a table after it.
-    changes: Vec<(bool, Settings)>,
+    /// The program is not installed.
+    missing: bool,
+    changes: Vec<Change>,
+}
+
+/// What else was true at the moment when the rules changed.
+struct Change {
+    /// There are rules after it.
+    rules: bool,
+    forwarding: Vec<String>,
+    noted: Vec<String>,
 }
 
 struct FakeNft {
@@ -36,6 +41,9 @@ struct FakeNft {
 impl Nft for FakeNft {
     fn apply(&mut self, text: &str) -> Result<(), Error> {
         let mut kernel = self.kernel.borrow_mut();
+        if kernel.missing {
+            return Err(Error::NftMissing);
+        }
         if kernel.broken {
             return Err(Error::Nft("no such thing".into()));
         }
@@ -43,7 +51,11 @@ impl Nft for FakeNft {
             .strip_prefix("table ip meshnet\ndelete table ip meshnet\n")
             .expect("the old table is replaced");
         kernel.table = (!rest.is_empty()).then(|| rest.to_owned());
-        let change = (kernel.table.is_some(), read(&self.settings));
+        let change = Change {
+            rules: kernel.table.is_some(),
+            forwarding: not_zero(&self.settings, "forwarding"),
+            noted: not_zero(&self.settings, "tag"),
+        };
         kernel.changes.push(change);
         Ok(())
     }
@@ -57,16 +69,20 @@ impl Nft for FakeNft {
     }
 }
 
-fn read(folder: &Path) -> Settings {
-    let value = |path: PathBuf| fs::read_to_string(path).unwrap().trim().to_owned();
-    let cards = fs::read_dir(folder.join("conf")).unwrap().map(|card| {
-        let card = card.unwrap();
-        let name = card.file_name().into_string().unwrap();
-        (name, value(card.path().join("forwarding")))
-    });
+/// The cards where this setting is not 0. "everywhere" is `ip_forward`.
+fn not_zero(folder: &Path, setting: &str) -> Vec<String> {
+    let is_on = |path: PathBuf| fs::read_to_string(path).unwrap().trim() != "0";
+    let mut cards: Vec<_> = fs::read_dir(folder.join("conf"))
+        .unwrap()
+        .map(|card| card.unwrap())
+        .filter(|card| is_on(card.path().join(setting)))
+        .map(|card| card.file_name().into_string().unwrap())
+        .collect();
+    if setting == "forwarding" && is_on(folder.join("ip_forward")) {
+        cards.push("everywhere".to_owned());
+    }
+    cards.sort();
     cards
-        .chain([("ip_forward".to_owned(), value(folder.join("ip_forward")))])
-        .collect()
 }
 
 impl Computer {
@@ -79,50 +95,44 @@ impl Computer {
             folder: std::env::temp_dir().join(name),
             kernel: Rc::default(),
         };
-        fs::create_dir_all(computer.settings()).unwrap();
-        for card in ["eth0", "eth1", "meshnet0"] {
+        for card in ["all", "default", "eth0", "eth1", "meshnet0"] {
             computer.plug_in(card);
         }
-        computer.set("ip_forward", "0");
+        fs::write(computer.folder.join("ip_forward"), "0\n").unwrap();
         computer
     }
 
-    fn settings(&self) -> PathBuf {
-        self.folder.join("settings")
-    }
-
-    fn note(&self) -> PathBuf {
-        self.folder.join("run").join("note")
-    }
-
     fn plug_in(&self, card: &str) {
-        fs::create_dir_all(self.settings().join("conf").join(card)).unwrap();
-        self.set(card, "0");
+        fs::create_dir_all(self.folder.join("conf").join(card)).unwrap();
+        self.set(card, "forwarding", "0");
+        self.set(card, "tag", "0");
     }
 
     fn unplug(&self, card: &str) {
-        fs::remove_dir_all(self.settings().join("conf").join(card)).unwrap();
+        fs::remove_dir_all(self.folder.join("conf").join(card)).unwrap();
     }
 
-    fn set(&self, name: &str, value: &str) {
-        let path = match name {
-            "ip_forward" => self.settings().join(name),
-            card => self.settings().join("conf").join(card).join("forwarding"),
-        };
+    fn set(&self, card: &str, setting: &str, value: &str) {
+        let path = self.folder.join("conf").join(card).join(setting);
         fs::write(path, format!("{value}\n")).unwrap();
+    }
+
+    fn tag(&self, card: &str) -> String {
+        let path = self.folder.join("conf").join(card).join("tag");
+        fs::read_to_string(path).unwrap().trim().to_owned()
     }
 
     /// `sysctl net.ipv4.ip_forward=...`, which sets every card too.
     fn set_everywhere(&self, value: &str) {
-        for name in read(&self.settings()).keys() {
-            self.set(name, value);
+        fs::write(self.folder.join("ip_forward"), format!("{value}\n")).unwrap();
+        for card in fs::read_dir(self.folder.join("conf")).unwrap() {
+            let card = card.unwrap().file_name().into_string().unwrap();
+            self.set(&card, "forwarding", value);
         }
     }
 
     fn forwarding(&self) -> Vec<String> {
-        let settings = read(&self.settings());
-        let on = settings.into_iter().filter(|(_, value)| value != "0");
-        on.map(|(name, _)| name).collect()
+        not_zero(&self.folder, "forwarding")
     }
 
     fn table(&self) -> String {
@@ -132,17 +142,14 @@ impl Computer {
     fn try_open(&self) -> Result<(Gateway<FakeNft>, bool), Error> {
         let nft = FakeNft {
             kernel: Rc::clone(&self.kernel),
-            settings: self.settings(),
+            settings: self.folder.clone(),
         };
-        let places = Places {
-            settings: self.settings(),
-            note: self.note(),
-        };
+        let settings = Settings(self.folder.clone());
         let mesh = Mesh {
             card: "meshnet0".parse().unwrap(),
             network: "10.77.0.0/24".parse().unwrap(),
         };
-        Gateway::open(nft, places, mesh)
+        Gateway::open(nft, settings, mesh)
     }
 
     fn open(&self) -> Gateway<FakeNft> {
@@ -154,7 +161,7 @@ impl Computer {
     fn assert_untouched(&self) {
         assert_eq!(self.forwarding(), [""; 0]);
         assert_eq!(self.table(), "");
-        assert!(!self.note().exists());
+        assert_eq!(not_zero(&self.folder, "tag"), [""; 0]);
     }
 }
 
@@ -185,14 +192,19 @@ fn only_the_two_cards_forward_and_never_without_the_rules() {
 
     // Again and again, as the agent does. Nothing is sent to the kernel twice.
     gateway.publish(&[lan("eth0")]).unwrap();
-    gateway.withdraw().unwrap();
+    assert!(gateway.withdraw().unwrap());
     computer.assert_untouched();
-    gateway.withdraw().unwrap();
+    assert!(!gateway.withdraw().unwrap());
+
+    // First the notes, then the rules, then forwarding; and back in the opposite order. So
+    // there is never a change without a note, nor forwarding without rules.
     let changes = &computer.kernel.borrow().changes;
-    let nothing_forwards = |settings: &Settings| settings.values().all(|value| value == "0");
     assert_eq!(changes.len(), 2);
-    assert!(changes[0].0 && nothing_forwards(&changes[0].1));
-    assert!(!changes[1].0 && nothing_forwards(&changes[1].1));
+    assert!(changes[0].rules && !changes[1].rules);
+    for change in changes {
+        assert_eq!(change.forwarding, [""; 0]);
+        assert_eq!(change.noted, ["all", "eth0", "meshnet0"]);
+    }
 }
 
 #[test]
@@ -227,7 +239,7 @@ fn the_next_start_cleans_up_after_a_killed_one() {
 #[test]
 fn a_card_that_forwarded_before_still_does_afterwards() {
     let computer = Computer::new();
-    computer.set("eth0", "1");
+    computer.set("eth0", "forwarding", "1");
     let mut gateway = computer.open();
     gateway.publish(&[lan("eth0")]).unwrap();
     // Somebody relies on it, so other traffic from there is none of our business.
@@ -252,7 +264,7 @@ fn forwarding_that_others_switch_on_meanwhile_is_theirs_to_keep() {
             assert!(!computer.table().contains(GUARD), "in Docker's way");
             drop(gateway);
         }
-        let all = ["eth0", "eth1", "ip_forward", "meshnet0"];
+        let all = ["all", "default", "eth0", "eth1", "everywhere", "meshnet0"];
         assert_eq!(computer.forwarding(), all, "killed: {killed}");
     }
 }
@@ -264,7 +276,7 @@ fn what_others_remove_is_put_back() {
     gateway.publish(&[lan("eth0")]).unwrap();
     let table = computer.table();
     computer.kernel.borrow_mut().table = None; // nft flush ruleset
-    computer.set("eth0", "0");
+    computer.set("eth0", "forwarding", "0");
     assert!(gateway.publish(&[lan("eth0")]).unwrap().restored);
     assert_eq!(computer.table(), table);
     assert_eq!(computer.forwarding(), ["eth0", "meshnet0"]);
@@ -280,7 +292,8 @@ fn a_lan_can_move_to_another_card_or_vanish() {
     assert_eq!(computer.forwarding(), ["eth1", "meshnet0"]);
     assert!(!computer.table().contains("eth0"));
     // At the moment when the rules stopped guarding eth0, it did not forward any more.
-    assert_eq!(computer.kernel.borrow().changes[1].1["eth0"], "0");
+    assert_eq!(computer.kernel.borrow().changes[1].forwarding, ["meshnet0"]);
+    assert_eq!(computer.tag("eth0"), "0");
 
     computer.unplug("eth1");
     gateway.publish(&[]).unwrap();
@@ -302,16 +315,80 @@ fn without_rules_nothing_is_forwarded() {
     assert_eq!(computer.forwarding(), ["eth0", "meshnet0"]);
 }
 
+/// Without nft, a start with `publishes` fails. The next one, without it, must not.
 #[test]
-fn a_damaged_note_does_not_prevent_a_start() {
+fn a_start_that_failed_leaves_nothing_behind() {
+    let fail = |missing: bool, broken: bool| {
+        let computer = Computer::new();
+        computer.kernel.borrow_mut().missing = missing;
+        computer.kernel.borrow_mut().broken = broken;
+        let mut gateway = computer.open();
+        gateway.publish(&[lan("eth0")]).unwrap_err();
+        (computer, gateway)
+    };
+    for (missing, broken) in [(true, false), (false, true)] {
+        let (computer, gateway) = fail(missing, broken);
+        drop(gateway);
+        computer.assert_untouched();
+        // Even if it is killed at this moment.
+        let (computer, gateway) = fail(missing, broken);
+        std::mem::forget(gateway);
+        computer.try_open().unwrap();
+        computer.assert_untouched();
+    }
+}
+
+/// If rules were in force and cannot be removed, that is a problem to talk about. What
+/// matters most is put back all the same, and the rest at the next start.
+#[test]
+fn rules_that_cannot_be_removed_are_not_forgotten() {
     let computer = Computer::new();
-    computer.set("eth0", "1");
-    fs::create_dir_all(computer.note().parent().unwrap()).unwrap();
-    fs::write(
-        computer.note(),
-        "* 0\neth0 0\n../../x 0\nnonsense\n\neth9 1",
-    )
-    .unwrap();
+    let mut gateway = computer.open();
+    gateway.publish(&[lan("eth0")]).unwrap();
+    std::mem::forget(gateway);
+    computer.kernel.borrow_mut().missing = true;
+    let error = computer.try_open().err().unwrap();
+    assert!(matches!(error, Error::NftMissing));
+    assert_eq!(computer.forwarding(), [""; 0]);
+    computer.kernel.borrow_mut().missing = false;
     assert!(computer.try_open().unwrap().1);
     computer.assert_untouched();
+}
+
+/// Another card with the same name, here or in another network namespace. How the old one
+/// was says nothing about it.
+#[test]
+fn a_note_is_about_one_card_and_goes_away_with_it() {
+    let computer = Computer::new();
+    let mut gateway = computer.open();
+    gateway.publish(&[lan("eth0")]).unwrap();
+    let replace = || {
+        computer.unplug("eth0");
+        computer.plug_in("eth0");
+        computer.set("eth0", "forwarding", "1"); // by whoever needs that
+    };
+    replace();
+    gateway.publish(&[lan("eth0")]).unwrap();
+    assert!(!computer.table().contains(GUARD));
+    replace();
+    std::mem::forget(gateway);
+    assert!(computer.try_open().unwrap().1);
+    assert_eq!(computer.forwarding(), ["eth0"]);
+}
+
+#[test]
+fn a_number_that_somebody_else_put_there_is_left_alone() {
+    for card in ["all", "eth0"] {
+        let computer = Computer::new();
+        computer.set(card, "tag", "7");
+        let mut gateway = computer.open();
+        let error = gateway.publish(&[lan("eth0")]).unwrap_err().to_string();
+        assert!(
+            error.contains(card) && error.contains("is 7. MeshNet"),
+            "{error}"
+        );
+        drop(gateway);
+        assert_eq!(computer.tag(card), "7");
+        assert_eq!(computer.forwarding(), [""; 0]);
+    }
 }

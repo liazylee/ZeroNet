@@ -9,7 +9,7 @@
 //! - [`Gateway`]: puts the rules in force, switches forwarding on, and puts everything
 //!   back, also what a killed process left behind.
 //!
-//! Only [`SystemNft`] and the paths in [`Places::system`] mean Linux. Everything else is
+//! Only [`SystemNft`] and the folder in [`Settings::system`] mean Linux. Everything else is
 //! tested on any system.
 
 pub mod foreign;
@@ -17,5 +17,5 @@ mod gateway;
 pub mod ruleset;
 
 pub use foreign::Blocker;
-pub use gateway::{Error, Gateway, Nft, Places, Report, SystemNft};
+pub use gateway::{Error, Gateway, Nft, Report, Settings, SystemNft};
 pub use ruleset::{CardName, Lan, Mesh, UnusualName};

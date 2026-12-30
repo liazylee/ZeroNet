@@ -179,7 +179,8 @@ async fn run(file: &Path) -> Result<(), String> {
     .await
     .map_err(|error| format!("cannot use udp {}: {error}", connection.listen))?;
     let listening = endpoint.local_address();
-    let card = Arc::new(card::create(config.device())?);
+    // We keep it until everything is put back, so that the next agent waits for that.
+    let card = Arc::new(card::create(config.device(), say).await?);
     let computer = ThisComputer::new(&config, endpoint.excluder(), say)
         .map_err(|error| format!("cannot put back what a killed run left behind: {error}"))?;
     let lans = lans::start(computer, config.clone(), lans::LOOK_EVERY, say).await?;
@@ -192,7 +193,7 @@ async fn run(file: &Path) -> Result<(), String> {
     let (reloads, reload_queue) = mpsc::channel(1);
     let watcher = tokio::spawn(config_file::watch(file, text, LOOK_EVERY, reloads));
     let parts = Parts {
-        card,
+        card: Arc::clone(&card),
         engine,
         first_peers,
         endpoint,
@@ -202,6 +203,7 @@ async fn run(file: &Path) -> Result<(), String> {
     let (totals, result) = agent::run(parts, say, stop).await;
     watcher.abort();
     lans.stop().await;
+    drop(card);
     say(format!("total {totals}"));
     say(format!("stopped, card {} removed", card::NAME));
     result.map_err(|failure| failure.to_string())

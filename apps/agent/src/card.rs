@@ -20,9 +20,14 @@ pub const NAME: &str = "meshnet0";
 
 #[cfg(any(target_os = "linux", windows))]
 mod real {
-    use std::{fmt::Display, io};
+    use std::{
+        fmt::Display,
+        io,
+        time::{Duration, Instant},
+    };
 
     use meshnet_engine::{Device, TUN_MTU};
+    use tokio::time::sleep;
     use tun_rs::{AsyncDevice, DeviceBuilder};
 
     use super::{Card, NAME};
@@ -40,20 +45,39 @@ mod real {
         }
     }
 
+    /// How long the last agent may take to put things back.
+    const PATIENCE: Duration = Duration::from_secs(5);
+
     /// Creates the card with this device's address. The network prefix gives the
     /// system one route, to the virtual network. There is never a default route.
-    /// Must be called inside a Tokio runtime.
-    pub fn create(device: &Device) -> Result<SystemCard, String> {
-        let builder = DeviceBuilder::new().name(NAME).mtu(TUN_MTU).ipv4(
-            device.address,
-            device.network.net().prefix_len(),
-            None,
-        );
-        let builder = prepare(builder)?;
-        builder
-            .build_async()
-            .map(SystemCard)
-            .map_err(|error| explain(&error))
+    ///
+    /// The system gives a card to one process at a time, and takes it back when that
+    /// process ends, however it ends. An agent keeps it until everything it has changed on
+    /// this computer is put back. So whoever has the card is the only one at work.
+    pub async fn create(device: &Device, say: impl Fn(String)) -> Result<SystemCard, String> {
+        let started = Instant::now();
+        let mut waiting = false;
+        loop {
+            let builder = DeviceBuilder::new().name(NAME).mtu(TUN_MTU).ipv4(
+                device.address,
+                device.network.net().prefix_len(),
+                None,
+            );
+            match prepare(builder)?.build_async() {
+                Ok(card) => return Ok(SystemCard(card)),
+                Err(error)
+                    if error.kind() == io::ErrorKind::ResourceBusy
+                        && started.elapsed() < PATIENCE => {}
+                Err(error) => return Err(explain(&error)),
+            }
+            if !waiting {
+                waiting = true;
+                say(format!(
+                    "another agent still has the card {NAME}. Waiting for it to finish"
+                ));
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
     }
 
     fn explain(error: &io::Error) -> String {
@@ -62,7 +86,7 @@ mod real {
                 &". Creating a network card needs administrator rights: start the terminal with \"Run as administrator\""
             }
             io::ErrorKind::PermissionDenied => &". Creating a network card needs root: use sudo",
-            io::ErrorKind::ResourceBusy => &". Is another agent running?",
+            io::ErrorKind::ResourceBusy => &". Another agent is running, stop that one first",
             io::ErrorKind::NotFound if cfg!(target_os = "linux") => {
                 &". Is the tun module loaded? /dev/net/tun must exist"
             }
@@ -132,7 +156,10 @@ mod real {
         }
     }
 
-    pub fn create(_: &meshnet_engine::Device) -> Result<SystemCard, String> {
+    pub async fn create(
+        _: &meshnet_engine::Device,
+        _: impl Fn(String),
+    ) -> Result<SystemCard, String> {
         Err("`run` is not supported on this operating system yet, only on Linux and Windows".into())
     }
 }

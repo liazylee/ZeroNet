@@ -1,7 +1,16 @@
 //! Puts the rules in force, switches forwarding on, and puts everything back.
 //!
-//! Before the first change, how things were is written to a file. Whoever finds that file
-//! at the next start knows that the last run was killed, and puts things back first.
+//! How things were before is noted where the change is made: every network card has a
+//! number, `tag`, that the kernel keeps for whoever needs one and does not use itself. So
+//! the note cannot outlive the card, or be taken for a note about another one. Whoever
+//! finds such a note at the start knows that the last run was killed, and puts things back.
+//!
+//! ```text
+//! publish:   note --> rules --> forwarding on
+//! withdraw:  forwarding as before --> rules away --> note away
+//! ```
+//!
+//! After a kill at any point, what is still there is enough to finish the second line.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -30,6 +39,11 @@ pub enum Error {
         path: PathBuf,
         error: io::Error,
     },
+    #[error(
+        "{path} is {number}. MeshNet needs this place to note how forwarding was, but another program uses it. If that is not so, write 0 there",
+        path = path.display()
+    )]
+    TagInUse { path: PathBuf, number: i32 },
 }
 
 /// The program that talks to the kernel's packet filter.
@@ -62,7 +76,12 @@ fn run_nft(arguments: &[&str], input: &str) -> Result<String, Error> {
         .find(|path| Path::new(path).exists())
         .ok_or(Error::NftMissing)?;
     let failed = |error: io::Error| Error::Nft(error.to_string());
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    // Ctrl-C reaches every program of the terminal's process group. It is meant for the
+    // agent, which needs nft to clean up.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command
         .args(arguments)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -82,37 +101,56 @@ fn run_nft(arguments: &[&str], input: &str) -> Result<String, Error> {
     }
 }
 
-/// Where the kernel's settings are, and where to note how they were.
+/// The kernel's settings for IPv4: `ip_forward`, and for each card `conf/<card>/forwarding`
+/// and `conf/<card>/tag`.
 #[derive(Debug, Clone)]
-pub struct Places {
-    /// Holds `ip_forward` and `conf/<card>/forwarding`.
-    pub settings: PathBuf,
-    pub note: PathBuf,
-}
+pub struct Settings(pub PathBuf);
 
-impl Places {
+impl Settings {
     pub fn system() -> Self {
-        // Settings belong to a network namespace, while all of them share /run. The name
-        // looks like `net:[4026531840]`.
-        let namespace = fs::read_link("/proc/self/ns/net").unwrap_or_default();
-        let number: String = namespace
-            .to_string_lossy()
-            .chars()
-            .filter(char::is_ascii_digit)
-            .collect();
-        Self {
-            settings: "/proc/sys/net/ipv4".into(),
-            // Emptied at every boot, like the settings themselves.
-            note: format!("/run/meshnet/forwarding-{number}").into(),
-        }
+        Self("/proc/sys/net/ipv4".into())
     }
 }
 
-/// Forwarding, for the whole computer and per card, before we changed anything.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The settings for all cards together. They exist as long as the computer runs, so their
+/// tag says that our rules may be there, even if every card is gone.
+const ALL_CARDS: &str = "all";
+
+/// "MNG" and room for two answers.
+const MARK: i32 = 0x4D4E_4700;
+
+/// Forwarding before we changed it: of one card, and of the whole computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Before {
+    card: bool,
     everywhere: bool,
-    cards: BTreeMap<CardName, bool>,
+}
+
+impl Before {
+    fn to_tag(self) -> i32 {
+        MARK | i32::from(self.card) | i32::from(self.everywhere) << 1
+    }
+
+    /// `None` if we have not written this.
+    fn from_tag(tag: i32) -> Option<Self> {
+        (tag & !3 == MARK).then_some(Self {
+            card: tag & 1 != 0,
+            everywhere: tag & 2 != 0,
+        })
+    }
+
+    /// Switching forwarding for the whole computer also sets every card. If somebody did
+    /// that while we ran, as Docker does, that is how the card must be left.
+    fn followed(self, everywhere: bool) -> Self {
+        if self.everywhere == everywhere {
+            self
+        } else {
+            Self {
+                card: everywhere,
+                everywhere,
+            }
+        }
+    }
 }
 
 /// What [`Gateway::publish`] found besides doing its work.
@@ -128,10 +166,9 @@ pub struct Report {
 #[derive(Debug)]
 pub struct Gateway<N: Nft> {
     nft: N,
-    places: Places,
+    settings: Settings,
     mesh: Mesh,
-    /// `None` while nothing is changed.
-    before: Option<Before>,
+    /// The rules as we last sent them.
     in_force: Option<String>,
 }
 
@@ -139,24 +176,18 @@ impl<N: Nft> Gateway<N> {
     /// Changes nothing, except to undo what a killed process left behind. Returns whether
     /// there was such a thing.
     ///
-    /// Create the virtual card first. That fails if another agent is running, which would
-    /// lose its rules here.
-    pub fn open(nft: N, places: Places, mesh: Mesh) -> Result<(Self, bool), Error> {
+    /// Two of these at once would undo each other's work. The caller prevents that by
+    /// owning the virtual card for as long as this exists: the kernel gives a card to one
+    /// process at a time, and takes it back when that process dies.
+    pub fn open(nft: N, settings: Settings, mesh: Mesh) -> Result<(Self, bool), Error> {
         let mut gateway = Self {
             nft,
-            places,
+            settings,
             mesh,
-            before: None,
             in_force: None,
         };
-        let note = match fs::read_to_string(&gateway.places.note) {
-            Ok(note) => note,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((gateway, false)),
-            Err(error) => return Err(cannot("read", &gateway.places.note)(error)),
-        };
-        gateway.before = Some(read_note(&note, gateway.forwards_everywhere()?));
-        gateway.withdraw()?;
-        Ok((gateway, true))
+        let leftovers = gateway.withdraw()?;
+        Ok((gateway, leftovers))
     }
 
     /// Forwards to exactly these LANs. Call it again when they change, and from time to
@@ -179,39 +210,43 @@ impl<N: Nft> Gateway<N> {
         }
 
         let everywhere = self.forwards_everywhere()?;
-        let mut before = self.before.clone().unwrap_or_else(|| Before {
-            everywhere,
-            cards: BTreeMap::new(),
-        });
-        before.follow(everywhere);
-        let used: BTreeSet<_> = lans.iter().map(|lan| &lan.card).collect();
-        let used_or_ours = |card: &CardName| used.contains(card) || *card == self.mesh.card;
+        let lan_cards: BTreeSet<_> = lans.iter().map(|lan| &lan.card).collect();
+        let used: BTreeSet<_> = lan_cards.iter().copied().chain([&self.mesh.card]).collect();
+        let mut noted = self.noted()?;
         // Take away before adding. The rules in force until now still guard these cards.
-        for (card, old) in &before.cards {
-            if !used_or_ours(card) {
-                self.set_forwarding(card, *old)?;
+        for (card, before) in &noted {
+            if !used.contains(card) {
+                self.set_forwarding(card, before.followed(everywhere).card)?;
+                self.set_tag(&card.to_string(), 0)?;
             }
         }
-        before.cards.retain(|card, _| used_or_ours(card));
-        for card in used.iter().copied().chain([&self.mesh.card]) {
-            if !before.cards.contains_key(card) {
-                before.cards.insert(card.clone(), self.forwards(card)?);
+        if self.tag(ALL_CARDS)? == 0 {
+            self.set_tag(ALL_CARDS, MARK)?;
+        }
+        let mut guarded = Vec::new();
+        for card in &used {
+            // A card that was pulled out and put back has lost its note, and its setting too.
+            let before = match noted.remove(card) {
+                Some(before) => before.followed(everywhere),
+                None => Before {
+                    card: self.forwards(card)?,
+                    everywhere,
+                },
+            };
+            self.set_tag(&card.to_string(), before.to_tag())?;
+            if !before.card && lan_cards.contains(card) {
+                guarded.push(*card);
             }
         }
-        if self.before.as_ref() != Some(&before) {
-            write_note(&self.places.note, &before)?;
-        }
-        let cards = &before.cards;
-        let guarded: Vec<_> = used.iter().copied().filter(|card| !cards[card]).collect();
-        let text = ruleset::render(&self.mesh, lans, &guarded);
-        self.before = Some(before);
 
         // Never forward without the rules.
+        let text = ruleset::render(&self.mesh, lans, &guarded);
         if self.in_force.as_ref() != Some(&text) {
             self.nft.apply(&text)?;
             self.in_force = Some(text);
+            self.set_tag(ALL_CARDS, MARK | 1)?;
         }
-        for card in used.into_iter().chain([&self.mesh.card]) {
+        for card in used {
             self.set_forwarding(card, true)?;
         }
         Ok(Report {
@@ -220,42 +255,92 @@ impl<N: Nft> Gateway<N> {
         })
     }
 
-    /// Puts everything back as it was. Does nothing if nothing was changed.
-    pub fn withdraw(&mut self) -> Result<(), Error> {
-        let Some(mut before) = self.before.clone() else {
-            return Ok(());
+    /// Puts everything back as it was. Returns whether there was anything to put back.
+    pub fn withdraw(&mut self) -> Result<bool, Error> {
+        let state = match self.tag(ALL_CARDS) {
+            // A system without these settings, so nobody changed them.
+            Err(Error::File { error, .. }) if is_gone(&error) => return Ok(false),
+            state => state?,
         };
-        before.follow(self.forwards_everywhere()?);
-        for (card, old) in &before.cards {
-            self.set_forwarding(card, *old)?;
+        if state & !1 != MARK {
+            return Ok(false);
         }
-        self.nft.apply(ruleset::removal())?;
+        let everywhere = self.forwards_everywhere()?;
+        let noted = self.noted()?;
+        for (card, before) in &noted {
+            self.set_forwarding(card, before.followed(everywhere).card)?;
+        }
+        let removed = self.nft.apply(ruleset::removal());
+        // If they never were in force, that may be because nft is missing or does not work.
+        // Then there is nothing to remove either.
+        if state & 1 != 0 {
+            removed?;
+        }
         self.in_force = None;
-        fs::remove_file(&self.places.note).map_err(cannot("delete", &self.places.note))?;
-        self.before = None;
-        Ok(())
+        for card in noted.keys() {
+            self.set_tag(&card.to_string(), 0)?;
+        }
+        self.set_tag(ALL_CARDS, 0)?;
+        Ok(true)
+    }
+
+    /// Every card with a note of ours.
+    fn noted(&self) -> Result<BTreeMap<CardName, Before>, Error> {
+        let folder = self.settings.0.join("conf");
+        let mut noted = BTreeMap::new();
+        for entry in fs::read_dir(&folder).map_err(cannot("read", &folder))? {
+            let name = entry.map_err(cannot("read", &folder))?.file_name();
+            let Some(name) = name.to_str().filter(|name| *name != ALL_CARDS) else {
+                continue;
+            };
+            let Ok(card) = name.parse() else { continue };
+            // It may be gone by now, and took its note along.
+            if let Some(before) = self.tag(name).ok().and_then(Before::from_tag) {
+                noted.insert(card, before);
+            }
+        }
+        Ok(noted)
+    }
+
+    fn path(&self, card: &str, setting: &str) -> PathBuf {
+        self.settings.0.join("conf").join(card).join(setting)
+    }
+
+    fn tag(&self, card: &str) -> Result<i32, Error> {
+        read_number(&self.path(card, "tag"))
+    }
+
+    /// Never overwrites the number of somebody else.
+    fn set_tag(&self, card: &str, new: i32) -> Result<(), Error> {
+        let path = self.path(card, "tag");
+        match read_number(&path) {
+            Ok(number) if number == new => Ok(()),
+            Ok(number) if number != 0 && number & !3 != MARK => {
+                Err(Error::TagInUse { path, number })
+            }
+            Err(Error::File { error, .. }) if new == 0 && is_gone(&error) => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => write_number(&path, new),
+        }
     }
 
     fn forwards_everywhere(&self) -> Result<bool, Error> {
-        read_switch(&self.places.settings.join("ip_forward"))
-    }
-
-    fn switch(&self, card: &CardName) -> PathBuf {
-        let folder = self.places.settings.join("conf").join(card.to_string());
-        folder.join("forwarding")
+        Ok(read_number(&self.settings.0.join("ip_forward"))? != 0)
     }
 
     fn forwards(&self, card: &CardName) -> Result<bool, Error> {
-        read_switch(&self.switch(card))
+        Ok(read_number(&self.path(&card.to_string(), "forwarding"))? != 0)
     }
 
     /// A card that is gone took its setting along.
     fn set_forwarding(&self, card: &CardName, on: bool) -> Result<(), Error> {
-        let path = self.switch(card);
-        if !path.exists() || read_switch(&path)? == on {
-            return Ok(());
+        let path = self.path(&card.to_string(), "forwarding");
+        match read_number(&path) {
+            Ok(number) if (number != 0) == on => Ok(()),
+            Ok(_) => write_number(&path, on.into()),
+            Err(Error::File { error, .. }) if is_gone(&error) => Ok(()),
+            Err(error) => Err(error),
         }
-        fs::write(&path, if on { "1\n" } else { "0\n" }).map_err(cannot("write", &path))
     }
 }
 
@@ -266,55 +351,18 @@ impl<N: Nft> Drop for Gateway<N> {
     }
 }
 
-impl Before {
-    /// Switching forwarding for the whole computer also sets every card. If somebody did
-    /// that while we ran, as Docker does, that is how the cards must be left.
-    fn follow(&mut self, everywhere: bool) {
-        if self.everywhere != everywhere {
-            self.everywhere = everywhere;
-            self.cards.values_mut().for_each(|old| *old = everywhere);
-        }
-    }
+fn is_gone(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
 }
 
-fn read_switch(path: &Path) -> Result<bool, Error> {
+fn read_number(path: &Path) -> Result<i32, Error> {
     let text = fs::read_to_string(path).map_err(cannot("read", path))?;
-    Ok(text.trim() != "0")
+    let number = text.trim().parse();
+    number.map_err(|error| cannot("read", path)(io::Error::other(error)))
 }
 
-const EVERYWHERE: &str = "*";
-
-/// One line per setting, `eth0 0`. Written beside the old note and then moved, so that a
-/// kill in between leaves a whole one.
-fn write_note(path: &Path, before: &Before) -> Result<(), Error> {
-    let line = |name: &str, on: bool| format!("{name} {}\n", u8::from(on));
-    let mut text = line(EVERYWHERE, before.everywhere);
-    for (card, on) in &before.cards {
-        text += &line(&card.to_string(), *on);
-    }
-    if let Some(folder) = path.parent() {
-        fs::create_dir_all(folder).map_err(cannot("create", folder))?;
-    }
-    let new = path.with_extension("new");
-    fs::write(&new, text).map_err(cannot("write", &new))?;
-    fs::rename(&new, path).map_err(cannot("write", path))
-}
-
-/// Lines that make no sense are skipped: better to put back the rest than nothing.
-fn read_note(text: &str, everywhere_now: bool) -> Before {
-    let mut before = Before {
-        everywhere: everywhere_now,
-        cards: BTreeMap::new(),
-    };
-    for (name, value) in text.lines().filter_map(|line| line.split_once(' ')) {
-        let on = value != "0";
-        if name == EVERYWHERE {
-            before.everywhere = on;
-        } else if let Ok(card) = name.parse() {
-            before.cards.insert(card, on);
-        }
-    }
-    before
+fn write_number(path: &Path, number: i32) -> Result<(), Error> {
+    fs::write(path, format!("{number}\n")).map_err(cannot("write", path))
 }
 
 fn cannot(verb: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Error {

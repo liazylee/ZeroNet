@@ -20,7 +20,7 @@ use std::{
 
 use meshnet_connectivity::Excluder;
 use meshnet_engine::{Config, DeviceId, Prefix};
-use meshnet_gateway::{Gateway, Lan, Mesh, Places, Report, SystemNft};
+use meshnet_gateway::{Gateway, Lan, Mesh, Report, Settings, SystemNft};
 use meshnet_ipam::{Claim, NetworkId, User, conflicts};
 use route_manager::{Route, RouteManager};
 use tokio::sync::oneshot;
@@ -80,6 +80,8 @@ pub async fn start<S: System>(
         let first = lookout.look();
         if first.is_err() {
             lookout.stop();
+            // The caller gives the virtual card away, so nothing may be going on here.
+            drop(lookout);
             let _ = ready.send(first);
             return;
         }
@@ -113,8 +115,9 @@ impl Lans {
         move |config| drop(orders.send(Order::Use(Box::new(config.clone()))))
     }
 
-    /// Call this after the virtual card is gone, so that the rules guard what is forwarded
-    /// until the last moment. The routes left with the card.
+    /// Returns when everything on this computer is as it was, except for the routes. They go
+    /// away with the virtual card. Keep the card until then, but do not use it any more:
+    /// see [`card::create`].
     pub async fn stop(self) {
         let _ = self.orders.send(Order::Stop);
         let _ = tokio::task::spawn_blocking(move || self.thread.join()).await;
@@ -356,8 +359,8 @@ pub struct ThisComputer {
 }
 
 impl ThisComputer {
-    /// Puts back what a killed agent left behind. Create the virtual card first: that
-    /// fails if another agent is running, and then nothing must be put back.
+    /// Puts back what a killed agent left behind. Own the virtual card first, see
+    /// [`card::create`]: what another agent has changed must stay while that one runs.
     pub fn new(
         config: &Config,
         excluder: Excluder,
@@ -369,7 +372,7 @@ impl ThisComputer {
                 card: card::NAME.parse().expect("an ordinary name"),
                 network: config.device().network,
             };
-            let (opened, leftovers) = Gateway::open(SystemNft, Places::system(), mesh)?;
+            let (opened, leftovers) = Gateway::open(SystemNft, Settings::system(), mesh)?;
             if leftovers {
                 say("the last run was killed. What it had changed is put back".into());
             }
@@ -415,7 +418,10 @@ impl System for ThisComputer {
 
     fn stop(&mut self) -> Result<(), String> {
         match &mut self.gateway {
-            Some(gateway) => gateway.withdraw().map_err(|error| error.to_string()),
+            Some(gateway) => match gateway.withdraw() {
+                Ok(_) => Ok(()),
+                Err(error) => Err(error.to_string()),
+            },
             None => Ok(()),
         }
     }
