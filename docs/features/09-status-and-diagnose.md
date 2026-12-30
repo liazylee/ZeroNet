@@ -112,10 +112,10 @@ For a pipe, "written" only means "job accepted". It is not enough to close the d
 
 ### The demo
 
-From PowerShell, in the repository folder. After the first build it takes about half a minute.
+On Linux with Docker, in the repository folder. After the first build it takes about half a minute.
 
-```powershell
-wsl -d MeshNetLab -u root -- bash apps/cli/lab/demo.sh
+```sh
+tests/network-lab/run.sh cli
 ```
 
 It builds four small internets side by side, each with a laptop, a server and a relay between them, and removes them afterwards. All questions are asked by the user `nobody`, who has no rights at all.
@@ -264,8 +264,8 @@ The laptop and the gateway each know their own half. When something at the site 
 
 There is a slower extra. For five minutes nobody sends anything, and `diagnose` is asked again and again. It must never see a problem where there is none:
 
-```powershell
-wsl -d MeshNetLab -u root -- bash apps/cli/lab/demo.sh idle
+```sh
+tests/network-lab/run.sh cli idle
 ```
 
 ```text
@@ -280,18 +280,17 @@ Without traffic the encrypted session ends after three minutes, and the agent ma
 
 ### On your own computer
 
-`meshnet` needs no rights and changes nothing, so this is safe on Windows too:
+`meshnet` needs no rights and changes nothing, so this is safe on your own computer:
 
-```powershell
-$env:Path += ";$HOME\.cargo\bin"
+```sh
 cargo run -q -p meshnet-cli -- diagnose
 ```
 
 No agent is running there, so you get:
 
 ```text
-PROBLEM  agent  not running: nobody answers at \\.\pipe\ProtectedPrefix\Administrators\MeshNet\agent
-                to do: start it in a terminal opened with "Run as administrator": meshnet-agent run <config>. If it runs already, its log says why it does not answer, or it was started with another --socket
+PROBLEM  agent  not running: nobody answers at /run/meshnet/agent.sock
+                to do: start it: sudo meshnet-agent run <config>. If it runs already, its log says why it does not answer, or it was started with another --socket
 
 1 problem found
 ```
@@ -309,14 +308,13 @@ PROBLEM  agent  not running: nobody answers at \\.\pipe\ProtectedPrefix\Administ
 
 ### The tests
 
-On Windows, and then in the lab:
+On Linux or Windows:
 
-```powershell
+```sh
 cargo test -p meshnet-telemetry -p meshnet-cli -p meshnet-agent
-wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-local-status /root/.cargo/bin/cargo test -p meshnet-telemetry -p meshnet-cli -p meshnet-agent
 ```
 
-Expect 60 passes on Windows and 61 on Linux. Two are only about what Windows lacks, three only about socket files on Linux. On a Mac nobody has run them yet; we expect 62, as it has the socket files but cannot be a gateway.
+Expect 61 passes on Linux and 60 on Windows. Two are only about what Windows lacks, three only about socket files on Linux. On a Mac nobody has run them yet; we expect 62, as it has the socket files but cannot be a gateway.
 
 ## 5. What works, what doesn't, what is unproven
 

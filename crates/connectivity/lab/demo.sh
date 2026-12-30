@@ -9,13 +9,15 @@
 # In the fourth, device b is on router a's network too, as 10.1.0.3. Nobody
 # tells a device where the other one is.
 #
-# Run as root in the lab. Everything it creates starts with "cn2" and is
-# removed at the end, also after Ctrl-C.
+# Run as root in the lab (tests/network-lab/run.sh connectivity). Everything it creates starts
+# with "cn2" and is removed at the end, also after Ctrl-C.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
+[ "$(id -u)" = 0 ] || { echo "this needs root. Without it: tests/network-lab/run.sh connectivity"; exit 1; }
 export PATH="$PATH:/root/.cargo/bin"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/target-connectivity}"
+command -v cargo >/dev/null || { echo "root has no Rust. Use tests/network-lab/run.sh connectivity instead"; exit 1; }
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/meshnet-target}"
 
 exec 9>/run/cn2-demo.lock
 flock -n 9 || { echo "another copy of this demo is running"; exit 1; }
@@ -98,6 +100,7 @@ scenario() {
     mkdir -p "$dir"
     for ns in a ra net rb b; do
         ip netns add "$n-$ns"
+        ip netns exec "$n-$ns" sysctl -qw net.ipv4.ip_forward=0 # or it does what this computer does
         ip -n "$n-$ns" link set lo up
     done
     if [ "$4" = same-lan ]; then

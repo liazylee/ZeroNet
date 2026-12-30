@@ -2,35 +2,46 @@
 # Two simulated computers talk through the tunnel while tcpdump listens in two places:
 # on the wire between them, and on the virtual card inside the tunnel.
 # With the argument `kernel`, computer B runs the WireGuard built into Linux instead of ours.
-# Run as root in MeshNetLab. Everything created is named tun1* and removed on exit.
+# Run as root in the lab (tests/network-lab/run.sh tunnel). Everything created is named tun1*
+# and removed on exit.
 set -euo pipefail
 
-export PATH="/root/.cargo/bin:$PATH"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/target-tunnel}"
+[ "$(id -u)" = 0 ] || { echo "this needs root. Without it: tests/network-lab/run.sh tunnel"; exit 1; }
+export PATH="$PATH:/root/.cargo/bin"
+command -v cargo >/dev/null || { echo "root has no Rust. Use tests/network-lab/run.sh tunnel instead"; exit 1; }
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/meshnet-target}"
 crate="$(cd "$(dirname "$0")/.." && pwd)"
 b_runs="${1:-ours}"
 marker='MESHNET-SECRET!!'
+
+exec 9>/run/tun1-demo.lock
+flock -n 9 || { echo "another copy of this demo is running"; exit 1; }
 
 cargo build --quiet --manifest-path "$crate/Cargo.toml" --example tunnel_demo
 demo="$CARGO_TARGET_DIR/debug/examples/tunnel_demo"
 
 umask 077
 work="$(mktemp -d /tmp/tun1.XXXXXX)"
+remove_namespaces() {
+    local ns
+    for ns in $(ip netns list | awk '$1 ~ /^tun1-[ab]$/ {print $1}'); do
+        ip netns pids "$ns" | xargs -r kill
+        ip netns del "$ns"
+    done
+}
 cleanup() {
     status=$?
     trap - EXIT
     set +e
     if [ "$status" -ne 0 ]; then tail -n 20 "$work"/*.log; fi
-    for ns in tun1-a tun1-b; do
-        ip netns pids "$ns" 2>/dev/null | xargs -r kill
-        ip netns del "$ns" 2>/dev/null
-    done
+    remove_namespaces
     wait 2>/dev/null
     rm -rf "$work"
     exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
+remove_namespaces # which a killed run left behind
 
 in_a() { ip netns exec tun1-a "$@"; }
 in_b() { ip netns exec tun1-b "$@"; }

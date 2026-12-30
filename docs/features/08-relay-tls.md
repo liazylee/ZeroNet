@@ -96,10 +96,10 @@ A self-made certificate, recognised by its fingerprint, using the rustls library
 
 ### The demo
 
-From PowerShell, in the repository folder. After the first build it takes about half a minute.
+On Linux with Docker, in the repository folder. After the first build it takes about half a minute.
 
-```powershell
-wsl -d MeshNetLab -u root -- bash apps/relay/lab/demo.sh
+```sh
+tests/network-lab/run.sh relay
 ```
 
 It runs seven situations side by side. In each, the laptop's way to the relay leads through an attacker's router. The attacker is a small Python program that shares no code with MeshNet. Real output:
@@ -162,17 +162,15 @@ What to look for:
 
 ### The tests
 
-On Windows, and then in the [lab](../README.md#the-test-lab):
+On Linux or Windows:
 
-```powershell
-$env:Path += ";$HOME\.cargo\bin"
+```sh
 cargo test -p meshnet-tls -p meshnet-relay
-wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-relay-tls /root/.cargo/bin/cargo test -p meshnet-tls -p meshnet-relay
 ```
 
-Expect 33 passes on each: 11 for certificates and fingerprints, 10 for the relay, 9 for both together, 3 for the program `meshnet-relay` itself. One more is skipped because it is slow. It sends almost 18 million small messages over one connection, since a TLS key may only be used for about 17 million, and must then be replaced on the way:
+Expect 33 passes: 11 for certificates and fingerprints, 10 for the relay, 9 for both together, 3 for the program `meshnet-relay` itself. One more is skipped because it is slow. It sends almost 18 million small messages over one connection, since a TLS key may only be used for about 17 million, and must then be replaced on the way:
 
-```powershell
+```sh
 cargo test --release -p meshnet-tls --test tls -- --ignored --nocapture
 ```
 
@@ -180,8 +178,8 @@ It printed `17825792 records in 17.617245s` on Windows and 7.3 seconds in the la
 
 ### What does it cost?
 
-```powershell
-wsl -d MeshNetLab -u root -- bash apps/agent/lab/demo.sh speed
+```sh
+tests/network-lab/run.sh agent speed
 ```
 
 It measures the relay with and without TLS by turns, 5 seconds each way, in a release build. From seven runs, on a computer that was also busy with other work:

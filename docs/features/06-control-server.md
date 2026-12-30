@@ -103,10 +103,10 @@ Our code took care of that with the right order and a comment. When we turned th
 
 ### The demo
 
-From PowerShell, in the repository folder. After the first build it takes about six seconds.
+On Linux with Docker, in the repository folder. After the first build it takes about six seconds.
 
-```powershell
-wsl -d MeshNetLab -u root -- bash apps/control/lab/demo.sh
+```sh
+tests/network-lab/run.sh control
 ```
 
 It runs the real server, uses `curl` as the admin, and a [small example program](../../apps/control/examples/device.rs) as the devices. Real output:
@@ -200,8 +200,8 @@ What to look for:
 
 A second run takes about half a minute. There a [device written in Python](../../apps/control/lab/stranger.py), from the contract alone, meets the server; the disk gets full; and four admins and twelve devices do everything at once while the server is killed again and again:
 
-```powershell
-wsl -d MeshNetLab -u root -- bash apps/control/lab/demo.sh stress
+```sh
+tests/network-lab/run.sh control stress
 ```
 
 ```text
@@ -227,96 +227,101 @@ wsl -d MeshNetLab -u root -- bash apps/control/lab/demo.sh stress
 RESULT: PASS
 ```
 
-### By hand, on Windows
+### By hand
 
-Nothing here needs administrator rights, and the server can only be reached from your own computer. Build it first:
+Nothing here needs special rights, and the server can only be reached from your own computer. Build it first:
 
-```powershell
-$env:Path += ";$HOME\.cargo\bin"
+```sh
 cargo build -p meshnet-control --bins --examples
 ```
 
 **Terminal 1, the admin.** Create a network. The token is shown only once, so keep it in a variable:
 
-```powershell
-$token = .\target\debug\meshnet-control.exe init "$env:TEMP\mn-control" home 10.77.0.0/24
+```sh
+token=$(./target/debug/meshnet-control init /tmp/mn-control home 10.77.0.0/24)
 ```
 
 **Terminal 2, the server.** It runs until Ctrl-C:
 
-```powershell
-.\target\debug\meshnet-control.exe run "$env:TEMP\mn-control"
+```sh
+./target/debug/meshnet-control run /tmp/mn-control
 ```
 
 ```text
 ready: network home with 10.77.0.0/24, version 1, on http://127.0.0.1:8070
-devices join with http://127.0.0.1:8070#7a6850b7c50459cf51c29fdc1059114707ba93a8abb6d0ab60bf4716900a0cc2
+devices join with http://127.0.0.1:8070#c7c85f5c0a71364d54c7222ae4c3bd70e00d447eadf0e49edf230fa7410cc6e3
 ```
 
 **Terminal 3, two devices.** Put your own line in place of `JOIN`, in quotes:
 
-```powershell
-$join = "JOIN"
-.\target\debug\examples\device.exe "$env:TEMP\mn-laptop" register $join laptop
-.\target\debug\examples\device.exe "$env:TEMP\mn-laptop" fingerprint
-.\target\debug\examples\device.exe "$env:TEMP\mn-desk" register $join desk
-.\target\debug\examples\device.exe "$env:TEMP\mn-desk" fingerprint
+```sh
+join='JOIN'
+./target/debug/examples/device /tmp/mn-laptop register "$join" laptop
+./target/debug/examples/device /tmp/mn-laptop fingerprint
+./target/debug/examples/device /tmp/mn-desk register "$join" desk
+./target/debug/examples/device /tmp/mn-desk fingerprint
 ```
 
 ```text
 device 1 is pending
-e5f4-9b12-b8ed-5f12-8674
+484b-b286-b33d-b4ab-c39e
 device 2 is pending
-0594-5061-f38f-387a-32bb
+7006-1a05-3213-4af3-3b3d
 ```
 
 **Terminal 1 again.** See who waits, and compare:
 
-```powershell
-$api = "http://127.0.0.1:8070/v1/admin"
-$admin = @{ Authorization = "Bearer $token" }
-(Invoke-RestMethod "$api/devices" -Headers $admin).devices | Format-Table id, name, state, fingerprint
+```sh
+api=http://127.0.0.1:8070/v1/admin
+admin() { curl -sS -H "Authorization: Bearer $token" "$@" | python3 -m json.tool; }
+admin $api/devices | grep -E '"(id|name|state|fingerprint)"'
 ```
 
 ```text
-id name   state   fingerprint
--- ----   -----   -----------
- 1 laptop pending e5f4-9b12-b8ed-5f12-8674
- 2 desk   pending 0594-5061-f38f-387a-32bb
+            "id": 1,
+            "name": "laptop",
+            "state": "pending",
+            "fingerprint": "484b-b286-b33d-b4ab-c39e",
+            "id": 2,
+            "name": "desk",
+            "state": "pending",
+            "fingerprint": "7006-1a05-3213-4af3-3b3d",
 ```
+
+(Other users of the computer can see the arguments of `curl`, and so the token, while it runs. For a real network, keep the header in a file and use `-H @file`, as the demo does.)
 
 Approve both, with the fingerprints that **your** devices showed, and allow something:
 
-```powershell
-Invoke-RestMethod "$api/devices/1/approve" -Method Post -Headers $admin -Body '{"fingerprint": "e5f4-9b12-b8ed-5f12-8674"}'
-Invoke-RestMethod "$api/devices/2/approve" -Method Post -Headers $admin -Body '{"fingerprint": "0594-5061-f38f-387a-32bb"}'
-Invoke-RestMethod "$api/rules" -Method Post -Headers $admin -Body '{"source": 1, "destination": 2, "service": "tcp/443"}'
+```sh
+admin $api/devices/1/approve -d '{"fingerprint": "484b-b286-b33d-b4ab-c39e"}'
+admin $api/devices/2/approve -d '{"fingerprint": "7006-1a05-3213-4af3-3b3d"}'
+admin $api/rules -d '{"source": 1, "destination": 2, "service": "tcp/443"}'
 ```
 
 **Terminal 3.** Let the desk follow the network:
 
-```powershell
-.\target\debug\examples\device.exe "$env:TEMP\mn-desk" watch $join
+```sh
+./target/debug/examples/device /tmp/mn-desk watch "$join"
 ```
 
 **Terminal 1.** Remove the laptop, and look at terminal 3 while you press Enter:
 
-```powershell
-Invoke-RestMethod "$api/devices/1" -Method Delete -Headers $admin
-(Invoke-RestMethod "$api/audit" -Headers $admin).entries | Format-Table version, actor, action, detail
+```sh
+admin -X DELETE $api/devices/1
+admin $api/audit | grep -E '"(version|actor|action|detail)"'
 ```
 
 Terminal 3 shows:
 
 ```text
-[  0.02s] version 4: I am desk 10.77.0.3; peers: [laptop 10.77.0.2]; rules: [laptop -> desk tcp/443]
-[  1.95s] version 5: I am desk 10.77.0.3; peers: []; rules: []
+[  0.01s] version 4: I am desk 10.77.0.3; peers: [laptop 10.77.0.2]; rules: [laptop -> desk tcp/443]
+[  2.03s] version 5: I am desk 10.77.0.3; peers: []; rules: []
 ```
 
 Stop both programs with Ctrl-C and clean up:
 
-```powershell
-Remove-Item -Recurse "$env:TEMP\mn-control", "$env:TEMP\mn-laptop", "$env:TEMP\mn-desk"
+```sh
+rm -r /tmp/mn-control /tmp/mn-laptop /tmp/mn-desk
 ```
 
 ### The other commands
@@ -329,7 +334,7 @@ Remove-Item -Recurse "$env:TEMP\mn-control", "$env:TEMP\mn-laptop", "$env:TEMP\m
 Settings are in `control.toml` in the server's folder: address, lease, STUN server and relay. They count from the next start. The line about the relay is the one that the relay [prints itself](08-relay-tls.md). The server reads it exactly as an agent would. So a mistake shows when the server starts, and not on every device:
 
 ```text
-error: ...\mn-control\control.toml: the relay needs a `tls` entry. Copy it from the line that the relay prints when it starts: tls = ["sha256:..."]. Or write tls = "public-ca" if it has a certificate from a public authority, or tls = "none" to go without protection
+error: /tmp/mn-control/control.toml: the relay needs a `tls` entry. Copy it from the line that the relay prints when it starts: tls = ["sha256:..."]. Or write tls = "public-ca" if it has a certificate from a public authority, or tls = "none" to go without protection
 ```
 
 Everything the admin and the devices can ask is described in [the admin contract](../../contracts/admin-api/README.md) and [the device contract](../../contracts/device-sync/README.md).
@@ -353,14 +358,13 @@ members again, and the others refuse to go back. Stop the server now, and run:
 
 ### The tests
 
-On Windows, and then in the lab:
+On Linux or Windows:
 
-```powershell
+```sh
 cargo test -p meshnet-control-domain -p meshnet-storage -p meshnet-control
-wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-control /root/.cargo/bin/cargo test -p meshnet-control-domain -p meshnet-storage -p meshnet-control
 ```
 
-Expect 60 passes on each: 13 for what travels, 17 for the database, 30 for the server. One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 526 to 532 milliseconds later, in five rounds. Of that, 500 are the pause in which the server gathers changes. Server and devices ran on the same computer, so this says nothing about a real network.
+Expect 60 passes: 13 for what travels, 17 for the database, 30 for the server. One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 526 to 532 milliseconds later, in five rounds. Of that, 500 are the pause in which the server gathers changes. Server and devices ran on the same computer, so this says nothing about a real network.
 
 ## 5. What works, what doesn't, what is unproven
 

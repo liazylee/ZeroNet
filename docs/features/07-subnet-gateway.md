@@ -91,10 +91,10 @@ The kernel forwards instead of a TCP/IP stack of our own; rules go in through th
 
 ### The demo
 
-From PowerShell, in the repository folder. After the first build it takes about half a minute.
+On Linux with Docker, in the repository folder. After the first build it takes about half a minute.
 
-```powershell
-wsl -d MeshNetLab -u root -- bash crates/gateway/lab/demo.sh
+```sh
+tests/network-lab/run.sh gateway
 ```
 
 It builds four small internets side by side and removes them afterwards. In each, the gateway stands behind the router of a site, together with a camera and a printer that have no MeshNet and only know their own network. Every machine has its own cards, routes and rules, as if it were a separate computer. The programs that talk are the ordinary `ping` and small Python programs.
@@ -223,8 +223,8 @@ The demo copies the commands out of the log and runs them, so the advice itself 
 
 Bad moments are rare, so there is a second demo that looks for them, in about a minute:
 
-```powershell
-wsl -d MeshNetLab -u root -- bash crates/gateway/lab/demo.sh restarts
+```sh
+tests/network-lab/run.sh gateway restarts
 ```
 
 ```text
@@ -250,15 +250,13 @@ Each time, rules, forwarding, notes and routes are compared with those from befo
 
 ### The tests
 
-```powershell
-$env:Path += ";$HOME\.cargo\bin"
+```sh
 cargo test -p meshnet-gateway
 cargo test -p meshnet-engine --test gateway --test gateway_random
 cargo test -p meshnet-agent
-wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-gateway /root/.cargo/bin/cargo test -p meshnet-gateway -p meshnet-engine -p meshnet-agent
 ```
 
-On Windows expect 20 passes (6 and 14), then 13 (12 and 1), then 33 (24, 8 and 1). The last line runs the same in the lab, together with all other tests of the engine. The agent has 31 there: two are only about Windows.
+On Linux expect 20 passes (6 and 14), then 13 (12 and 1), then 31. On Windows the last number is 33: two are only about Windows.
 
 ## 5. Your own gateway
 
@@ -354,7 +352,7 @@ warning: 192.168.10.0/24 would not be published: this computer is not in that ne
 - **One gap in cleaning up.** If another program overwrites our note on a card, and the agent is killed within the next five seconds, nobody knows any more how that card was. It then goes on forwarding until the next reboot.
 - **Nothing distributes configs.** `publishes` must be written on every device by hand.
 
-**Unproven:** a real site with real machines; the route on Windows; Wi-Fi as the gateway's card; many visitors at once; kernels other than the lab's 5.15. One measurement in the lab, with a release build, gave about 800 Mbit/s to the camera and 700 back. That is one fast computer talking to itself, not a promise.
+**Unproven:** a real site with real machines; the route on Windows; Wi-Fi as the gateway's card; many visitors at once; kernels other than 5.15 and 7.0, which the lab has had. One measurement in the lab, with a release build, gave about 800 Mbit/s to the camera and 700 back. That is one fast computer talking to itself, not a promise.
 
 ## 7. Where is the code?
 

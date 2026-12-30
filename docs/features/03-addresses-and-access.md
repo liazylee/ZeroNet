@@ -78,11 +78,11 @@ Choices made while building:
 
 ## 4. Try it yourself
 
-You need Rust. Run these in PowerShell from the repository root.
+You need Rust. Run these from the repository root.
 
 ### The factory story
 
-```powershell
+```sh
 cargo run -q -p meshnet-policy --example site_access
 ```
 
@@ -134,16 +134,15 @@ Look at the two lines where C sends a packet. In the second, C copied B's addres
 
 ### The tests
 
-```powershell
+```sh
 cargo test -p meshnet-ipam -p meshnet-policy
-wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-policy /root/.cargo/bin/cargo test -p meshnet-ipam -p meshnet-policy
 ```
 
-The first runs on Windows, the second in the [Linux lab](../README.md#the-test-lab). Each should report 30 passed tests: 7 + 7 for `ipam`, 11 + 5 for `policy`.
+On Linux or Windows, it should report 30 passed tests: 7 + 7 for `ipam`, 11 + 5 for `policy`.
 
 ### Is it fast enough?
 
-```powershell
+```sh
 cargo run -q --release -p meshnet-policy --example timing
 ```
 

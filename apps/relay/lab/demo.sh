@@ -10,14 +10,16 @@
 #
 # usage: demo.sh      (about half a minute)
 #
-# Run as root in the lab. Everything it creates starts with "rt8" and is removed at the
-# end, also after Ctrl-C.
+# Run as root in the lab (tests/network-lab/run.sh relay). Everything it creates starts with
+# "rt8" and is removed at the end, also after Ctrl-C.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
+[ "$(id -u)" = 0 ] || { echo "this needs root. Without it: tests/network-lab/run.sh relay"; exit 1; }
 export PATH="$PATH:/root/.cargo/bin"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/target-relay-tls}"
+command -v cargo >/dev/null || { echo "root has no Rust. Use tests/network-lab/run.sh relay instead"; exit 1; }
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/meshnet-target}"
 
 exec 9>/run/rt8-demo.lock
 flock -n 9 || { echo "another copy of this demo is running"; exit 1; }
@@ -96,6 +98,7 @@ make_internet() { # make_internet NAME
     local ns
     for ns in laptop router net server; do
         ip netns add "$net-$ns"
+        ip netns exec "$net-$ns" sysctl -qw net.ipv4.ip_forward=0 # or it does what this computer does
         ip -n "$net-$ns" link set lo up
     done
     connect "$net-laptop" rt8eth 10.1.0.2 "$net-router" rt8lan 10.1.0.1

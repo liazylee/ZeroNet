@@ -11,15 +11,17 @@
 # usage: demo.sh          four situations, side by side (about half a minute)
 #        demo.sh restarts hundreds of restarts and kills at bad moments (about a minute)
 #
-# Run as root in the lab. Everything it creates starts with "gw7" and is removed
-# at the end, also after Ctrl-C. Cards called "meshnet0" and the rules of the
-# gateway exist only inside those namespaces.
+# Run as root in the lab (tests/network-lab/run.sh gateway). Everything it creates starts with
+# "gw7" and is removed at the end, also after Ctrl-C. Cards called "meshnet0" and the rules of
+# the gateway exist only inside those namespaces.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
+[ "$(id -u)" = 0 ] || { echo "this needs root. Without it: tests/network-lab/run.sh gateway"; exit 1; }
 export PATH="$PATH:/root/.cargo/bin"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/target-gateway}"
+command -v cargo >/dev/null || { echo "root has no Rust. Use tests/network-lab/run.sh gateway instead"; exit 1; }
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/meshnet-target}"
 
 exec 9>/run/gw7-demo.lock
 flock -n 9 || { echo "another copy of this demo is running"; exit 1; }
@@ -129,6 +131,7 @@ make_internet() { # make_internet NAME
     local ns device
     for ns in laptop ra net tablet guest site switch gateway camera printer other; do
         ip netns add "$net-$ns"
+        ip netns exec "$net-$ns" sysctl -qw net.ipv4.ip_forward=0 # or it does what this computer does
         ip -n "$net-$ns" link set lo up
     done
     ip -n "$net-switch" link add gw7bridge type bridge
@@ -416,6 +419,7 @@ story() {
 same_addresses() {
     make_internet same
     ip netns add "$net-home"
+    in_ns home sysctl -qw net.ipv4.ip_forward=0
     ip -n "$net-home" link set lo up
     state_of gateway >"$dir/gateway.before"
     join_wifi
