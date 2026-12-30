@@ -3,7 +3,14 @@
 //! Runs the relay and a STUN server, the two services a device needs on the
 //! public internet. Prints traffic totals whenever they change.
 
-use std::{error::Error, net::SocketAddr, path::Path, process::ExitCode, time::Duration};
+use std::{
+    error::Error,
+    io::{self, Write},
+    net::SocketAddr,
+    path::Path,
+    process::ExitCode,
+    time::Duration,
+};
 
 use meshnet_connectivity::{PeerId, stun};
 use meshnet_relay::{Config, Relay};
@@ -90,6 +97,8 @@ async fn run(arguments: Vec<String>) -> Result<(), Box<dyn Error>> {
 
     let listener = TcpListener::bind(listen).await?;
     let stun_socket = UdpSocket::bind(stun_address).await?;
+    // Asked for port 0, the system chose one.
+    let (listen, stun_address) = (listener.local_addr()?, stun_socket.local_addr()?);
     announce(&name, listen, stun_address, certificate.as_ref());
 
     let relay = Relay::new(Config::new(name, pairs.clone()));
@@ -100,13 +109,18 @@ async fn run(arguments: Vec<String>) -> Result<(), Box<dyn Error>> {
         Some(certificate) => {
             let acceptor = Acceptor::tls(&certificate);
             tokio::spawn(async move {
-                let say = |line| println!("{line}");
                 certificate.watch(LOOK_EVERY, say).await;
             });
             acceptor
         }
     };
     relay.serve(listener, acceptor).await
+}
+
+/// Nobody may be reading what we print any more. That is no reason to stop, and with
+/// `println!` it would be one: it panics.
+fn say(line: String) {
+    let _ = writeln!(io::stdout(), "{line}");
 }
 
 /// Says what is running, and the line that every device needs in its config.
@@ -120,21 +134,27 @@ fn announce(
         Some(certificate) => ("with TLS", tls_entry(certificate.fingerprint())),
         None => ("WITHOUT TLS", "tls = \"none\"".into()),
     };
-    println!("relay \"{name}\" on tcp {listen} {how}, STUN on udp {stun_address}");
+    say(format!(
+        "relay \"{name}\" on tcp {listen} {how}, STUN on udp {stun_address}"
+    ));
     let address = if listen.ip().is_unspecified() {
         format!("PUBLIC-ADDRESS-OF-THIS-COMPUTER:{}", listen.port())
     } else {
         listen.to_string()
     };
-    println!("the line for every device's config, below [connection]:");
-    println!("relay = {{ address = \"{address}\", name = {name:?}, {tls} }}");
+    say("the line for every device's config, below [connection]:".into());
+    say(format!(
+        "relay = {{ address = \"{address}\", name = {name:?}, {tls} }}"
+    ));
     match certificate {
-        None => println!(
+        None => say(
             "Anyone on the way sees which devices talk and when, and can take over a connection."
+                .into(),
         ),
-        Some(certificate) if certificate.has_issuer() => println!(
+        Some(certificate) if certificate.has_issuer() => say(
             "This certificate comes with its issuer's. If that is a public authority, write\n\
              tls = \"public-ca\" instead: the fingerprint changes with every renewal."
+                .into(),
         ),
         Some(_) => {}
     }
@@ -158,7 +178,7 @@ async fn report(relay: Relay, pairs: Vec<(PeerId, PeerId)>) {
             );
         }
         if report != last {
-            println!("{report}");
+            say(report.clone());
             last = report;
         }
     }
