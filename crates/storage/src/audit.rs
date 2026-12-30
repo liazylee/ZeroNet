@@ -33,6 +33,16 @@ pub(crate) fn write(tx: &Transaction<'_>, change: &Change, now: SystemTime) -> R
 }
 
 impl Store {
+    /// The newest entry in short, for people: `2026-12-30 17:05:09 UTC, device removed`.
+    pub fn last_entry(&self) -> Result<String, Error> {
+        Ok(self.db.query_row(
+            "SELECT datetime(at, 'unixepoch') || ' UTC, ' || action
+             FROM audit ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     /// The newest entries first, at most `limit`. To go on, pass the last id as `before`.
     pub fn audit(&self, before: Option<u64>, limit: u32) -> Result<Vec<AuditEntry>, Error> {
         // A larger number than the database knows means the same as no number.

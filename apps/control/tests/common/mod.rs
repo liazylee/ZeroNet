@@ -69,7 +69,7 @@ impl TestServer {
         let token = files
             .init(&"home".parse().unwrap(), prefix.parse().unwrap())
             .unwrap();
-        let (lock, mut store) = files.open().unwrap();
+        let mut store = files.open().unwrap();
         store.apply_settings(settings, SystemTime::now()).unwrap();
         let key = store.server_key().unwrap().id();
         let server = Server::new(store, WAIT).unwrap();
@@ -78,7 +78,6 @@ impl TestServer {
         let address = listener.local_addr().unwrap().to_string();
         let (stop, stopped) = oneshot::channel();
         let thread = thread::spawn(move || {
-            let _lock = lock;
             let runtime = runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()

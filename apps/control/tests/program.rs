@@ -4,15 +4,15 @@ mod common;
 
 use std::{
     collections::HashSet,
-    fs,
-    io::{BufRead, BufReader},
+    fs::{self, File},
+    io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, Command, Output, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU16, Ordering::Relaxed},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use common::{
@@ -20,7 +20,9 @@ use common::{
     client::{News, send},
     value,
 };
+use meshnet_control::folder::Folder;
 use meshnet_control_domain::PeerId;
+use meshnet_storage::Settings;
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 
@@ -91,8 +93,13 @@ impl Running {
             .stderr(complaints)
             .spawn()
             .unwrap();
-        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let join = lines
+        let output = child.stdout.take().unwrap();
+        Self::when_ready(child, output)
+    }
+
+    fn when_ready(child: Child, output: impl Read) -> Self {
+        let join = BufReader::new(output)
+            .lines()
             .map(|line| line.unwrap())
             .find_map(|line| {
                 line.strip_prefix("devices join with http://")
@@ -178,7 +185,7 @@ async fn hammer(
                 return;
             }
         };
-        if port % 3 == 0 {
+        if port.is_multiple_of(3) {
             let target = format!("/v1/admin/rules/{id}");
             let answer = send(&address, "DELETE", &target, &header, "").await;
             let mut confirmed = confirmed.lock().unwrap();
@@ -345,6 +352,45 @@ async fn commands_beside_a_running_server() {
     assert_eq!(server.admin(new.trim(), "GET", status, "").await.0, 200);
 }
 
+/// Ctrl-S in a terminal, or the reader of a pipe hangs. Nobody else may have to wait.
+#[tokio::test]
+async fn a_reader_that_stops_holds_nobody_up() {
+    let folder = TestFolder::new("stalled");
+    let token = init(&folder.0);
+    // One for both outputs, like a terminal.
+    let (screen, mut input) = std::io::pipe().unwrap();
+    let child = program(&["run", folder.0.to_str().unwrap()])
+        .stdout(input.try_clone().unwrap())
+        .stderr(input.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    let mut server = Running::when_ready(child, &screen);
+    // Fills it, and then waits like everybody who writes.
+    let filler = std::thread::spawn(move || input.write_all(&vec![b'.'; 1 << 22]));
+
+    // A version that the server never had makes it complain, before it answers.
+    let mut device = server.join(&token, "a").await;
+    let mut held = device.snapshot().await.position();
+    held.version += 1;
+    let answer = timeout(Duration::from_secs(20), device.client.news(Some(held)));
+    let error = answer.await.expect("it should answer").unwrap_err();
+    assert!(error.to_string().contains("server_went_back"), "{error}");
+    #[cfg(unix)]
+    {
+        let id = server.child.id().to_string();
+        let asked = Command::new("kill").args(["-TERM", &id]).status();
+        assert!(asked.unwrap().success());
+        let end = Instant::now() + Duration::from_secs(20);
+        while server.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "it should end");
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+    server.kill();
+    drop(screen);
+    assert!(filler.join().unwrap().is_err(), "it should have been full");
+}
+
 /// The admin puts an old copy of the folder back. In between, the token was replaced and a
 /// device removed.
 #[tokio::test]
@@ -391,9 +437,13 @@ async fn an_old_backup_is_noticed_and_brings_no_old_token_back() {
         assert!(error.contains("server_went_back"), "{error}");
     }
     assert_eq!(ahead().await, json!([a.id]));
-    let warning = warnings();
-    assert_eq!(warning.matches("WARNING: a (device 1)").count(), 1);
-    assert!(warning.contains("meshnet-control restored"), "{warning}");
+    // It is written on the side, so it may come a moment after the answer.
+    let end = Instant::now() + Duration::from_secs(20);
+    while !warnings().contains("meshnet-control restored") {
+        assert!(Instant::now() < end, "{}", warnings());
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(warnings().matches("WARNING: a (device 1)").count(), 1);
     // A device cannot raise the alarm with a version of some other life of the server.
     let mut other = held;
     other.generation = meshnet_control_domain::Generation::random();
@@ -423,6 +473,98 @@ async fn an_old_backup_is_noticed_and_brings_no_old_token_back() {
         panic!("no snapshot");
     };
     assert_ne!(news.generation, held.generation);
+}
+
+/// A server that was killed leaves its last changes in `control.db-wal`. Somebody deletes
+/// only `control.db`, to start afresh.
+#[tokio::test]
+async fn a_new_network_takes_nothing_from_what_a_killed_server_left() {
+    let folder = TestFolder::new("afresh");
+    let old = init(&folder.0);
+    let mut server = Running::start(&folder.0, &[]);
+    server.join(&old, "a").await;
+    server.kill();
+    let old_key = server.key;
+    fs::remove_file(folder.0.join("control.db")).unwrap();
+    // As long as there is no new network, this is all that is left of the old one.
+    let path = folder.0.to_str().unwrap();
+    refusal(&["init", path, "home", "10.77.0.0/32"]);
+    assert!(folder.0.join("control.db-wal").exists());
+
+    let new = init(&folder.0);
+    let server = Running::start(&folder.0, &[]);
+    let status = "/v1/admin/status";
+    let (answer, network) = server.admin(&new, "GET", status, "").await;
+    assert_eq!((answer, &network["devices"]["approved"]), (200, &json!(0)));
+    assert_eq!(server.admin(&old, "GET", status, "").await.0, 401);
+    assert_ne!(server.key, old_key);
+}
+
+/// Somebody copies a backup over the folder of a server that was killed. What the server
+/// left in `control.db-wal` is then taken for a part of the backup.
+#[test]
+fn a_backup_mixed_with_a_later_state_is_noticed_or_refused() {
+    let folder = TestFolder::new("mixed");
+    let path = folder.0.to_str().unwrap();
+    init(&folder.0);
+    let files = Folder::new(&folder.0);
+    drop(files.open().unwrap());
+    let database = folder.0.join("control.db");
+    let log = folder.0.join("control.db-wal");
+    let backup = fs::read(&database).unwrap();
+    assert!(!log.exists(), "a server that was stopped leaves none");
+
+    let mut store = files.open().unwrap();
+    let mut lease_seconds = 3600;
+    let mut change = || {
+        lease_seconds = 10_800 - lease_seconds;
+        let settings = Settings {
+            lease_seconds,
+            ..Settings::default()
+        };
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        assert!(store.apply_settings(&settings, now).unwrap());
+    };
+    change();
+    let whole = fs::read(&log).unwrap();
+    // When it has become long, SQLite brings it into the database and begins it anew. After
+    // that it holds only a part of what the backup lacks.
+    let beginning = || {
+        let mut header = [0; 32];
+        File::open(&log).unwrap().read_exact(&mut header).unwrap();
+        header
+    };
+    let first = beginning();
+    while beginning() == first {
+        change();
+    }
+    // At first SQLite itself finds nothing wrong with the mixture.
+    let mut parts = vec![fs::read(&log).unwrap()];
+    for _ in 0..60 {
+        change();
+    }
+    parts.push(fs::read(&log).unwrap());
+    drop(store);
+
+    // Nobody can tell this from the backup of a killed server. Only the admin can.
+    fs::write(&database, &backup).unwrap();
+    fs::write(&log, whole).unwrap();
+    let restored = output(&["restored", path]);
+    let message = text(&restored.stderr);
+    assert!(restored.status.success(), "{message}");
+    assert!(message.contains("at version 2"), "{message}");
+    let time = "2027-01-15 08:00:00 UTC, settings changed";
+    assert!(message.contains(time), "{message}");
+
+    for part in parts {
+        fs::write(&database, &backup).unwrap();
+        fs::write(&log, &part).unwrap();
+        let message = refusal(&["restored", path]);
+        assert!(message.contains("the database is damaged"), "{message}");
+        let advice = "Put the backup into an empty";
+        assert!(message.contains(advice), "{message}");
+        assert!(fs::read(&database).unwrap() == backup && fs::read(&log).unwrap() == part);
+    }
 }
 
 /// Killed at any moment, `init` leaves either a network that runs or a folder in which it
@@ -462,6 +604,96 @@ fn init_can_be_killed_at_any_moment() {
         Running::start(&folder.0, &[]);
     }
     println!("{complete} of {ROUNDS} were complete already");
+}
+
+/// The token is shown once, so either somebody gets it or the command has failed. Whether
+/// the words around it arrive does not matter.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_token_that_nobody_got_is_an_error() {
+    let full = || {
+        fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap()
+    };
+    let folder = TestFolder::new("full");
+    let path = folder.0.to_str().unwrap();
+    let init = ["init", path, "home", "10.77.0.0/24"];
+    for command in [&init[..], &["new-admin-token", path], &["restored", path]] {
+        for lost in [true, false] {
+            if command == init {
+                let _ = fs::remove_dir_all(&folder.0);
+            }
+            let mut program = program(command);
+            if lost {
+                program.stdout(full());
+            } else {
+                program.stderr(full());
+            }
+            let done = program.output().unwrap();
+            let (code, message) = (done.status.code(), text(&done.stderr));
+            if lost {
+                assert_eq!(code, Some(1), "{command:?}: {message}");
+                let advice = format!("meshnet-control new-admin-token {path}");
+                assert!(message.contains(&advice), "{command:?}: {message}");
+            } else {
+                assert_eq!(code, Some(0), "{command:?}");
+                assert!(text(&done.stdout).starts_with("meshnet-admin-"));
+            }
+        }
+    }
+}
+
+/// `exists()` says "no" when it could not look. `run` would then say that there is no
+/// network, and `init` would put a new one in its place. A link to itself stands for all
+/// reasons, because it stops the administrator of a computer too.
+#[test]
+#[cfg(unix)]
+fn a_file_that_cannot_be_looked_at_is_not_a_missing_one() {
+    let folder = TestFolder::new("hidden");
+    let path = folder.0.to_str().unwrap();
+    init(&folder.0);
+    for (hidden, commands) in [
+        ("control.db", &["run", "new-admin-token", "init"][..]),
+        ("control.toml", &["init"]),
+    ] {
+        let hidden = folder.0.join(hidden);
+        fs::remove_file(&hidden).unwrap();
+        std::os::unix::fs::symlink(&hidden, &hidden).unwrap();
+        for command in commands {
+            let mut arguments = vec![*command, path];
+            if *command == "init" {
+                arguments.extend(["home", "10.77.0.0/24"]);
+            }
+            let message = refusal(&arguments);
+            let expected = format!("cannot look for {}: ", hidden.display());
+            assert!(message.contains(&expected), "{command}: {message}");
+        }
+        assert!(hidden.is_symlink());
+        fs::remove_file(&hidden).unwrap();
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_folder_may_have_a_name_that_is_not_text() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let folder = TestFolder::new("no-text");
+    let odd = OsStr::from_bytes(b"\xff");
+    let path = folder.0.join(odd);
+    let mut init = program(&["init"]);
+    let made = init.arg(&path).args(["home", "10.77.0.0/24"]).output();
+    assert!(made.unwrap().status.success());
+    assert!(path.join("control.db").exists());
+
+    // The other arguments may not. That is a mistake like any other.
+    let mut init = program(&["init", folder.0.to_str().unwrap()]);
+    let refused = init.arg(odd).arg("10.77.0.0/24").output().unwrap();
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(text(&refused.stderr).contains("a name has"));
+    let usage = program(&[]).arg(odd).output().unwrap();
+    assert_eq!(usage.status.code(), Some(2));
 }
 
 #[test]

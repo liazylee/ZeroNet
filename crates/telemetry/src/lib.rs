@@ -4,12 +4,14 @@
 //! - [`Listener`] and [`serve`]: the agent's side of the local connection.
 //! - [`fetch`]: the other side.
 //! - [`Text`]: words from elsewhere that are safe to print.
+//! - [`Lines`]: a log that never makes a program wait for its reader.
 //!
 //! The conversation is as short as possible: whoever connects gets the document, then the
 //! connection closes. The agent never reads, so there is no input that could attack it.
 //! `contracts/local-ipc/README.md` describes the same for programs in other languages.
 
 mod document;
+mod lines;
 mod local;
 mod text;
 
@@ -17,5 +19,6 @@ pub use document::{
     Agent, Clash, Device, Direction, Dropped, Lan, LanState, Overlap, Packets, Path, Peer, Relay,
     RelayProblem, RelayProblemKind, RelayState, SILENT_AFTER, Session, Status, Traffic, Version,
 };
+pub use lines::Lines;
 pub use local::{BindError, Document, FetchError, Listener, Location, fetch, serve};
 pub use text::{Text, printable, printable_json};

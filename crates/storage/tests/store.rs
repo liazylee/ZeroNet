@@ -693,6 +693,35 @@ fn files_that_are_not_ours_are_left_alone() {
     ));
 }
 
+/// One page of an index is gone. Whoever only uses the database may not notice for long.
+#[test]
+fn damage_is_found_and_left_as_it_is() {
+    let folder = Folder::new("damage");
+    drop(folder.create("10.77.0.0/24"));
+    Store::check(&folder.file()).unwrap();
+    let one_number = |query| {
+        let db = folder.raw();
+        db.query_row(query, [], |row| row.get::<_, usize>(0))
+            .unwrap()
+    };
+    let size = one_number("PRAGMA page_size");
+    let page = one_number("SELECT rootpage FROM sqlite_schema WHERE name = 'device_by_state'");
+    let mut content = fs::read(folder.file()).unwrap();
+    content[size * (page - 1)..size * page].fill(0);
+    fs::write(folder.file(), &content).unwrap();
+    assert!(matches!(
+        Store::check(&folder.file()),
+        Err(Error::Damaged(_))
+    ));
+    assert!(fs::read(folder.file()).unwrap() == content);
+
+    fs::write(folder.file(), "").unwrap();
+    assert!(matches!(
+        Store::check(&folder.file()),
+        Err(Error::NoNetwork)
+    ));
+}
+
 #[test]
 fn unknown_ids_are_refused_also_absurd_ones() {
     let folder = Folder::new("ids");

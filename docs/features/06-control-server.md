@@ -29,7 +29,7 @@ It does **not** carry your data. That still goes directly from device to device,
 ### How a laptop gets in
 
 1. **The laptop has two keys of its own**, as before ([decision 0004](../../records/decisions/0004-device-identity.md)). The secret halves never leave it.
-2. **It introduces itself.** It gets one line from you, `http://...#7a68...`. The part after `#` is the public key of the server, so that nobody else can play the server. It sends its name and its public keys. The server puts it on a waiting list and answers `pending`. The laptop now knows nothing about the network, not even how many devices there are.
+2. **It introduces itself.** It gets one line from you, `http://...#7a68...`. The part after `#` is the public key of the server, so that nobody else can play the server. It sends its name and its public keys. The server puts it on a waiting list and answers `pending`. The laptop now knows nothing about the network but its own number, which tells roughly how many devices asked before it.
 3. **You compare.** The laptop shows a **fingerprint** on its own screen: `e5f4-9b12-b8ed-5f12-8674`. Your list shows one too. If they are the same, it is really this laptop that waits, and not a stranger who chose the same name. You cannot skip this: the server wants the fingerprint in your approval.
 4. **It becomes a member.** The server picks a free address, `10.77.0.2`. The address, the entry in the log and the new version number are written together, or not at all.
 5. **You allow something**: laptop may use `tcp/443` on `desk`. Only now do the two devices hear of each other. A third device hears nothing.
@@ -61,7 +61,7 @@ A recorded request would still have a good signature. So the server accepts only
 
 That also helps small devices that start with a wrong clock. They learn the server's time and use it for signing. They never set their clock by it.
 
-And if somebody sets the server's clock back by five minutes? Then a number that was forgotten long ago would count as new, and the recorded request would work again. We tried it, and it did. Now the server looks at its clock once, when it starts. After that it only counts how much time has passed, which nobody can set back.
+And if somebody sets the server's clock back by five minutes? Then a number that was forgotten long ago would count as new, and the recorded request would work again. We tried it, and it did. Now the server looks at its clock once, when it starts. After that it only counts how much time has passed, which nobody can set back. (While the computer sleeps, this count can stand still. Then the server is behind, and tells the devices a time that works, as after a restart.)
 
 ### Taking a device out
 
@@ -71,7 +71,7 @@ The laptop is stolen. You remove it.
 2. All waiting devices are woken. The laptop gets `removed`. The desk gets a snapshot without the laptop, and from then on refuses its packets. **The lock is on the desk's door, not on the laptop.**
 3. Its address **rests** for a day, and then may be used again.
 
-And a device that cannot reach the server at that moment? It does not know, and would still let the laptop in. For this, each snapshot has a **lease**: 24 hours, if you do not change it. Without news from the server for that long, a device must stop. (Keeping to that is the device's job. The agent will learn it in the next step.) This is a compromise, and you decide:
+And a device that cannot reach the server at that moment? It does not know, and would still let the laptop in. For this, each snapshot has a **lease**: 24 hours, if you do not change it. Without news from the server for that long, a device must stop. Time in which it sleeps counts too. (Keeping to that is the device's job. The agent will learn it in the next step.) This is a compromise, and you decide:
 
 | Lease | If the server fails | A removed device can still reach others that lost the server |
 |---|---|---|
@@ -331,6 +331,8 @@ rm -r /tmp/mn-control /tmp/mn-laptop /tmp/mn-desk
 | `meshnet-control new-admin-token <folder>` | The token was lost or seen by somebody. The old one stops working at once, also while the server runs |
 | `meshnet-control restored <folder>` | You put a backup back. Shows a new admin token. See below |
 
+Each token is shown once. If it cannot be written, for example into a file on a full disk, the command ends with an error and says how to get another one.
+
 Settings are in `control.toml` in the server's folder: address, lease, STUN server and relay. They count from the next start. The line about the relay is the one that the relay [prints itself](08-relay-tls.md). The server reads it exactly as an agent would. So a mistake shows when the server starts, and not on every device:
 
 ```text
@@ -339,11 +341,19 @@ error: /tmp/mn-control/control.toml: the relay needs a `tls` entry. Copy it from
 
 Everything the admin and the devices can ask is described in [the admin contract](../../contracts/admin-api/README.md) and [the device contract](../../contracts/device-sync/README.md).
 
-**Backup:** stop the server and copy the whole folder. The copy contains the server's secret key, so protect it. If you ever put it back, whoever you removed since then **is a member again**. The devices notice that the version went back and refuse it, until you run `restored`. That command does three things:
+**Backup:** stop the server and copy the whole folder. The copy contains the server's secret key, so protect it.
 
+**Put a backup into an empty folder, never over an old one.** A server that was killed, or lost its power, leaves its last changes in a second file, `control.db-wal`. SQLite cannot know which database they belong to. It would add them to your backup, and you would have the state that you wanted to get rid of, or a mixture of both. A backup of a killed server contains this file too, and there it is needed. So no program can decide for you whether it belongs there. (`init` can: a new network needs nothing old, so it deletes the file.)
+
+Whoever you removed since the backup **is a member again**. The devices notice that the version went back and refuse it, until you run `restored`. That command does five things:
+
+- It reads the whole database. If something is damaged, or missing in the log, it refuses and changes nothing.
+- It says **which state this is**: the version, and time and kind of the last entry in the log. Is that later than your backup? Then something was mixed in. Begin again with an empty folder.
 - Devices accept the older state from now on.
 - There is a **new admin token**, shown once. All earlier ones stop working. Perhaps you had replaced a stolen one after the backup, and the backup would bring it back.
 - It lists the members. Remove those who should not be there while no device can reach the server yet.
+
+A device that joined after the backup is unknown now, and must join again. Its number and its address are given to the next ones who ask.
 
 If you forget it, the first device that names its newer version gives it away. The server then says so loudly, once for each device, and lists the device under `devices_ahead` in the status:
 
@@ -364,7 +374,7 @@ On Linux or Windows:
 cargo test -p meshnet-control-domain -p meshnet-storage -p meshnet-control
 ```
 
-Expect 60 passes: 13 for what travels, 17 for the database, 30 for the server. One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 526 to 532 milliseconds later, in five rounds. Of that, 500 are the pause in which the server gathers changes. Server and devices ran on the same computer, so this says nothing about a real network.
+Expect 69 passes: 13 for what travels, 19 for the database, 37 for the server. On Windows it is three fewer, about files that only Linux has. One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 526 to 532 milliseconds later, in five rounds. Of that, 500 are the pause in which the server gathers changes. Server and devices ran on the same computer, so this says nothing about a real network.
 
 ## 5. What works, what doesn't, what is unproven
 
@@ -382,6 +392,10 @@ Expect 60 passes: 13 for what travels, 17 for the database, 30 for the server. O
 | A full disk loses nothing that was confirmed either, and the server goes on when there is space again | Linux lab, a disk of 700 kB |
 | After hundreds of quick changes a removal is still heard in time | 400 rules, then a removal: a handful of snapshots, heard in less than 2 seconds |
 | An old backup is noticed, and brings no old admin token back | A real copy of the database, put back after a removal and a new token |
+| A new network takes nothing from an old one | A server killed with changes in `control.db-wal`, only `control.db` deleted, then `init` |
+| A backup mixed with a later state is refused, or `restored` shows the later time | Three mixtures: with all later changes, with only the latest one, and with only the latest sixty |
+| The next server waits until the last change of the one before is finished | A change that outlasts its server |
+| Whoever stops reading what the server prints holds nobody up, for example with Ctrl-S in its terminal | Its outputs lead into a pipe that is full; it still answers, and still ends |
 | `init` can be interrupted at any moment | Killed 40 times; then there is a complete network, or `init` can be repeated |
 | The contract is enough to write a device | A device in Python that shares no code with ours: twelve of them, four admins, and `kill -9` now and then, for half a minute |
 | A device hears nothing about devices it shares no rule with | Four devices, three rules |
@@ -396,7 +410,7 @@ We also removed or changed 54 single checks in the code, one at a time, and ran 
 - **No TLS.** Whoever is on the way can read the admin token and take over the network. The server therefore refuses any address but its own computer's, unless you add `--listen-without-encryption`. For now that means: a server to learn with.
 - **You must trust the server completely.** Whoever controls it can invent a device and approve it.
 - **Anybody who can reach it can fill the waiting list.** It has 100 places. New devices must then wait until you reject some.
-- **Slow clients are not cut off.** Somebody could open very many connections and leave them open.
+- **Slow clients are not cut off, and about 1000 connections are enough to block the server.** Each one needs an open file, also that of a device that waits for news, and Linux gives a program 1024 of them by default. When all are in use, nobody else gets an answer until some are closed, the admin included. We tried it with 1100. A higher limit helps, against many devices and a little against somebody who does it on purpose: `LimitNOFILE=65536` in the `[Service]` part of a systemd service, or `ulimit -n 65536` in the shell that starts it.
 - **The server's secret key lies unencrypted in `control.db`.** On Linux only its owner can read the file. On **Windows it gets the permissions of the folder**.
 - **There is one admin.** Whoever has the token can do everything, and the log only says "admin".
 - **The log is protected against our mistakes, not against someone who can write to the file.**
@@ -409,7 +423,7 @@ We also removed or changed 54 single checks in the code, one at a time, and ran 
 - **It does not know networks behind a [gateway](07-subnet-gateway.md).** Agents can use them, but only through their own config files. The server refuses a rule about such a network and says so, and a snapshot has no place for one.
 - **One server serves one network**, and its addresses cannot be changed later.
 - **You cannot see who is online**, or whether a device has applied its snapshot.
-- **After a restored backup**, addresses given out since then are unknown to the server, and it may give them to somebody else within the lease.
+- **After a restored backup**, device numbers and addresses given out since then are unknown to the server, and it gives them to the next devices at once. Others may know them as somebody else's until their lease ends.
 - **No web page.**
 
 **Unproven:** macOS (the server has never run there); a power failure (`kill -9` is not one; we only checked that the database is told to wait for the disk each time); more than 300 devices; running for days; a proxy in front of the server.
