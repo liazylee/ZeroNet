@@ -68,6 +68,7 @@ struct Chain {
 struct Rule {
     family: String,
     table: String,
+    chain: String,
     expr: Vec<Value>,
 }
 
@@ -105,11 +106,16 @@ pub(crate) fn read(listing: &str, mesh: &CardName) -> Result<Seen, serde_json::E
             }
         })
         .filter(|blocker| {
+            let rules: Vec<_> = items
+                .iter()
+                .filter_map(|item| item.rule.as_ref())
+                .filter(|rule| (&rule.family, &rule.table) == (&blocker.family, &blocker.table))
+                .collect();
+            let passed = chains_from(&blocker.chain, &rules);
             let accepts = |direction| {
-                items
+                rules
                     .iter()
-                    .filter_map(|item| item.rule.as_ref())
-                    .filter(|rule| (&rule.family, &rule.table) == (&blocker.family, &blocker.table))
+                    .filter(|rule| passed.contains(rule.chain.as_str()))
                     .any(|rule| accepts(&rule.expr, direction, mesh))
             };
             // ufw lets answers through by itself.
@@ -121,6 +127,37 @@ pub(crate) fn read(listing: &str, mesh: &CardName) -> Result<Seen, serde_json::E
         own_table,
         blockers,
     })
+}
+
+/// The chain `start` and all chains that a packet can get to from there. Other chains of the
+/// table are for other packets, such as those for this computer itself.
+fn chains_from<'a>(start: &'a str, rules: &[&'a Rule]) -> BTreeSet<&'a str> {
+    let mut found = BTreeSet::from([start]);
+    let mut open = vec![start];
+    while let Some(chain) = open.pop() {
+        for rule in rules.iter().filter(|rule| rule.chain == chain) {
+            let mut targets = Vec::new();
+            rule.expr.iter().for_each(|e| jumps(e, &mut targets));
+            open.extend(targets.into_iter().filter(|&target| found.insert(target)));
+        }
+    }
+    found
+}
+
+/// Every `jump` and `goto` in an expression, also those inside a map.
+fn jumps<'a>(expression: &'a Value, targets: &mut Vec<&'a str>) {
+    match expression {
+        Value::Object(parts) => {
+            for (name, value) in parts {
+                match value["target"].as_str() {
+                    Some(target) if name == "jump" || name == "goto" => targets.push(target),
+                    _ => jumps(value, targets),
+                }
+            }
+        }
+        Value::Array(parts) => parts.iter().for_each(|part| jumps(part, targets)),
+        _ => {}
+    }
 }
 
 /// Whether a rule accepts packets that come in from (`iifname`) or go out to (`oifname`)
@@ -214,28 +251,65 @@ mod tests {
 
     const FORWARD: &str = r#"{"chain": {"family": "ip", "table": "filter", "name": "FORWARD", "handle": 1, "type": "filter", "hook": "forward", "prio": 0, "policy": "drop"}}"#;
     const UFW: &str = r#"{"chain": {"family": "ip", "table": "filter", "name": "ufw-user-forward", "handle": 84}}"#;
-    const UFW_ALLOWS: &str = r#"{"rule": {"family": "ip", "table": "filter", "chain": "ufw-user-forward", "handle": 107, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "meshnet0"}}, {"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "eth0"}}, {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}]}}"#;
     const DOCKER: &str =
         r#"{"chain": {"family": "ip", "table": "filter", "name": "DOCKER-USER", "handle": 2}}"#;
-    const DOCKER_ANSWERS: &str = r#"{"rule": {"family": "ip", "table": "filter", "chain": "DOCKER-USER", "handle": 5, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "oifname"}}, "right": "meshnet0"}}, {"xt": {"type": "match", "name": "conntrack"}}, {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}]}}"#;
-    const DOCKER_REQUESTS: &str = r#"{"rule": {"family": "ip", "table": "filter", "chain": "DOCKER-USER", "handle": 4, "expr": [{"match": {"op": "==", "left": {"meta": {"key": "iifname"}}, "right": "meshnet0"}}, {"counter": {"packets": 0, "bytes": 0}}, {"accept": null}]}}"#;
+
+    fn rule(chain: &str, expressions: &str) -> String {
+        format!(
+            r#"{{"rule": {{"family": "ip", "table": "filter", "chain": "{chain}", "handle": 107, "expr": [{expressions}]}}}}"#
+        )
+    }
+
+    fn jump(from: &str, to: &str) -> String {
+        let counter = r#"{"counter": {"packets": 0, "bytes": 0}}"#;
+        rule(
+            from,
+            &format!(r#"{counter}, {{"jump": {{"target": "{to}"}}}}"#),
+        )
+    }
+
+    /// `verdict` for packets that come in from or go out to `card`.
+    fn about(chain: &str, direction: &str, card: &str, verdict: &str) -> String {
+        rule(
+            chain,
+            &format!(
+                r#"{{"match": {{"op": "==", "left": {{"meta": {{"key": "{direction}"}}}}, "right": {card}}}}}, {{"xt": {{"type": "match", "name": "conntrack"}}}}, {{"{verdict}": null}}"#
+            ),
+        )
+    }
+
+    fn accepts_from(chain: &str) -> String {
+        about(chain, "iifname", r#""meshnet0""#, "accept")
+    }
+
+    fn accepts_to(chain: &str) -> String {
+        about(chain, "oifname", r#""meshnet0""#, "accept")
+    }
 
     #[test]
     fn ufw_is_recognised_until_its_rule_is_there() {
-        let found = blockers(&[FORWARD, UFW]);
+        let to_before = jump("FORWARD", "ufw-before-forward");
+        let to_user = jump("ufw-before-forward", "ufw-user-forward");
+        let ufw = [FORWARD, UFW, &to_before, &to_user];
+        let and = |more: &str| blockers(&[&ufw[..], &[more]].concat());
+        let found = blockers(&ufw);
         assert_eq!(found[0].to_string(), "ufw (table ip filter, chain FORWARD)");
         assert_eq!(
             fix(&found[0]),
             ["ufw route allow in on meshnet0 out on eth0"]
         );
-        assert_eq!(blockers(&[FORWARD, UFW, UFW_ALLOWS]), []);
+        assert_eq!(and(&accepts_from("ufw-user-forward")), []);
+        // "ufw allow in on meshnet0 to any port 22" is about this computer itself.
+        assert_eq!(and(&accepts_from("ufw-user-input")), found);
         // Both in one table, as on many servers. ufw keeps its rules, so its way is better.
-        assert_eq!(blockers(&[FORWARD, DOCKER, UFW])[0].owner, Owner::Ufw);
+        assert_eq!(and(DOCKER)[0].owner, Owner::Ufw);
     }
 
     #[test]
     fn docker_needs_a_rule_for_each_direction() {
-        let found = blockers(&[FORWARD, DOCKER]);
+        let to_user = jump("FORWARD", "DOCKER-USER");
+        let and = |more: &[&str]| blockers(&[&[FORWARD, DOCKER, &to_user], more].concat());
+        let found = and(&[]);
         assert_eq!(
             found[0].to_string(),
             "Docker (table ip filter, chain FORWARD)"
@@ -247,17 +321,21 @@ mod tests {
                 "iptables -I DOCKER-USER -o meshnet0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
             ]
         );
-        assert_eq!(blockers(&[FORWARD, DOCKER, DOCKER_REQUESTS]), found);
-        assert_eq!(blockers(&[FORWARD, DOCKER, DOCKER_ANSWERS]), found);
-        let both = [FORWARD, DOCKER, DOCKER_REQUESTS, DOCKER_ANSWERS];
-        assert_eq!(blockers(&both), []);
+        let (requests, answers) = (accepts_from("DOCKER-USER"), accepts_to("DOCKER-USER"));
+        assert_eq!(and(&[&requests]), found);
+        assert_eq!(and(&[&answers]), found);
+        assert_eq!(and(&[&requests, &answers]), []);
     }
 
     #[test]
     fn any_other_firewall_is_named_by_its_table() {
-        let own = FORWARD
-            .replace(r#""ip""#, r#""inet""#)
-            .replace("filter\", \"name", "mine\", \"name");
+        let there = |item: &str| {
+            item.replace(
+                r#""family": "ip", "table": "filter""#,
+                r#""family": "inet", "table": "mine""#,
+            )
+        };
+        let own = there(FORWARD);
         let found = blockers(&[&own]);
         assert_eq!(
             found[0].to_string(),
@@ -270,26 +348,31 @@ mod tests {
                 "nft insert rule inet mine FORWARD oifname meshnet0 ct state established,related accept"
             ]
         );
-        // A rule in another table does not help, nor one that drops, nor one for another card.
-        for useless in [
-            [DOCKER_REQUESTS, DOCKER_ANSWERS].map(str::to_owned),
-            [DOCKER_REQUESTS, DOCKER_ANSWERS].map(|rule| {
-                let here = rule.replace(
-                    r#""family": "ip", "table": "filter""#,
-                    r#""family": "inet", "table": "mine""#,
-                );
-                here.replace("accept", "drop")
-            }),
-            [DOCKER_REQUESTS, DOCKER_ANSWERS].map(|rule| {
-                let here = rule.replace(
-                    r#""family": "ip", "table": "filter""#,
-                    r#""family": "inet", "table": "mine""#,
-                );
-                here.replace("meshnet0", "meshnet01")
-            }),
-        ] {
-            assert_eq!(blockers(&[&own, &useless[0], &useless[1]]), found);
-        }
+        let both = |chain: &str, cards: &str, verdict: &str| {
+            ["iifname", "oifname"].map(|direction| there(&about(chain, direction, cards, verdict)))
+        };
+        let with = |rules: &[String]| {
+            let rules = rules.iter().map(String::as_str);
+            blockers(&[own.as_str()].into_iter().chain(rules).collect::<Vec<_>>())
+        };
+        let ours = r#""meshnet0""#;
+        assert_eq!(with(&both("FORWARD", ours, "accept")), []);
+        let among_others = r#"{"set": ["eth7", "meshnet0"]}"#;
+        assert_eq!(with(&both("FORWARD", among_others, "accept")), []);
+        assert_eq!(with(&both("FORWARD", ours, "drop")), found);
+        assert_eq!(with(&both("FORWARD", r#""meshnet01""#, "accept")), found);
+        let other_table = [accepts_from("FORWARD"), accepts_to("FORWARD")];
+        assert_eq!(with(&other_table), found);
+        assert_eq!(with(&both("INPUT", ours, "accept")), found);
+
+        // A chain counts from the moment when something leads to it, here through a map. Two
+        // chains that lead to each other are not followed for ever.
+        let map = r#"{"vmap": {"key": {"meta": {"key": "l4proto"}}, "data": {"set": [["tcp", {"goto": {"target": "INPUT"}}]]}}}"#;
+        let mut rules = both("INPUT", ours, "accept").to_vec();
+        rules.push(there(&jump("INPUT", "FORWARD")));
+        assert_eq!(with(&rules), found);
+        rules.push(there(&rule("FORWARD", map)));
+        assert_eq!(with(&rules), []);
     }
 
     #[test]
