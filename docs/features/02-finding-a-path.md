@@ -76,7 +76,7 @@ A bad peer could still list other people's addresses, to make *us* bother them. 
 
 Moving up is slow and moving down is fast, because a wrong "direct" loses data while a needless "relay" only costs some speed. If direct dies soon after we chose it, the next attempt needs 10 good probes, then 20, then 40. Without this, a half-broken path would make us jump back and forth (*flapping*). A direct path that lasts a minute clears the penalty.
 
-All this is for choosing between two ways that work. **While there is no connection to the relay, one answer is enough**, and the penalty does not count: "relay" then means that nothing leaves at all, so there is nothing to lose by moving.
+All this is for choosing between two ways that work. **While the relay does not work, one answer is enough**, and the penalty does not count: what we send there is lost anyway, so there is nothing to lose by moving. It does not work if we are not connected to it, or if the peer is not. We notice the second by silence: a connected peer sends a probe over the relay every 5 seconds, so after 11 seconds without any, it is not there. (After connecting we wait as long, because nobody could be heard before.)
 
 ### Why can't a stranger redirect my traffic?
 
@@ -89,7 +89,7 @@ Anyone can send a UDP packet and lie about where it came from. So a probe only c
 | An answer repeats the random number of a ping we sent to *that* address, less than a second ago, and is counted once | recorded or late answers |
 | A ping has a sequence number not seen before | recorded pings |
 
-And a ping alone never moves the path; only answers to our own pings do. It only gives us an address to try. If nothing more comes from there, neither a ping nor an answer, we drop it after three minutes. Addresses from the config stay, and those on the peer's list stay as long as they are on it. This cannot stop someone who controls a router *between* the devices: they can always drop packets, or pass probes and drop data. They still cannot read the data, which is the [tunnel's](01-encrypted-tunnel.md) job.
+And a ping alone never moves the path; only answers to our own pings do. It only gives us an address to try. If nothing more comes from there, neither a ping nor an answer, we drop it after three minutes. Only the one that answered last stays, because without the relay nobody could tell us that address again. A faked sender never answers. Addresses from the config stay, and those on the peer's list stay as long as they are on it. This cannot stop someone who controls a router *between* the devices: they can always drop packets, or pass probes and drop data. They still cannot read the data, which is the [tunnel's](01-encrypted-tunnel.md) job.
 
 ### Removing a peer
 
@@ -230,7 +230,7 @@ The tests, on Linux or Windows:
 cargo test -p meshnet-connectivity -p meshnet-relay
 ```
 
-Expect 79 passes on Linux: 21 for formats, signatures and the real socket, 31 for path logic, 12 for the relay and the whole thing together, 15 for its [TLS](08-relay-tls.md) and its program. Six of them are only for Linux, so on Windows we expect 73.
+Expect 81 passes on Linux: 21 for formats, signatures and the real socket, 33 for path logic, 12 for the relay and the whole thing together, 15 for its [TLS](08-relay-tls.md) and its program. Six of them are only for Linux, so on Windows we expect 75.
 
 ### Two traps we fell into
 
@@ -250,8 +250,9 @@ Expect 79 passes on Linux: 21 for formats, signatures and the real socket, 31 fo
 | A device that restarts with an earlier clock finds its path again, directly and by way of the relay | Same; before the repair this failed. In the Linux lab, whose clock jumps by itself: 10 of 771 test runs failed before, none of 771 after |
 | Wrong clocks on both sides, moves, packet loss and an attacker who plays everything he recorded: the direct path is back within 23 s after the trouble ends, and never led to a wrong address | 1,600 random runs with a simulated network and clock |
 | A peer listing 960 different addresses in 10 minutes made us probe 135 of them, 1,350 small packets in all | Same |
-| Without the relay, a direct path that works again is used within a second after a short interruption, and within 5.5 s after a long one, when we probe less often. Before, it was left unused for up to 20 s | Simulated network and clock, Linux |
-| One ping from a faked address makes us send 54 packets there, the last after 175 s; before, they never ended. Such pings do not push out an address from the config | Same |
+| Without the relay, on one side or on both, a direct path that works again is used within a second after a short interruption, and within 5.5 s after a long one, when we probe less often. Before, it was left unused for up to 20 s | Simulated network and clock, Linux |
+| One ping from a faked address makes us send 54 packets there, the last after 175 s; before, they never ended. Such pings do not push out an address from the config, nor the one that answered last | Same |
+| Two devices that have both moved and have no relay find each other within 11 s after a break of an hour | Same |
 | A removed peer is neither heard nor probed, including packets already waiting | Test over local connections, Windows and Linux |
 | No flapping: a path going 4 s up, 4 s down for 10 minutes caused 2 switches; 5% random loss for 10 minutes caused none after the first | Simulated network and clock, Windows and Linux |
 | A public address that the STUN server no longer confirms is forgotten after 60 to 90 seconds, and comes back with the next answer | Real sockets and a simulated clock, Linux |
