@@ -347,8 +347,8 @@ Everything the admin and the devices can ask is described in [the admin contract
 
 Whoever you removed since the backup **is a member again**. The devices notice that the version went back and refuse it, until you run `restored`. That command does five things:
 
-- It reads the whole database. If something is damaged, or missing in the log, it refuses and changes nothing.
-- It says **which state this is**: the version, and time and kind of the last entry in the log. Is that later than your backup? Then something was mixed in. Begin again with an empty folder.
+- It reads the whole database. If something is damaged, or missing in the log, or if the log and the members do not fit together, it refuses and changes nothing.
+- It says **which state this is**: the version, and time and kind of the last entry in the log. It must be the last change before you made the backup. Is it a later one, or an older one? Then something was mixed in. Begin again with an empty folder.
 - Devices accept the older state from now on.
 - There is a **new admin token**, shown once. All earlier ones stop working. Perhaps you had replaced a stolen one after the backup, and the backup would bring it back.
 - It lists the members. Remove those who should not be there while no device can reach the server yet.
@@ -374,7 +374,7 @@ On Linux or Windows:
 cargo test -p meshnet-control-domain -p meshnet-storage -p meshnet-control
 ```
 
-Expect 69 passes: 13 for what travels, 19 for the database, 37 for the server. On Windows it is three fewer, about files that only Linux has. One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 526 to 532 milliseconds later, in five rounds. Of that, 500 are the pause in which the server gathers changes. Server and devices ran on the same computer, so this says nothing about a real network.
+Expect 70 passes: 13 for what travels, 19 for the database, 38 for the server. On Windows it is three fewer, about files that only Linux has. One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 526 to 532 milliseconds later, in five rounds. Of that, 500 are the pause in which the server gathers changes. Server and devices ran on the same computer, so this says nothing about a real network.
 
 ## 5. What works, what doesn't, what is unproven
 

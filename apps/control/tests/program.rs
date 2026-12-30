@@ -12,7 +12,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU16, Ordering::Relaxed},
     },
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use common::{
@@ -20,8 +20,8 @@ use common::{
     client::{News, send},
     value,
 };
-use meshnet_control::folder::Folder;
-use meshnet_control_domain::PeerId;
+use meshnet_control::folder::{Folder, LockedStore};
+use meshnet_control_domain::{DeviceId, Identity, PeerId, Registration};
 use meshnet_storage::Settings;
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
@@ -498,6 +498,56 @@ async fn a_new_network_takes_nothing_from_what_a_killed_server_left() {
     assert_eq!((answer, &network["devices"]["approved"]), (200, &json!(0)));
     assert_eq!(server.admin(&old, "GET", status, "").await.0, 401);
     assert_ne!(server.key, old_key);
+}
+
+/// A server that was stopped once in between leaves a short `-wal`. It has the whole log, but
+/// not the page that says who was removed.
+#[test]
+fn a_mixture_that_brings_a_removed_device_back_is_refused() {
+    let own = TestFolder::new("mixed-short");
+    let path = own.0.clone();
+    init(&path);
+    let folder = Folder::new(&path);
+    let (database, log) = (path.join("control.db"), path.join("control.db-wal"));
+    let mut store = folder.open().unwrap();
+    let (a, b, stolen) = (
+        join_directly(&mut store, "a"),
+        join_directly(&mut store, "b"),
+        join_directly(&mut store, "stolen"),
+    );
+    drop(store);
+    let backup = fs::read(&database).unwrap();
+    folder
+        .open()
+        .unwrap()
+        .remove(stolen, SystemTime::now())
+        .unwrap(); // and stopped
+    let mut store = folder.open().unwrap();
+    store
+        .add_rule(a, b, "tcp/80".parse().unwrap(), SystemTime::now())
+        .unwrap();
+    let left = fs::read(&log).unwrap(); // and killed
+    drop(store);
+    fs::write(&database, &backup).unwrap();
+    fs::write(&log, &left).unwrap();
+    let message = refusal(&["restored", path.to_str().unwrap()]);
+    assert!(message.contains("according to the log"), "{message}");
+}
+
+fn join_directly(store: &mut LockedStore, name: &str) -> DeviceId {
+    let tunnel_key = meshnet_engine::PrivateKey::generate().public_key();
+    let wish = Registration {
+        name: name.parse().unwrap(),
+        tunnel_key,
+    };
+    let now = SystemTime::now();
+    let device = store
+        .register(Identity::generate().id(), &wish, now)
+        .unwrap();
+    store
+        .approve(device.id, device.fingerprint(), now)
+        .unwrap()
+        .id
 }
 
 /// Somebody copies a backup over the folder of a server that was killed. What the server
