@@ -251,17 +251,18 @@ fn the_last_answer_tells_whether_the_peer_is_still_there() {
     assert!(age(&network).unwrap() >= Duration::from_secs(30));
 }
 
-/// Then "relay" means that nothing leaves at all, so there is no reason to be careful.
+/// Then nothing that goes to the relay arrives, so there is no reason to be careful. It makes
+/// no difference which of the two has lost it: only one of them can see that at once.
 #[test]
 fn without_a_relay_a_direct_path_is_used_as_soon_as_it_works_again() {
     // For how long a path that works again is not used, if it is down for the last `down`
     // seconds of every `period`.
-    let unused = |relay: bool, period: u64, down: u64| {
+    let unused = |relay: [bool; 2], period: u64, down: u64| {
         let works = move |t: Duration| t.as_secs() % period < period - down;
         let mut network = Network::new(works);
-        network.relay_works = Box::new(move |_| relay);
-        for machine in &mut network.machines {
-            machine.set_relay_connected(relay, network.start);
+        network.relay_works = Box::new(move |_| relay == [true, true]);
+        for (machine, connected) in network.machines.iter_mut().zip(relay) {
+            machine.set_relay_connected(connected, network.start);
         }
         let (mut unused, mut longest, mut now) = (ms(0), ms(0), ms(0));
         for _ in 0..6_000 {
@@ -271,18 +272,73 @@ fn without_a_relay_a_direct_path_is_used_as_soon_as_it_works_again() {
                 Route::Relay if works(now) => unused += ms(100),
                 _ => unused = ms(0),
             }
-            longest = longest.max(unused);
+            // At first she cannot know that Bob is not there.
+            if now > ms(15_000) {
+                longest = longest.max(unused);
+            }
         }
         longest
     };
-    let longest = unused(false, 30, 3);
-    assert!(longest <= ms(1_000), "unused for {longest:?}");
-    // After some time we look for it less often.
-    let longest = unused(false, 120, 60);
-    assert!(longest <= ms(5_500), "unused for {longest:?}");
+    for relay in [[false, false], [true, false], [false, true]] {
+        let longest = unused(relay, 30, 3);
+        assert!(longest <= ms(1_000), "{relay:?}: unused for {longest:?}");
+        // After some time we look for it less often.
+        let longest = unused(relay, 120, 60);
+        assert!(longest <= ms(5_500), "{relay:?}: unused for {longest:?}");
+    }
     // With a relay, all is as before: a path that comes and goes must prove itself.
-    let longest = unused(true, 30, 3);
+    let longest = unused([true, true], 30, 3);
     assert!(longest >= ms(19_000), "unused for {longest:?}");
+}
+
+/// When it has just connected, nobody can have been heard through it yet.
+#[test]
+fn a_relay_counts_as_working_until_the_peer_was_silent_on_it_for_long() {
+    let mut bench = Bench::new();
+    bench.alice.set_relay_connected(false, bench.now);
+    bench.now += Duration::from_secs(60);
+    bench.alice.set_relay_connected(true, bench.now);
+    for (later, route) in [
+        (0, Route::Relay),
+        (10_000, Route::Relay),
+        (1_000, Route::Direct(address(1))),
+    ] {
+        bench.now += ms(later);
+        bench.answer(address(1));
+        assert_eq!(bench.alice.route(), route);
+    }
+}
+
+/// Both have moved, so what they were told about each other at the start is wrong. Without the
+/// relay nobody can tell them again.
+#[test]
+fn two_devices_without_a_relay_find_each_other_again_after_any_break() {
+    let moved = |side: u8| SocketAddr::from(([192, 0, 2, side], 4000));
+    for (alice_has_a_relay, seconds) in [(false, 60), (false, 3_600), (true, 3_600)] {
+        let begin = ms(80_000);
+        let end = begin + Duration::from_secs(seconds);
+        let mut network = Network::introduced_by_relay(|t| t < ms(10_000));
+        network.direct_works = Box::new(move |t| !(begin..end).contains(&t));
+        network.run_until(ms(10_000));
+        for (side, connected) in [alice_has_a_relay, false].into_iter().enumerate() {
+            network.machines[side].set_relay_connected(connected, network.now);
+        }
+        // One after the other, so that each learns the new address from the other's pings.
+        for side in 0..2 {
+            network.behind_routers = false;
+            network.addresses[side] = moved(side as u8);
+            network.machines[side].set_own_addresses(&[moved(side as u8)], network.now);
+            network.run_until(ms(40_000 + 30_000 * side as u64));
+        }
+        network.run_until(begin);
+        let found = |network: &Network| [0, 1].map(|side| network.machines[side].route());
+        let expected = [1, 0].map(|side| Route::Direct(moved(side)));
+        assert_eq!(found(&network), expected, "before the break");
+        network.run_until(end);
+        assert_eq!(network.alice(), Route::Relay);
+        network.run_until(end + ms(11_000));
+        assert_eq!(found(&network), expected, "after {seconds} s");
+    }
 }
 
 #[test]
@@ -468,10 +524,32 @@ impl Bench {
         pinged
     }
 
+    /// Bob answers the ping that Alice now sends to this address.
+    fn answer(&mut self, from: SocketAddr) {
+        self.alice.handle_timeout(self.now);
+        let ping = std::iter::from_fn(|| self.alice.poll_transmit())
+            .filter(|(route, _)| *route == Route::Direct(from))
+            .map(|(_, packet)| Probe::open(&packet, &key(), &BOB, &ALICE).unwrap())
+            .find(|probe| probe.kind == Kind::Ping)
+            .expect("a ping");
+        let pong = pong_to(&ping).seal(&key(), &ALICE);
+        assert_eq!(self.receive(from, &pong), Ok(Kind::Pong));
+    }
+
     fn receive(&mut self, from: SocketAddr, packet: &[u8]) -> Result<Kind, Rejected> {
         self.alice
             .handle_probe(Route::Direct(from), packet, self.now)
     }
+}
+
+fn bobs_ping(sequence: u64) -> Vec<u8> {
+    let ping = Probe {
+        kind: Kind::Ping,
+        sender: BOB,
+        transaction: [7; 12],
+        sequence,
+    };
+    ping.seal(&key(), &ALICE)
 }
 
 fn pong_to(ping: &Probe) -> Probe {
@@ -747,32 +825,35 @@ fn an_address_learned_from_a_ping_is_dropped_when_nothing_comes_from_it() {
     assert!(!bench.pinged().contains(&listed));
 }
 
-/// A computer that slept for an hour finds all its deadlines passed at once.
+/// Without the relay nothing may bring back the one that answered last. A computer that slept
+/// for an hour also finds all its deadlines passed at once.
 #[test]
-fn a_learned_address_in_use_is_left_before_it_is_dropped() {
+fn of_the_learned_addresses_only_the_one_that_answered_last_stays() {
     let mut bench = Bench::new();
     bench.alice.set_relay_connected(false, bench.now);
-    let learned = address(0);
-    let ping = Probe {
-        kind: Kind::Ping,
-        sender: BOB,
-        transaction: [7; 12],
-        sequence: 1,
-    };
-    bench.receive(learned, &ping.seal(&key(), &ALICE)).unwrap();
-    bench.alice.handle_timeout(bench.now);
-    let asked = std::iter::from_fn(|| bench.alice.poll_transmit())
-        .filter(|(route, _)| *route == Route::Direct(learned))
-        .map(|(_, packet)| Probe::open(&packet, &key(), &BOB, &ALICE).unwrap())
-        .find(|probe| probe.kind == Kind::Ping);
-    let answer = pong_to(&asked.unwrap()).seal(&key(), &ALICE);
-    bench.receive(learned, &answer).unwrap();
-    assert_eq!(bench.alice.route(), Route::Direct(learned));
+    let [in_use, last] = [1, 2].map(|port| SocketAddr::from(([192, 0, 2, 7], port)));
+    for (number, learned) in [(1, in_use), (2, last)] {
+        bench.receive(learned, &bobs_ping(number)).unwrap();
+        bench.answer(learned);
+        assert_eq!(bench.alice.route(), Route::Direct(in_use));
+        bench.now += ms(100);
+    }
 
     bench.now += Duration::from_secs(3600);
     bench.alice.handle_timeout(bench.now);
     assert_eq!(bench.alice.route(), Route::Relay);
-    assert_eq!(bench.pinged(), [address(1)]);
+    assert_eq!(bench.pinged(), [last, address(1)]);
+
+    // Nor can pings from false addresses push it out, however many there are.
+    for number in 1..=100 {
+        let from = SocketAddr::from(([192, 0, 2, 66], number));
+        let result = bench.receive(from, &bobs_ping(10 + u64::from(number)));
+        assert_eq!(result, Ok(Kind::Ping));
+        bench.now += ms(1);
+    }
+    let pinged = bench.pinged();
+    assert_eq!(pinged.len(), 16);
+    assert!(pinged.contains(&last) && pinged.contains(&address(1)));
 }
 
 /// Fixed addresses must not make room for those that anybody can add with a ping.

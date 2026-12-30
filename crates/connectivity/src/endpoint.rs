@@ -353,6 +353,17 @@ async fn open_socket(address: SocketAddr) -> io::Result<UdpSocket> {
     Ok(socket)
 }
 
+/// The opposite of [`stun::plain`]: the form in which an IPv6 socket takes the address of an
+/// IPv4 receiver. Linux takes the plain one too.
+fn as_sent(to: SocketAddr, socket: SocketAddr) -> SocketAddr {
+    match to.ip() {
+        IpAddr::V4(ip) if socket.is_ipv6() && cfg!(not(target_os = "linux")) => {
+            (ip.to_ipv6_mapped(), to.port()).into()
+        }
+        _ => to,
+    }
+}
+
 /// By the runtime's clock, which a test can turn forward.
 fn now() -> Instant {
     time::Instant::now().into_std()
@@ -441,7 +452,8 @@ impl Driver {
                 let request = stun::Message::BindingRequest {
                     transaction: client.transaction,
                 };
-                let _ = self.socket.send_to(&request.encode(), client.server).await;
+                let server = as_sent(client.server, self.rules.bound);
+                let _ = self.socket.send_to(&request.encode(), server).await;
                 let since = *client.unanswered_since.get_or_insert(now);
                 forgotten = now >= since + STUN_PATIENCE
                     && self
@@ -552,7 +564,10 @@ impl Driver {
     /// packet is normal here, and lost probes are what moves the path.
     async fn transmit(&self, peer: &PeerId, route: Route, packet: &[u8]) -> bool {
         match route {
-            Route::Direct(address) => self.socket.send_to(packet, address).await.is_ok(),
+            Route::Direct(address) => {
+                let address = as_sent(address, self.rules.bound);
+                self.socket.send_to(packet, address).await.is_ok()
+            }
             Route::Relay => {
                 self.relay_connected
                     && self
@@ -602,6 +617,7 @@ impl Driver {
                 client.transaction = crate::random();
                 client.next = now() + STUN_REFRESH;
                 client.unanswered_since = None;
+                let mapped = stun::plain(mapped);
                 self.public_address
                     .send_if_modified(|old| old.replace(mapped) != Some(mapped));
                 self.update_offer();

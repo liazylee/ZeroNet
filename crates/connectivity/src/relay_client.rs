@@ -93,9 +93,10 @@ pub(crate) async fn run(
 ) {
     let connector = Connector::new(&config.tls);
     let mut retry = FIRST_RETRY;
+    let mut failed = Vec::new();
     while !events.is_closed() {
         let login = tokio::select! {
-            login = connect(&config, &connector, &identity) => login,
+            login = connect(&config, &connector, &identity, &mut failed) => login,
             () = events.closed() => return,
         };
         match login {
@@ -123,11 +124,13 @@ pub(crate) async fn run(
     }
 }
 
-/// Returns a logged-in connection, or says why there is none.
+/// Returns a logged-in connection, or says why there is none. `failed` is only for
+/// [`log_in_to_any`].
 async fn connect(
     config: &RelayConfig,
     connector: &Connector,
     identity: &Identity,
+    failed: &mut Vec<SocketAddr>,
 ) -> Result<(WebSocketStream<Stream>, SocketAddr), RelayProblem> {
     let unreachable = |error: io::Error| RelayProblem::Unreachable(error.to_string());
     let addresses = timeout(LOOKUP_TIMEOUT, look_up(config.address.clone())).await;
@@ -137,14 +140,31 @@ async fn connect(
         Err(io::Error::other(why))
     });
     let addresses = addresses.map_err(unreachable)?;
-    let (tcp, address) = connect_to_any(&addresses)
+    log_in_to_any(config, connector, identity, addresses, failed).await
+}
+
+/// `failed` remembers from one call to the next where the login failed, the latest at the
+/// end. Another program may answer at such an address, for ever and faster than the relay.
+async fn log_in_to_any(
+    config: &RelayConfig,
+    connector: &Connector,
+    identity: &Identity,
+    mut addresses: Vec<SocketAddr>,
+    failed: &mut Vec<SocketAddr>,
+) -> Result<(WebSocketStream<Stream>, SocketAddr), RelayProblem> {
+    failed.retain(|address| addresses.contains(address));
+    addresses.sort_by_key(|address| failed.iter().position(|other| other == address));
+    let (tcp, address) = connect_to_any(&addresses, failed)
         .await
         .map_err(RelayProblem::Unreachable)?;
-    tcp.set_nodelay(true).map_err(unreachable)?;
+    tcp.set_nodelay(true)
+        .map_err(|error| RelayProblem::Unreachable(error.to_string()))?;
+    failed.retain(|other| *other != address);
     // One limit for everything up to the welcome, TLS included.
     let login = log_in(config, connector, identity, tcp);
     let login = timeout(protocol::HANDSHAKE_TIMEOUT, login).await;
-    let stream = login.unwrap_or(Err(RelayProblem::Silent))?;
+    let login = login.unwrap_or(Err(RelayProblem::Silent));
+    let stream = login.inspect_err(|_| failed.push(address))?;
     Ok((stream, address))
 }
 
@@ -163,13 +183,18 @@ async fn look_up(address: String) -> io::Result<Vec<SocketAddr>> {
 }
 
 /// Takes the first address that answers. One that leads nowhere, often the IPv6 one, thus
-/// costs a moment and not the relay. If none does, returns why.
-async fn connect_to_any(addresses: &[SocketAddr]) -> Result<(TcpStream, SocketAddr), String> {
-    let mut waiting = addresses.iter().copied();
+/// costs a moment and not the relay. Those in `failed`, which are at the end, get their turn
+/// only when all others have failed. If none answers, returns why.
+async fn connect_to_any(
+    addresses: &[SocketAddr],
+    failed: &[SocketAddr],
+) -> Result<(TcpStream, SocketAddr), String> {
+    let mut waiting = addresses.iter().copied().peekable();
     let mut attempts = FuturesUnordered::new();
     let mut failures = Vec::new();
     loop {
-        attempts.extend(waiting.next().map(async |address| {
+        let next = waiting.next_if(|next| attempts.is_empty() || !failed.contains(next));
+        attempts.extend(next.map(async |address| {
             let limit = protocol::HANDSHAKE_TIMEOUT;
             let result = match timeout(limit, TcpStream::connect(address)).await {
                 Ok(result) => result.map_err(|error| error.to_string()),
@@ -183,7 +208,7 @@ async fn connect_to_any(addresses: &[SocketAddr]) -> Result<(TcpStream, SocketAd
                 Some((address, Err(why))) => failures.push((address, why)),
                 None => break,
             },
-            () = sleep(NEXT_ADDRESS), if waiting.len() > 0 => {}
+            () = sleep(NEXT_ADDRESS), if waiting.peek().is_some_and(|next| !failed.contains(next)) => {}
         }
     }
     Err(match &failures[..] {
@@ -309,15 +334,19 @@ mod tests {
         let refusing = refusing().await;
         let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let good = relay.local_addr().unwrap();
-        for (addresses, waits) in [
-            (&[good, dead][..], 0),
-            (&[dead, good], 1),
-            (&[refusing, good], 0),
-            (&[dead, refusing, good], 1),
-            (&[dead, dead, dead, good], 3),
+        for (addresses, failed, waits) in [
+            (&[good, dead][..], &[][..], 0),
+            (&[dead, good], &[], 1),
+            (&[refusing, good], &[], 0),
+            (&[dead, refusing, good], &[], 1),
+            (&[dead, dead, dead, good], &[], 3),
+            // Where the login failed before, only when nothing else is left: after 5 seconds.
+            (&[dead, good], &[good], 20),
+            (&[refusing, good], &[good], 0),
+            (&[good], &[good], 0),
         ] {
             let begin = Instant::now();
-            let (tcp, address) = connect_to_any(addresses).await.unwrap();
+            let (tcp, address) = connect_to_any(addresses, failed).await.unwrap();
             assert_eq!((address, tcp.peer_addr().unwrap()), (good, good));
             let waited = begin.elapsed().as_millis() / NEXT_ADDRESS.as_millis();
             assert_eq!(waited, waits, "{addresses:?}");
@@ -338,8 +367,63 @@ mod tests {
                 format!("{refusing}: {refused}; {dead}: no answer within 5 s"),
             ),
         ] {
-            let why = connect_to_any(addresses).await.unwrap_err();
+            let why = connect_to_any(addresses, &[]).await.unwrap_err();
             assert_eq!(why, expected);
+        }
+    }
+
+    /// As a relay does it, for one device after the other.
+    async fn welcome(listener: TcpListener) {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut client = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let challenge = protocol::new_challenge().to_vec();
+            client.send(Message::binary(challenge)).await.unwrap();
+            client.next().await.unwrap().unwrap();
+            client
+                .send(Message::binary(protocol::WELCOME))
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_programs_at_some_addresses_do_not_hide_the_relay() {
+        let bind = async || {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            (listener.local_addr().unwrap(), listener)
+        };
+        let (mute, _never_accepts) = bind().await;
+        let (rude, hangs_up) = bind().await;
+        let (good, relay) = bind().await;
+        tokio::spawn(async move { while hangs_up.accept().await.is_ok() {} });
+        tokio::spawn(welcome(relay));
+        let config = RelayConfig {
+            address: "relay.test:1".into(),
+            name: "lab".into(),
+            tls: ClientTls::None,
+        };
+        let (connector, identity) = (Connector::new(&config.tls), Identity::generate());
+
+        let mut failed = Vec::new();
+        let mut attempt = async |addresses: &[SocketAddr]| {
+            let addresses = addresses.to_vec();
+            let login = log_in_to_any(&config, &connector, &identity, addresses, &mut failed);
+            login.await.map(|(_, address)| address)
+        };
+        let all = [mute, rude, good];
+        assert!(matches!(attempt(&all).await, Err(RelayProblem::Silent)));
+        assert!(matches!(
+            attempt(&all).await,
+            Err(RelayProblem::NotARelay(_))
+        ));
+        for _ in 0..3 {
+            assert_eq!(attempt(&all).await.unwrap(), good);
+        }
+        // What failed is not given up: the relay may have been busy, or move there.
+        for _ in 0..2 {
+            let only = attempt(&[mute]).await;
+            assert!(matches!(only, Err(RelayProblem::Silent)));
         }
     }
 }
