@@ -57,14 +57,17 @@ impl Listener {
             result => result,
         }
         .map_err(failed)?;
-        // Connecting needs the right to write. Until this line only we have it. What
-        // others write is never read.
-        let file = set_mode(path, FileType::is_socket, 0o666).map_err(failed)?;
-        Ok(Self {
+        let made = Made::find(path, FileType::is_socket).map_err(failed)?;
+        // From here on, an error takes the file away as well.
+        let listener = Self {
             socket,
             path: path.to_owned(),
-            file,
-        })
+            file: made.id,
+        };
+        // Connecting needs the right to write. Until this line only we have it. What
+        // others write is never read.
+        made.set_mode(0o666).map_err(failed)?;
+        Ok(listener)
     }
 
     pub(super) async fn accept(&mut self) -> io::Result<Client> {
@@ -89,52 +92,79 @@ fn file_id(file: &Metadata) -> FileId {
     (file.dev(), file.ino())
 }
 
-/// Changes the permissions of what we have just made at `path`, and of nothing else.
+/// What we have just made at a path, and nothing that somebody else has put there since.
 ///
 /// We are root, but the folder may belong to somebody else, who can put a link to any file of
 /// this computer in its place at any moment. `chmod` would follow it. So the file is opened
 /// first, without following a link, then looked at, and what is open is changed.
 #[cfg(target_os = "linux")]
-fn set_mode(path: &Path, is_ours: fn(&FileType) -> bool, mode: u32) -> io::Result<FileId> {
-    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
-    // The standard library has no names for these. The second differs between processors.
-    const O_PATH: i32 = 0o10000000;
-    const O_NOFOLLOW: i32 = if cfg!(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "m68k",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    )) {
-        0o100000
-    } else {
-        0o400000
-    };
-    // Only a handle to the file itself: a socket cannot be opened for reading.
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(O_PATH | O_NOFOLLOW)
-        .open(path)?;
-    let found = file.metadata()?;
-    if !is_ours(&found.file_type()) {
-        return Err(replaced());
-    }
-    let opened = format!("/proc/self/fd/{}", file.as_raw_fd());
-    fs::set_permissions(opened, fs::Permissions::from_mode(mode))?;
-    Ok(file_id(&found))
+struct Made {
+    file: fs::File,
+    id: FileId,
 }
 
-/// Here the standard library can only change what is at `path` at that moment. Between the
+#[cfg(target_os = "linux")]
+impl Made {
+    fn find(path: &Path, is_ours: fn(&FileType) -> bool) -> io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The standard library has no names for these. The second differs between processors.
+        const O_PATH: i32 = 0o10000000;
+        const O_NOFOLLOW: i32 = if cfg!(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "m68k",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )) {
+            0o100000
+        } else {
+            0o400000
+        };
+        // Only a handle to the file itself: a socket cannot be opened for reading.
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH | O_NOFOLLOW)
+            .open(path)?;
+        let found = file.metadata()?;
+        if !is_ours(&found.file_type()) {
+            return Err(replaced());
+        }
+        let id = file_id(&found);
+        Ok(Self { file, id })
+    }
+
+    fn set_mode(&self, mode: u32) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        let opened = format!("/proc/self/fd/{}", self.file.as_raw_fd());
+        fs::set_permissions(opened, fs::Permissions::from_mode(mode))
+    }
+}
+
+/// Here the standard library can only change what is at the path at that moment. Between the
 /// look and the change, whoever owns the folder can still put a link there. So on these
 /// systems, the socket belongs in a folder that only root can change, such as the usual one.
 #[cfg(not(target_os = "linux"))]
-fn set_mode(path: &Path, is_ours: fn(&FileType) -> bool, mode: u32) -> io::Result<FileId> {
-    let found = fs::symlink_metadata(path)?;
-    if !is_ours(&found.file_type()) {
-        return Err(replaced());
+struct Made {
+    path: PathBuf,
+    id: FileId,
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Made {
+    fn find(path: &Path, is_ours: fn(&FileType) -> bool) -> io::Result<Self> {
+        let found = fs::symlink_metadata(path)?;
+        if !is_ours(&found.file_type()) {
+            return Err(replaced());
+        }
+        Ok(Self {
+            path: path.to_owned(),
+            id: file_id(&found),
+        })
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    Ok(file_id(&found))
+
+    fn set_mode(&self, mode: u32) -> io::Result<()> {
+        fs::set_permissions(&self.path, fs::Permissions::from_mode(mode))
+    }
 }
 
 fn replaced() -> io::Error {
@@ -147,7 +177,7 @@ fn create_folder(socket: &Path) -> io::Result<()> {
         return Ok(());
     };
     match fs::create_dir(folder) {
-        Ok(()) => set_mode(folder, FileType::is_dir, 0o755).map(drop),
+        Ok(()) => Made::find(folder, FileType::is_dir)?.set_mode(0o755),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error),
     }
@@ -195,6 +225,12 @@ pub fn give_up(client: Client) {
 #[cfg(test)]
 mod tests {
     use std::os::unix::{fs::symlink, net::UnixListener as BlockingListener};
+    #[cfg(target_os = "linux")]
+    use std::{
+        sync::atomic::{AtomicBool, Ordering::Relaxed},
+        thread,
+        time::Instant,
+    };
 
     use super::*;
 
@@ -208,35 +244,82 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
-    /// Somebody else owns the folder, and is faster than we are.
+    fn set(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// Somebody else owns the folder, and puts a link there before we look, or after it.
     #[test]
     fn a_link_in_the_place_of_our_file_changes_nothing_elsewhere() {
         let folder = new_folder("links");
-        let (precious, private, their_socket) = (
-            folder.join("key"),
-            folder.join("home"),
-            folder.join("other"),
-        );
-        fs::write(&precious, "secret").unwrap();
-        fs::create_dir(&private).unwrap();
-        let _socket = BlockingListener::bind(&their_socket).unwrap();
-        let link = folder.join("link");
-        for (target, kind) in [
-            (&precious, FileType::is_socket as fn(&FileType) -> bool),
-            (&their_socket, FileType::is_socket),
-            (&private, FileType::is_dir),
+        let [place, theirs] = ["agent.sock", "theirs"].map(|name| folder.join(name));
+        let _theirs = BlockingListener::bind(&theirs).unwrap();
+        set(&theirs, 0o600);
+        symlink(&theirs, &place).unwrap();
+        for kind in [
+            FileType::is_socket as fn(&FileType) -> bool,
+            FileType::is_dir,
         ] {
-            fs::set_permissions(target, fs::Permissions::from_mode(0o700)).unwrap();
-            symlink(target, &link).unwrap();
-            let error = set_mode(&link, kind, 0o777).unwrap_err();
+            let error = Made::find(&place, kind).err().unwrap();
             assert!(error.to_string().contains("something else"), "{error}");
-            assert_eq!(mode(target), 0o700, "{}", target.display());
-            fs::remove_file(&link).unwrap();
         }
-        // Without a link it does work.
-        set_mode(&their_socket, FileType::is_socket, 0o666).unwrap();
-        assert_eq!(mode(&their_socket), 0o666);
+        #[cfg(target_os = "linux")]
+        {
+            let moved = folder.join("moved");
+            fs::remove_file(&place).unwrap();
+            let _ours = BlockingListener::bind(&place).unwrap();
+            let made = Made::find(&place, FileType::is_socket).unwrap();
+            fs::rename(&place, &moved).unwrap();
+            symlink(&theirs, &place).unwrap();
+            made.set_mode(0o666).unwrap();
+            assert_eq!((mode(&moved), mode(&theirs)), (0o666, 0o600));
+        }
         fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The same against the real `bind`, with somebody who takes away what appears and puts a
+    /// link there as fast as he can: once for the socket, once for the folder that we make.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn nobody_is_fast_enough_to_have_another_file_changed() {
+        let base = new_folder("race");
+        let [folder, moved, file, private] =
+            ["folder", "moved", "file", "private"].map(|name| base.join(name));
+        fs::write(&file, "precious").unwrap();
+        fs::create_dir(&private).unwrap();
+        let place = folder.join("agent.sock");
+        let location = Location::try_from(place.clone().into_os_string()).unwrap();
+        for (appears, theirs) in [(&place, &file), (&folder, &private)] {
+            set(theirs, 0o700);
+            let over = AtomicBool::new(false);
+            let swap = || {
+                while !over.load(Relaxed) {
+                    let new = fs::symlink_metadata(appears).is_ok_and(|found| !found.is_symlink());
+                    if new && fs::rename(appears, &moved).is_ok() {
+                        let _ = symlink(theirs, appears);
+                    }
+                }
+            };
+            // He is not faster each time, and when he is, we hear about it.
+            let (mut faster, start) = (0, Instant::now());
+            thread::scope(|scope| {
+                scope.spawn(swap);
+                while faster < 20 && mode(theirs) == 0o700 && start.elapsed().as_secs() < 3 {
+                    for old in [&folder, &moved, &private.join("agent.sock")] {
+                        // Whatever it is. Of a link, only the link.
+                        let _ = fs::remove_file(old).or_else(|_| fs::remove_dir_all(old));
+                    }
+                    let bound = Listener::bind(&location);
+                    faster += usize::from(
+                        bound.is_err_and(|error| error.to_string().contains("something else")),
+                    );
+                }
+                over.store(true, Relaxed);
+            });
+            assert_eq!(mode(theirs), 0o700, "{}", theirs.display());
+            println!("{}: faster {faster} times", appears.display());
+        }
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[tokio::test]

@@ -254,7 +254,12 @@ impl<N: Nft> Gateway<N> {
                 self.changed.remove(card);
             }
         }
-        self.set_tag(ALL_CARDS, MARK | i32::from(self.in_force.is_some()))?;
+        // Also those of a killed process that nobody could look for so far.
+        let may_be_there = match &seen {
+            Ok(seen) => seen.own_table,
+            Err(_) => self.in_force.is_some() || self.tag(ALL_CARDS)? == MARK | 1,
+        };
+        self.set_tag(ALL_CARDS, MARK | i32::from(may_be_there))?;
         let mut guarded = Vec::new();
         for card in &used {
             // A card that was pulled out and put back is another one, as it comes.
@@ -330,16 +335,18 @@ impl<N: Nft> Gateway<N> {
             self.set_forwarding(card, before.followed(everywhere).card)?;
         }
         let removed = self.nft.apply(ruleset::removal());
+        // These notes have done their work. The one for all cards stays until the rules are
+        // certainly gone.
+        for card in changed.keys() {
+            self.clear_tag(&card.to_string())?;
+        }
+        self.changed.clear();
         // If they never were in force, that may be because nft is missing or does not work.
         // Then there is nothing to remove either.
         if state != MARK || self.in_force.is_some() {
             removed?;
         }
         self.in_force = None;
-        for card in changed.keys() {
-            self.clear_tag(&card.to_string())?;
-        }
-        self.changed.clear();
         self.clear_tag(ALL_CARDS)?;
         Ok(put_back)
     }

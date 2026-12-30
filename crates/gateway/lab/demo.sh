@@ -360,12 +360,11 @@ story() {
     ! grep -q 'the laptop' "$dir/heard" || fail 'the gateway believed the camera'
     in_ns camera ip route del 10.77.0.0/24
     in_ns camera ip route del 172.30.0.0/24
-    echo 'only out by the same card it may pass something on, as a bridge does between its ports:'
+    echo 'nor can it reach a neighbour like that, past whatever may keep the two apart:'
     # Or the camera would soon be told the direct way.
     in_ns camera sysctl -qw net.ipv4.conf.all.accept_redirects=0 net.ipv4.conf.gw7eth.accept_redirects=0
     in_ns camera ip route add 192.168.10.51 via 192.168.10.10
-    ask camera 192.168.10.51 8000 'by a detour' >"$dir/detour" || fail 'the detour is closed'
-    quote <"$dir/detour"
+    no_answer camera 192.168.10.51 8000
     in_ns camera ip route del 192.168.10.51
     echo 'dropped by the rules of the gateway:'
     in_ns gateway nft list table ip meshnet | grep 'drop' | sed 's/^\s*/    /'

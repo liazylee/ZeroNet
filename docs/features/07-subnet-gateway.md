@@ -53,7 +53,9 @@ Exactly three things, and all are put back at the end:
 - **Forwarding** for the card to the factory network. A computer normally throws away packets that are not for itself. There is one big switch to change that, for all cards at once. We do not use it, since the computer would then connect *all* its networks.
 - **A note** about how it was before. Linux keeps a free number for each card, called `tag`, for whoever needs one. We write it there. So the note is always about exactly this card, and disappears with it. If another program already uses that number, we change nothing at all and say so. If one starts to use it while we run, we put everything back within five seconds and leave its number alone.
 
-Switching on even one card has a side effect: the camera could now use the gateway as a way into the gateway's other networks. One of our rules forbids what we had made possible. It lets packets out only by the card they came in by, which is the network where the camera is anyway. If that card is a **bridge**, some systems show our rules even what the bridge passes on between its own ports, and that must go on.
+Switching on even one card has a side effect: the camera could now use the gateway as a router. It would get into the gateway's other networks. And even out by the card it came in by, it would get further than before: as "the gateway" past a router that blocks the camera, or to a neighbour that the switch keeps apart from it. One of our rules forbids what we had made possible.
+
+There is one exception. If the card to the published network is a **bridge**, for example to virtual machines, some systems show our rules even what the bridge passes on between its own ports, and that must go on. The kernel does not tell this apart from real routing. So **on a bridge, a machine of the published network can use the gateway as a router to another place on the same bridge**, and out through a router that is there. Its way to other cards is closed as everywhere. If that matters to you, do not publish a network whose card is a bridge.
 
 The order matters. First the note, then the rules, then forwarding; and at the end in the opposite order. If the agent is killed at any moment, it cannot clean up, but what is left is enough for the next start. That one puts everything back and says so. Until then the rules stay too, so what is left open is guarded.
 
@@ -63,7 +65,7 @@ And if the next agent starts while the last one is still tidying up? Both would 
 
 Millions of home networks use `192.168.1.0/24`. If the factory does too, `192.168.1.50` could be the camera or your own printer.
 
-**Your own network always goes first.** So does a route of yours that throws such packets away (`blackhole`, `unreachable`, `prohibit`), if its block is the same or smaller. The route is not installed, the log says why, and everything else keeps working. Every five seconds the agent looks again: when you leave that network, the way to the factory opens, and when you come back, it closes. If another program has deleted the route, it is put back.
+**Your own network always goes first.** So does a route of yours that throws such packets away (`blackhole`, `unreachable`, `prohibit`), if its block is smaller, or the same with a metric of 5000 or less. The metric is the number that decides between two routes for the same addresses, and 5000 is that of ours. With a higher one, yours is a safety net for the time when ours is gone, and disturbs nobody. The route is not installed, the log says why, and everything else keeps working. Every five seconds the agent looks again: when you leave that network, the way to the factory opens, and when you come back, it closes. If another program has deleted the route, it is put back.
 
 There is no trick to reach both. Somebody must change the addresses of one network.
 
@@ -140,13 +142,13 @@ the gateway counted:
 and it pretends to be the laptop, towards a program on the gateway that hears:
     I am the camera, from 192.168.10.50
     I am this computer, from 10.77.0.10
-only out by the same card it may pass something on, as a bridge does between its ports:
-    by a detour 1, says the printer to 192.168.10.50
+nor can it reach a neighbour like that, past whatever may keep the two apart:
+    camera to 192.168.10.51 port 8000: TimeoutError: timed out
 dropped by the rules of the gateway:
     iifname != { "lo", "meshnet0" } ip saddr 10.77.0.0/24 counter packets 1 bytes 43 drop
     iifname "meshnet0" counter packets 0 bytes 0 drop
     oifname "meshnet0" counter packets 2 bytes 120 drop
-    iifname "gw7eth" oifname != "gw7eth" counter packets 2 bytes 120 drop
+    iifname "gw7eth" counter packets 4 bytes 240 drop
 connections begun by the camera that reached the laptop's card: 0
 --- 4. Two devices, both from their own port 40000, 200 questions each at the same time
     question of the laptop 200, says the camera to 192.168.10.10
@@ -174,7 +176,8 @@ while running, the gateway has:
     > 		oifname "meshnet0" ct state established,related counter accept
     > 		iifname "meshnet0" counter drop
     > 		oifname "meshnet0" counter drop
-    > 		iifname "gw7eth" oifname != "gw7eth" counter drop
+    > 		iifname "gw7eth" meta iifkind "bridge" oifname "gw7eth" counter accept
+    > 		iifname "gw7eth" counter drop
     > 	}
     > 
     > 	chain postrouting {
@@ -195,7 +198,7 @@ What to look for:
 
 - **1: "says the camera to 192.168.10.10".** The camera repeats who asked. It believes it was the gateway.
 - **2: refused by whom?** Laptop and guest have configs that allow them everything. Their packets do arrive at the gateway. A recording at the camera, the printer and the second network shows that none of them got any further.
-- **3: what is dropped.** `oifname "meshnet0" ... packets 2` are the camera's attempts to reach the laptop. `iifname "gw7eth" ... packets 2` are its attempts to use the gateway as a router into another network. The first line is the lie "I am the laptop": the program on the gateway never heard it. It did hear the camera under its true name, so the way there works.
+- **3: what is dropped.** `oifname "meshnet0" ... packets 2` are the camera's attempts to reach the laptop. `iifname "gw7eth" ... packets 4` are its attempts to use the gateway as a router, two into the second network and two to the printer. The first line is the lie "I am the laptop": the program on the gateway never heard it. It did hear the camera under its true name, so the way there works.
 - **4: the same port twice.** For the camera both devices are the same neighbour. The kernel gives one of them another port number, and remembers. Each program checks that all 200 answers are its own.
 - **5: ESTABLISHED.** The kernel still believes in the connection. It has nothing to do any more.
 - **6** is everything that MeshNet changes on the gateway: `>` is new, `<` is how it was. The two `tag` numbers are the notes.
@@ -330,7 +333,8 @@ warning: 192.168.10.0/24 would not be published: this computer is not in that ne
 | `published, on the card eth0` on the gateway, and `the way there is through gateway` on the laptop | Both sides are ready. If it still does not work, it is the rule or the machine |
 | `NOT published` | The gateway is not plugged into this network, or you publish more than it |
 | `not reachable through ..., because this computer is itself in ...` | Both networks have the same addresses |
-| `not reachable through ..., because a route of this computer throws away what goes to ...` | Somebody, or another VPN, has blocked these addresses. `ip route show table all` lists the route |
+| `not reachable through ..., because a route of this computer throws away what goes to ...` | Somebody, or another VPN, has blocked these addresses. `ip route show table all` lists the route. `meshnet status` and `diagnose` name the wrong reason here: "this computer is itself in ..." |
+| `cannot forward into the published networks: nft failed: ... syntax error` | Your `nft` is older than 0.9.1 (`nft --version`). Nothing is published then |
 | `ufw ... drops everything we forward` | Run the command below that line. ufw remembers it |
 | `Docker ... drops everything we forward` | The same, but after each restart of the computer |
 | `the program nft is missing` | `sudo apt install nftables` |
@@ -374,6 +378,7 @@ warning: 192.168.10.0/24 would not be published: this computer is not in that ne
 - **UDP answers larger than 1252 bytes do not arrive.** They are cut into pieces, and only the first piece says which port it belongs to, so the engine refuses the others. We tried 1252 (arrives) and 1253 (does not). Video over UDP usually is larger; choose TCP on such a camera. TCP is not affected.
 - **"No such machine" arrives as silence.** Network error messages are not let through, so your program waits until it gives up. If only the *port* is closed, you hear "connection refused" at once.
 - **A firewall that refuses by a rule instead of by default is not recognised**, nor are rules made with the old `iptables-legacy`. Forwarding then fails without a hint. We expect this with firewalld, but have not tried it.
+- **`nft` must be 0.9.1 or newer**, from 2019. We tried our rules with 0.9.3, 0.9.8 and 1.0.9. The versions 0.9.0 and 0.8.2 refuse them as a whole, so nothing is forwarded, and the log says why.
 - **Only Linux can be a gateway.** On Windows the program refuses to start with `publishes` under `[device]`.
 - **One gateway per network**, and no way to reach two sites with the same addresses.
 - **Changes are noticed at the next look, up to 5 seconds later.** Only a network with *exactly* the same block wins at once.
