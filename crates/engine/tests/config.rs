@@ -39,7 +39,6 @@ fn errors_name_the_entry() {
     let b_key = b.tunnel.public_key().to_string();
     let (a_path, b_path) = (a.path_id().to_string(), b.path_id().to_string());
     let reserved = "is reserved: the first and last address and the gateway cannot be used";
-    let subnets = "subnets behind a gateway are not supported yet";
     let cases = [
         ("name = \"b\"", "name = \"a\"", r#"peer "a": the name is already used by peer "a""#.into()),
         ("name = \"b\"", "name = \"\"", r#"peer "": the name is empty"#.into()),
@@ -53,17 +52,17 @@ fn errors_name_the_entry() {
         ("10.77.0.13", "10.77.0.0", format!(r#"peer "b": 10.77.0.0 {reserved}"#)),
         ("10.77.0.13", "10.77.0.1", format!(r#"peer "b": 10.77.0.1 {reserved}"#)),
         ("10.77.0.11", "10.77.0.255", format!("this device: 10.77.0.255 {reserved}")),
-        ("10.77.0.13\"", "10.77.0.13/32\"", format!(r#"peer "b": address must be one IPv4 address; {subnets}"#)),
+        ("10.77.0.13\"", "10.77.0.13/32\"", r#"peer "b": address must be one IPv4 address; a network behind this device goes into publishes"#.into()),
         ("10.77.0.0/24", "0.0.0.0/0", "this device: 0.0.0.0/0 is broader than /8, the largest private network".into()),
         (&b_key, "AAAA", r#"peer "b": tunnel_key must be 32 bytes in base64"#.into()),
         (&b_path, "abcd", r#"peer "b": path_id must be 64 hexadecimal digits"#.into()),
         ("destination = \"b\"", "destination = \"c\"", r#"rule 2: no device is named "c""#.into()),
-        ("destination = \"b\"", "destination = \"192.168.1.0/24\"", format!(r#"rule 2: "192.168.1.0/24" is not a device name; {subnets}"#)),
+        ("destination = \"b\"", "destination = \"192.168.1.0/24\"", "rule 2: 192.168.1.0/24 is neither a device nor inside a network that a device publishes".into()),
         ("destination = \"b\"", "destination = \"me\"", "rule 2: source and destination are the same device".into()),
         ("tcp/443", "tcp/0", "rule 2: port 0 does not exist".into()),
         ("tcp/443", "ping/443", "rule 2: ping has no ports".into()),
         ("destination = \"b\"\nservice = \"tcp/443\"", "destination = \"a\"\nservice = \"ping\"", "rule 2: says the same as rule 1".into()),
-        ("id = 3", "id = 3\nsubnets = []", "line 17: unknown field `subnets`, expected one of `name`, `id`, `tunnel_key`, `path_id`, `address`, `static_addresses`".into()),
+        ("id = 3", "id = 3\nsubnets = []", "line 17: unknown field `subnets`, expected one of `name`, `id`, `tunnel_key`, `path_id`, `address`, `static_addresses`, `publishes`".into()),
         ("10.77.0.13\"", "10.77.0.13\"\nstatic_addresses = [\"10.77.0.12:1\"]", r#"peer "b": 10.77.0.12:1 lies inside the virtual network, so it cannot be the way to reach it"#.into()),
         ("10.77.0.13\"", "10.77.0.13\"\nstatic_addresses = [\"192.0.2.1:0\"]", r#"peer "b": nothing can be sent to 192.0.2.1:0"#.into()),
     ];

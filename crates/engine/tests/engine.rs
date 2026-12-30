@@ -1,7 +1,8 @@
-//! Whole devices in memory. The test plays the internet: it carries bytes between engines
-//! and can deliver them late, twice, damaged, or under the wrong name.
+//! Whole devices in memory.
 
 mod common;
+#[path = "common/net.rs"]
+mod net;
 
 use std::{
     net::Ipv4Addr,
@@ -9,143 +10,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{Device, Rule};
+use common::Device;
 use meshnet_engine::{
-    Config, ConfigError, DenyReason, DropReason, Engine, Output, PeerChanges, PeerId, ReceiveError,
-    TICK_INTERVAL,
+    ConfigError, DropReason, Engine, Output, PeerChanges, PeerId, ReceiveError, TICK_INTERVAL,
 };
-
-/// The bytes of a minimal IPv4 packet.
-fn ip_packet(protocol: u8, from: Ipv4Addr, to: Ipv4Addr, body: &[u8]) -> Vec<u8> {
-    let mut packet = vec![0; 20];
-    packet[0] = 0x45;
-    packet[2..4].copy_from_slice(&(20 + body.len() as u16).to_be_bytes());
-    packet[8] = 64;
-    packet[9] = protocol;
-    packet[12..16].copy_from_slice(&from.octets());
-    packet[16..20].copy_from_slice(&to.octets());
-    packet.extend(body);
-    packet
-}
-
-fn tcp(from: (&Device, u16), to: (&Device, u16)) -> Vec<u8> {
-    let mut body = [0; 20];
-    body[..2].copy_from_slice(&from.1.to_be_bytes());
-    body[2..4].copy_from_slice(&to.1.to_be_bytes());
-    ip_packet(6, from.0.ip, to.0.ip, &body)
-}
-
-fn ping(from: &Device, to: &Device) -> Vec<u8> {
-    ip_packet(1, from.ip, to.ip, &[8, 0, 0, 0, 0, 1, 0, 0])
-}
-
-fn pong(from: &Device, to: &Device) -> Vec<u8> {
-    ip_packet(1, from.ip, to.ip, &[0, 0, 0, 0, 0, 1, 0, 0])
-}
-
-struct Net {
-    now: Instant,
-    nodes: Vec<(Device, Engine)>,
-}
-
-impl Net {
-    /// Everybody knows everybody and has the same rules.
-    fn new(devices: &[&Device], rules: &[Rule]) -> Self {
-        let mut net = Self {
-            now: Instant::now(),
-            nodes: Vec::new(),
-        };
-        for device in devices {
-            let peers: Vec<_> = devices
-                .iter()
-                .copied()
-                .filter(|d| d.id != device.id)
-                .collect();
-            net.join(device, device.config(&peers, rules));
-        }
-        net
-    }
-
-    fn join(&mut self, device: &Device, config: Config) {
-        let (engine, changes) =
-            Engine::new(config, device.tunnel.clone(), device.path_id(), self.now).unwrap();
-        assert!(changes.removed.is_empty());
-        self.nodes.push((device.clone(), engine));
-    }
-
-    fn engine(&mut self, device: &Device) -> &mut Engine {
-        self.at(device.path_id()).unwrap()
-    }
-
-    fn at(&mut self, path_id: PeerId) -> Option<&mut Engine> {
-        self.nodes
-            .iter_mut()
-            .find(|(d, _)| d.path_id() == path_id)
-            .map(|(_, engine)| engine)
-    }
-
-    /// Carries datagrams, and whatever they cause, until everybody is quiet. Returns what
-    /// happened to each inner packet: delivered, or dropped and why.
-    fn carry(
-        &mut self,
-        from: &Device,
-        sent: Vec<(PeerId, Vec<u8>)>,
-    ) -> Vec<Result<Vec<u8>, DropReason>> {
-        let now = self.now;
-        let mut waiting: Vec<_> = sent
-            .into_iter()
-            .map(|(to, bytes)| (from.path_id(), to, bytes))
-            .collect();
-        let mut results = Vec::new();
-        while !waiting.is_empty() {
-            let (from, to, bytes) = waiting.remove(0);
-            let Some(engine) = self.at(to) else { continue };
-            let Output {
-                to_tun,
-                to_network,
-                dropped,
-            } = engine.from_network(now, from, &bytes);
-            results.extend(to_tun.map(Ok));
-            results.extend(dropped.map(Err));
-            waiting.extend(
-                to_network
-                    .into_iter()
-                    .map(|(next, bytes)| (to, next, bytes)),
-            );
-        }
-        results
-    }
-
-    /// One packet from a program on `from`, all the way.
-    fn send(&mut self, from: &Device, packet: &[u8]) -> Result<Vec<u8>, DropReason> {
-        let now = self.now;
-        let sent = self.engine(from).from_tun(now, packet)?;
-        self.carry(from, sent.into_iter().collect())
-            .pop()
-            .expect("a fate for the packet")
-    }
-
-    fn delivers(&mut self, from: &Device, packet: Vec<u8>) {
-        assert_eq!(self.send(from, &packet), Ok(packet));
-    }
-
-    /// `from` encrypts `packet` as if its own rules allowed it, and it is not carried yet.
-    fn seal(&mut self, from: &Device, packet: &[u8]) -> Vec<u8> {
-        let now = self.now;
-        self.engine(from).from_tun(now, packet).unwrap().unwrap().1
-    }
-}
-
-const NO_RULE: DropReason = DropReason::Denied(DenyReason::NoRuleForDestination);
-const WRONG_SERVICE: DropReason = DropReason::Denied(DenyReason::ServiceNotAllowed);
-
-fn devices() -> [Device; 3] {
-    [
-        Device::new("a", 1),
-        Device::new("b", 2),
-        Device::new("c", 3),
-    ]
-}
+use net::{NO_RULE, Net, WRONG_SERVICE, devices, ip_packet, ping, pong, rogue, tcp};
 
 #[test]
 fn allowed_traffic_and_its_replies_pass_and_nothing_else_does() {
@@ -211,36 +80,14 @@ fn the_receiver_denies_what_a_permissive_sender_lets_out() {
     );
 }
 
-/// A device whose software was modified: it does no checks and encrypts anything.
-fn rogue(device: &Device, target: &Device, target_ips: &str) -> meshnet_tunnel::Tunnel {
-    let mut tunnel = meshnet_tunnel::Tunnel::new(device.tunnel.clone());
-    tunnel
-        .add_peer(meshnet_tunnel::PeerConfig {
-            public_key: target.tunnel.public_key(),
-            allowed_ips: vec![target_ips.parse().unwrap()],
-            keepalive_secs: None,
-        })
-        .unwrap();
-    tunnel
-}
-
 #[test]
 fn a_modified_device_cannot_pose_as_another_or_use_us_as_a_router() {
     let [a, b, c] = devices();
     // C may do nothing at all. A may use everything on B.
     let mut net = Net::new(&[&a, &b, &c], &[("a", "b", "tcp"), ("a", "b", "ping")]);
     let now = net.now;
-    let mut evil = rogue(&c, &b, "0.0.0.0/0");
+    let mut evil = net.intruder(&c, &b);
     let b_engine = net.engine(&b);
-    let start = evil.connect(&b.tunnel.public_key()).unwrap().bytes;
-    let answer = b_engine
-        .from_network(now, c.path_id(), &start)
-        .to_network
-        .remove(0)
-        .1;
-    for confirm in evil.receive(&answer, None).unwrap().replies {
-        let _ = b_engine.from_network(now, c.path_id(), &confirm);
-    }
     let mut attack = |arrived_from: &Device, packet: Vec<u8>| {
         let bytes = evil.send(&packet).unwrap().unwrap().bytes;
         let output = b_engine.from_network(now, arrived_from.path_id(), &bytes);

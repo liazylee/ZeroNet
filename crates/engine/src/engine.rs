@@ -2,16 +2,14 @@ use std::{
     collections::HashMap,
     fmt,
     hash::{BuildHasher, Hasher, RandomState},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     time::{Duration, Instant},
 };
 
 use meshnet_connectivity::{PeerId, ProbeKey};
-use meshnet_policy::{
-    Decision, Destination, DeviceId, Firewall, NetworkId, Packet, Peers, Rule, RuleId,
-};
+use meshnet_policy::{Decision, DeviceId, Firewall, NetworkId, Packet, Peers, Rule, RuleId};
 use meshnet_tunnel::{
-    Datagram, PeerConfig, PeerStats, PrivateKey, PublicKey, ReceiveError, Tunnel,
+    Datagram, IpNet, PeerConfig, PeerStats, PrivateKey, PublicKey, ReceiveError, Tunnel,
 };
 
 use crate::{
@@ -51,7 +49,6 @@ pub struct Engine {
     tunnel: Tunnel,
     firewall: Firewall,
     peers: HashMap<PublicKey, PeerState>,
-    by_address: HashMap<Ipv4Addr, PublicKey>,
     rules: Vec<(RuleId, RuleEntry)>,
     next_rule: u64,
     counters: Counters,
@@ -118,7 +115,6 @@ impl Engine {
             tunnel: Tunnel::new(tunnel_key),
             firewall,
             peers: HashMap::new(),
-            by_address: HashMap::new(),
             rules: Vec::new(),
             next_rule: 1,
             counters: Counters::default(),
@@ -145,10 +141,11 @@ impl Engine {
 
     fn judge_outgoing(&mut self, now: Instant, bytes: &[u8]) -> Result<(), DropReason> {
         let packet = parse(bytes)?;
+        // The tunnel's own answer, so the device we judge is the one it will encrypt for.
         let to = self
-            .by_address
-            .get(&packet.destination)
-            .and_then(|key| self.peers.get(key))
+            .tunnel
+            .owner_of(packet.destination.into())
+            .and_then(|key| self.peers.get(&key))
             .ok_or(DropReason::WrongDestination(packet.destination))?
             .peer
             .id;
@@ -215,7 +212,12 @@ impl Engine {
         bytes: &[u8],
     ) -> Result<(), DropReason> {
         let packet = parse(bytes)?;
-        if packet.destination != self.config.device.address {
+        let device = &self.config.device;
+        let is_published = || {
+            let mut own = device.publishes.iter();
+            own.any(|prefix| prefix.contains(packet.destination))
+        };
+        if packet.destination != device.address && !is_published() {
             return Err(DropReason::WrongDestination(packet.destination));
         }
         self.check(now, from, self.config.device.id, &packet)
@@ -326,9 +328,19 @@ impl Engine {
             self.firewall.remove_member(NETWORK, peer.id);
             self.rules.retain(|(_, rule)| !involves(rule, peer.id));
             self.tunnel.remove_peer(&peer.tunnel_key);
-            self.by_address.remove(&peer.address);
             self.peers.remove(&peer.tunnel_key);
             changes.removed.push(peer.path_id);
+        }
+        // A network may move from one gateway to another, so first everybody lets go.
+        for peer in &new.peers {
+            if let Some(PeerState { peer: old, .. }) = self.peers.get_mut(&peer.tunnel_key)
+                && old.publishes != peer.publishes
+            {
+                old.publishes.retain(|own| peer.publishes.contains(own));
+                self.tunnel
+                    .set_allowed_ips(&old.tunnel_key, &inner_addresses(old))
+                    .expect("fewer than before");
+            }
         }
         // Packets waiting for a handshake were judged by the old rules.
         for state in self.peers.values_mut() {
@@ -349,7 +361,6 @@ impl Engine {
                 .add_member(NETWORK, peer.id, peer.address)
                 .expect("a valid config has unique ids and addresses");
             add_to_tunnel(&mut self.tunnel, &peer);
-            self.by_address.insert(peer.address, peer.tunnel_key);
             let next_check = now + random_part_of(FIRST_CONNECT_WITHIN);
             let state = PeerState {
                 peer,
@@ -365,17 +376,21 @@ impl Engine {
             }
             let id = RuleId(self.next_rule);
             self.next_rule += 1;
-            let destination = Destination::Device(entry.destination);
-            let rule = Rule::new(id, NETWORK, entry.source, destination, entry.service)
+            let rule = Rule::new(id, NETWORK, entry.source, entry.destination, entry.service)
                 .expect("a valid config has no rule from a device to itself");
             self.firewall
                 .add_rule(rule)
                 .expect("a valid config has rules between members only");
             self.rules.push((id, *entry));
         }
-        // Also picks up what needs no action, such as a new name.
         for peer in &new.peers {
             if let Some(state) = self.peers.get_mut(&peer.tunnel_key) {
+                if state.peer.publishes != peer.publishes {
+                    self.tunnel
+                        .set_allowed_ips(&peer.tunnel_key, &inner_addresses(peer))
+                        .expect("in a valid config no two devices publish the same");
+                }
+                // Also picks up what needs no action, such as a new name.
                 state.peer = peer.clone();
             }
         }
@@ -460,7 +475,7 @@ fn same_identity(a: &Peer, b: &Peer) -> bool {
 }
 
 fn involves(rule: &RuleEntry, device: DeviceId) -> bool {
-    rule.source == device || rule.destination == device
+    rule.source == device || rule.destination.device() == device
 }
 
 fn has_session(tunnel: &Tunnel, key: &PublicKey) -> bool {
@@ -469,10 +484,17 @@ fn has_session(tunnel: &Tunnel, key: &PublicKey) -> bool {
         .is_some_and(|stats| stats.handshake_age.is_some())
 }
 
+/// Everything that is behind this peer, itself included.
+fn inner_addresses(peer: &Peer) -> Vec<IpNet> {
+    let own = IpAddr::V4(peer.address).into();
+    let published = peer.publishes.iter().map(|prefix| prefix.net().into());
+    std::iter::once(own).chain(published).collect()
+}
+
 fn add_to_tunnel(tunnel: &mut Tunnel, peer: &Peer) {
     let config = PeerConfig {
         public_key: peer.tunnel_key,
-        allowed_ips: vec![IpAddr::V4(peer.address).into()],
+        allowed_ips: inner_addresses(peer),
         // The path finder's probes already keep routers awake, and `tick` replaces
         // sessions that ran out.
         keepalive_secs: None,

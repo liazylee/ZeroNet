@@ -13,6 +13,7 @@ mod config;
 mod counters;
 mod engine;
 mod keys;
+mod publish;
 
 pub use config::{Config, ConfigError, Connection, Device, Entry, Peer, Problem, Relay, RuleEntry};
 pub use counters::{Counters, Denied, Direction, DropReason};
@@ -20,7 +21,9 @@ pub use engine::{AddedPeer, Engine, Output, PeerChanges};
 pub use keys::{KeyFileError, Keys};
 
 pub use meshnet_connectivity::{Identity, PeerId, ProbeKey};
-pub use meshnet_policy::{DenyReason, DeviceId, ParseError, Prefix, PrefixError, Service};
+pub use meshnet_policy::{
+    DenyReason, Destination, DeviceId, ParseError, Prefix, PrefixError, Service,
+};
 pub use meshnet_tunnel::{
     Drops, PeerStats, PrivateKey, PublicKey, ReceiveError, SendError, TICK_INTERVAL, TUN_MTU,
 };
