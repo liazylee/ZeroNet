@@ -314,8 +314,13 @@ mod tests {
             say(here, Some(&certificate)),
             (pinned.clone(), String::new())
         );
-        // Nobody can connect to 0.0.0.0, so the line has a gap.
+        // Nobody can connect to 0.0.0.0, so the line has a gap, and no device takes it as it is.
         assert!(say(everywhere, Some(&certificate)).0.is_err());
+        let line = &announcement(everywhere.parse().unwrap(), key, Some(&certificate))[0];
+        assert!(
+            line.contains("https://<address of this computer>:8070#"),
+            "{line}"
+        );
 
         let (tls, more) = say(here, None);
         assert_eq!(tls, Ok(ClientTls::None));

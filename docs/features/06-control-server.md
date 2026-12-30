@@ -126,27 +126,27 @@ It runs the real server, uses `curl` as the admin, and a [small example program]
 
 ```text
 --- 1. A new network
-the admin token: meshnet-admin-a537f84b... (78 characters, shown once)
+the admin token: meshnet-admin-a4135e4a... (78 characters, shown once)
 settings changed: every device will be told
 ready: network home with 10.77.0.0/24, version 2, on https://127.0.0.1:8070
-devices join with https://127.0.0.1:8070#237318dd5e6f8aa7e48be1adbb1705ee2973336e809ca76c422d4f303e5ef1b0,sha256:e7731f6f0932df497aa397da31229df2057684738cb1112104aa218b5ce40844
+devices join with https://127.0.0.1:8070#558179240abf71dd1fca6bfe3c5a5cfb46672b6b846ffddff41f56bea7f5bc65,sha256:a222b285e8110499c80dd4b5266ae9fab21d325234bf8fe535fb56abe7555453
 --- 2. Two devices ask to join
 device 1 is pending
-  laptop shows on its own screen: ce59-5ba2-b7ba-34ad-b3df
+  laptop shows on its own screen: a422-5a44-d85c-4722-bd64
   laptop heard: refused, pending: this device is pending, not approved
 device 2 is pending
-  desk shows on its own screen: 3fa3-82cb-6fc4-3ccb-9c82
+  desk shows on its own screen: f8e7-a8ae-d739-9a77-217a
   desk heard: refused, pending: this device is pending, not approved
 the admin sees:
-  1  laptop  pending  ce59-5ba2-b7ba-34ad-b3df
-  2  desk    pending  3fa3-82cb-6fc4-3ccb-9c82
+  1  laptop  pending  a422-5a44-d85c-4722-bd64
+  2  desk    pending  f8e7-a8ae-d739-9a77-217a
 --- 3. The admin compares the fingerprints and approves
 a wrong fingerprint: 409 wrong_fingerprint
 laptop: 200, address 10.77.0.2
 desk: 200, address 10.77.0.3
 --- 4. One rule. Both devices are already waiting for news
 the admin gets: {"id":1,"source":1,"destination":2,"service":"tcp/443"}
-both know after 560 ms:
+both know after 520 ms:
   laptop heard: version 6: I am laptop 10.77.0.2; peers: [desk 10.77.0.3]; rules: [laptop -> desk tcp/443]
   desk heard: version 6: I am desk 10.77.0.3; peers: [laptop 10.77.0.2]; rules: [laptop -> desk tcp/443]
   guest heard: version 6: I am guest 10.77.0.4; peers: []; rules: []
@@ -162,41 +162,44 @@ the admin's page, wrong token:  401 not_admin
   as received:            Signature Verified Successfully
   one digit of 443 changed: Signature Verification Failure
 --- 7. kill -9 in the middle of many changes, three times
-  round 1: 154 rules confirmed, 0 of them lost; 0 written but not confirmed in time; file check: ok
-  round 2: 304 rules confirmed, 0 of them lost; 0 written but not confirmed in time; file check: ok
-  round 3: 451 rules confirmed, 0 of them lost; 1 written but not confirmed in time; file check: ok
-  both devices found the server again and have version 458
+  round 1: 151 rules confirmed, 0 of them lost; 0 written but not confirmed in time; file check: ok
+  round 2: 301 rules confirmed, 0 of them lost; 0 written but not confirmed in time; file check: ok
+  round 3: 452 rules confirmed, 0 of them lost; 1 written but not confirmed in time; file check: ok
+  both devices found the server again and have version 459
 --- 8. The laptop is stolen. The admin removes it while both devices wait for news
-both know after 570 ms:
+both know after 530 ms:
   laptop heard: refused, removed: this device is removed, not approved
-  desk heard: version 459: I am desk 10.77.0.3; peers: []; rules: []
+  desk heard: version 460: I am desk 10.77.0.3; peers: []; rules: []
 the next device gets 10.77.0.5, not 10.77.0.2, which rests for a day
 --- 9. A recorded request, and a clock that goes wrong for a while
 a request is recorded on the way:             200 a snapshot
 the clock is 300 s ahead, the same again:     401 repeated
 somebody sets it back, the same again:        401 repeated
 --- 10. The log
-   460  admin     device approved: new-laptop (device 4), fingerprint a18c-6370-3809-872b-bb36, address 10.77.0.5
-   459  device 4  asked to join: new-laptop (device 4), fingerprint a18c-6370-3809-872b-bb36
-   459  admin     device removed: laptop (device 1), address 10.77.0.2, rules: 453
-   458  admin     rule added: rule 453: laptop -> desk udp/33027
+   461  admin     device approved: new-laptop (device 4), fingerprint e180-173c-61cc-3e2d-6d70, address 10.77.0.5
+   460  device 4  asked to join: new-laptop (device 4), fingerprint e180-173c-61cc-3e2d-6d70
+   460  admin     device removed: laptop (device 1), address 10.77.0.2, rules: 454
+   459  admin     rule added: rule 454: laptop -> desk udp/35025
   ...
      1  console   network created: home with 10.77.0.0/24
      2  console   settings changed: lease 86400 s, STUN 203.0.113.1:3478, relay 203.0.113.1:8080
-     2  device 1  asked to join: laptop (device 1), fingerprint ce59-5ba2-b7ba-34ad-b3df
-     2  device 2  asked to join: desk (device 2), fingerprint 3fa3-82cb-6fc4-3ccb-9c82
-     3  admin     device approved: laptop (device 1), fingerprint ce59-5ba2-b7ba-34ad-b3df, address 10.77.0.2
-     4  admin     device approved: desk (device 2), fingerprint 3fa3-82cb-6fc4-3ccb-9c82, address 10.77.0.3
-     4  device 3  asked to join: guest (device 3), fingerprint cb48-66ef-49aa-fb17-2857
+     2  device 1  asked to join: laptop (device 1), fingerprint a422-5a44-d85c-4722-bd64
+     2  device 2  asked to join: desk (device 2), fingerprint f8e7-a8ae-d739-9a77-217a
+     3  admin     device approved: laptop (device 1), fingerprint a422-5a44-d85c-4722-bd64, address 10.77.0.2
+     4  admin     device approved: desk (device 2), fingerprint f8e7-a8ae-d739-9a77-217a, address 10.77.0.3
+     4  device 3  asked to join: guest (device 3), fingerprint 4e9d-a645-8b66-7fa9-c14e
   DELETE FROM audit: the audit log is append-only
   UPDATE audit SET actor = 'nobody': the audit log is append-only
 --- 11. What could somebody on the way read?
-  with-tls,    2233883 bytes: the admin token 0 times, virtual addresses 0 times, secret keys 0 times
-  without-tls,  20105 bytes: the admin token 1 times, virtual addresses 5 times, secret keys 0 times
---- 12. Somebody on the way plays the server, with a certificate of their own
+  with-tls,    2182058 bytes: the admin token 0 times, virtual addresses 0 times, secret keys 0 times
+  without-tls,  19917 bytes: the admin token 1 times, virtual addresses 5 times, secret keys 0 times
+--- 12. Somebody on the way plays the server
+The certificate says "meshnet", and an authority that the admin's computer trusts signed it.
 desk says: it shows a certificate that is not in `tls`. Either it was given a new one, or something ...
-the admin's curl: (60) SSL certificate problem: self-signed certificate
-the attacker: 0 connections accepted, 2 refused, 0 bytes read, the admin token 0 times, virtual addresses 0 times
+the admin's curl: (90) SSL: public key does not match pinned public key
+the attacker: 1 connections accepted, 1 refused, 0 bytes read, the admin token 0 times, virtual addresses 0 times
+the same if curl is given the certificate only, and not its key:
+the attacker: 1 connections accepted, 0 refused, 1407 bytes read, the admin token 1 times, virtual addresses 3 times
 the same with the fingerprint of the attacker in the join line:
 the attacker: 2 connections accepted, 0 refused, 1607 bytes read, the admin token 0 times, virtual addresses 2 times
 RESULT: PASS
@@ -212,7 +215,7 @@ What to look for:
 - **8: the next device** gets `.5`. The laptop's `.2` rests.
 - **9: the clock.** The server alone is shown a clock that runs five minutes ahead and is then set back.
 - **11: the same search twice.** With TLS it finds nothing. For the second recording the server runs with `--listen-without-encryption`, and one question of the admin is enough to give the token away. No secret key ever travels.
-- **12: the attacker** is a program that shares no code with ours. In the first attempt only the fingerprint stops it. In the second the desk was given the wrong fingerprint, and the attacker reads what the desk asks and gets. So copy the line from the server itself, over a way you trust. Even then the attacker cannot change a snapshot, because the server's own key signs it.
+- **12: the attacker** is a program that shares no code with ours. First only the fingerprint stops it for the desk, and the pinned key for `curl`: that connection was accepted and then dropped, before a single byte was sent. In the second attempt `curl` has only the certificate, believes the other authority too, and gives the token away. In the third the desk was given the wrong fingerprint, and the attacker reads what it asks and gets. So copy the line from the server itself, over a way you trust. Even then the attacker cannot change a snapshot, because the server's own key signs it.
 
 A second run takes less than a minute. There a [device written in Python](../../apps/control/lab/stranger.py), from the contract alone, meets the server; the disk gets full; a thousand strangers connect and say nothing; and four admins and twelve devices do everything at once while the server is killed again and again:
 
@@ -236,13 +239,13 @@ tests/network-lab/run.sh control stress
   ok  after 5.0 s the strangers are gone, and it gets in
   ok  the server can still write to its database
 --- Four admins, twelve devices, and kill -9 now and then, for half a minute
-  the admins got: {200: 9027, 409: 1227, 201: 4814, 204: 1530, 404: 11, 'no answer': 894}
+  the admins got: {200: 10618, 409: 1289, 201: 5793, 204: 1771, 404: 15, 'no answer': 1071}
   ok  the server never failed
   ok  complaints of the devices: []
-  ok  11 members, all inside the network
-  ok  none of the 136 resting addresses is in use
-  ok  7283 log entries, no version missing
-  ok  of 136 addresses given back, 0 were given out again before the lease ended
+  ok  12 members, all inside the network
+  ok  none of the 165 resting addresses is in use
+  ok  8657 log entries, no version missing
+  ok  of 165 addresses given back, 0 were given out again before the lease ended
   ok  the file is sound
 RESULT: PASS
 ```
@@ -424,7 +427,7 @@ On Linux or Windows:
 cargo test -p meshnet-control-domain -p meshnet-storage -p meshnet-control
 ```
 
-Expect 80 passes: 17 for what travels, 19 for the database, 44 for the server. On Windows it is three fewer, about files that only Linux has. One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 517 to 527 milliseconds later, through TLS, in five rounds. Of that, 500 are the pause in which the server gathers changes. Server and devices ran on the same computer, so this says nothing about a real network.
+Expect 85 passes: 17 for what travels, 19 for the database, 49 for the server. On Windows it is three fewer, about files that only Linux has. One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 517 to 527 milliseconds later, through TLS, in five rounds. Of that, 500 are the pause in which the server gathers changes. Server and devices ran on the same computer, so this says nothing about a real network.
 
 ## 5. What works, what doesn't, what is unproven
 
@@ -441,6 +444,7 @@ Expect 80 passes: 17 for what travels, 19 for the database, 44 for the server. O
 | Neither side falls back to an open connection, and a join line that lost its end is refused | Tests; the line was cut at every single place |
 | A replaced certificate is used without a restart, and open questions are still answered | The real program |
 | Not even an authority that the admin's computer trusts can help an attacker | In the lab, with such an authority: refused with the recipe of the contract. With the certificate alone, `curl` gave the token away |
+| Endless requests do not fill the memory | 850 strangers sent 390 kB each at the same time: the server used 21 MB at most, and 360 MB before there was a limit |
 | Whoever never reads an answer loses the place after the longest time that a connection may take, and a question may take all of its time | A server with one place and pages made for this |
 | Whoever is silent or slow is thrown out, and a member that goes away leaves its place | Clients that stop at five different places, and one that sends a letter now and then. In the lab 1,000 silent strangers, while the server may have no more than 1,024 files open: a member got in after 5 seconds |
 | A forged, changed, repeated or old request is refused, also after a restart, and when the clock is set back | One by one; the restart with `kill -9`; the clock in the demo, with a server that is shown a false one |
@@ -460,7 +464,7 @@ Expect 80 passes: 17 for what travels, 19 for the database, 44 for the server. O
 | A snapshot is enough to run a device | Two [engines](04-engine.md) built from two snapshots pass a packet, and stop when the rule is gone |
 | What the admin writes about the relay reaches the device unchanged | Each of the three ways to write `tls`: the config made from a snapshot equals the one from a file |
 
-We also removed or changed 65 single checks in the code, one at a time, and ran the tests again. Each time at least one test failed. Eleven of them are about TLS and the limits.
+We also removed or changed 73 single checks in the code, one at a time, and ran the tests again. Each time at least one test failed. 19 of them are about TLS and the limits. For one of these the test had to be made stricter first.
 
 **What is not safe:**
 
