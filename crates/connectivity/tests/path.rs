@@ -224,6 +224,28 @@ fn recovers_after_a_long_outage_too() {
     assert_eq!(network.alice(), Route::Direct(address(1)));
 }
 
+/// The route stays "relay" when the peer disappears, so the age of its last answer is the
+/// only sign.
+#[test]
+fn the_last_answer_tells_whether_the_peer_is_still_there() {
+    let gone_at = Duration::from_secs(60);
+    let mut network = Network::new(|_| false);
+    network.relay_works = Box::new(move |t| t < gone_at);
+    let age = |network: &Network| {
+        let answer = network.machines[0].status().last_answer;
+        answer.map(|answer| network.now - answer)
+    };
+    assert_eq!(age(&network), None);
+    for second in 1..=60 {
+        network.run_until(Duration::from_secs(second));
+        assert!(age(&network).unwrap() <= Duration::from_secs(5));
+    }
+    network.run_until(gone_at + Duration::from_secs(30));
+    let status = network.machines[0].status();
+    assert_eq!((status.route, status.rtt), (Route::Relay, Some(ms(80))));
+    assert!(age(&network).unwrap() >= Duration::from_secs(30));
+}
+
 #[test]
 fn a_direct_path_that_keeps_coming_and_going_does_not_cause_flapping() {
     // Four seconds up, four seconds down, for ten minutes: 75 cycles.

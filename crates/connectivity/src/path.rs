@@ -80,6 +80,9 @@ pub struct PathStatus {
     pub rtt: Option<Duration>,
     /// Whether our own connection to the relay is up.
     pub relay_connected: bool,
+    /// When the peer last answered a probe, on any route. The route alone does not say
+    /// that the peer is still there.
+    pub last_answer: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -183,6 +186,7 @@ pub struct PathMachine {
     /// Doublings of `promote_after` earned by unstable direct paths.
     penalty: u32,
     relay_connected: bool,
+    last_answer: Option<Instant>,
     next_sequence: u64,
     replay: ReplayWindow,
     /// Where the peer can try us; `None` until the driver says.
@@ -219,6 +223,7 @@ impl PathMachine {
             direct_since: now,
             penalty: 0,
             relay_connected: false,
+            last_answer: None,
             next_sequence: first_sequence,
             replay: ReplayWindow::default(),
             own_addresses: None,
@@ -287,6 +292,7 @@ impl PathMachine {
             reason: self.reason,
             rtt,
             relay_connected: self.relay_connected,
+            last_answer: self.last_answer,
         }
     }
 
@@ -491,6 +497,7 @@ impl PathMachine {
         candidate.last_pong = Some(now);
         candidate.last_useful = now;
         candidate.proven = true;
+        self.last_answer = Some(now);
         let streak = candidate.streak;
 
         if self.current == Route::Relay && from != Route::Relay {
