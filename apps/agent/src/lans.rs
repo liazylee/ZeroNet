@@ -540,7 +540,8 @@ fn route(to: Prefix) -> Route {
     let net = to.net();
     let route = Route::new(net.network().into(), net.prefix_len()).with_if_name(card::NAME.into());
     // If this computer joins a network with the same addresses, the system prefers the one
-    // with the lower number at once, and we take ours away at the next look.
+    // with the lower number at once, and we take ours away at the next look. macOS has no
+    // such number.
     #[cfg(any(target_os = "linux", windows))]
     let route = route.with_metric(5000);
     route

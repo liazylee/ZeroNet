@@ -11,11 +11,14 @@
 //! ```
 //!
 //! After a kill at any point, what is still there is enough to finish the second line.
+//!
+//! Somebody else may use such a number. Then nothing of ours is changed, and if it happens
+//! while we run, everything is put back: without a note, the next kill would leave a mess.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
-    io::{self, Write},
+    fs::{self, File},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -133,7 +136,7 @@ impl Before {
 
     /// `None` if we have not written this.
     fn from_tag(tag: i32) -> Option<Self> {
-        (tag & !3 == MARK).then_some(Self {
+        is_ours(tag).then_some(Self {
             card: tag & 1 != 0,
             everywhere: tag & 2 != 0,
         })
@@ -150,6 +153,25 @@ impl Before {
                 everywhere,
             }
         }
+    }
+}
+
+/// A card that this process has changed.
+#[derive(Debug)]
+struct Changed {
+    before: Before,
+    /// Its `tag`, opened when we changed it. The number in it may be somebody else's by now,
+    /// but it says whether this is still the same card: once that is gone, the kernel
+    /// answers with an error, even if another card has got its name.
+    tag: File,
+}
+
+impl Changed {
+    fn is_there(&mut self) -> bool {
+        let mut text = String::new();
+        let read = self.tag.rewind();
+        read.and_then(|()| self.tag.read_to_string(&mut text))
+            .is_ok_and(|_| text.trim().parse::<i32>().is_ok())
     }
 }
 
@@ -170,6 +192,8 @@ pub struct Gateway<N: Nft> {
     mesh: Mesh,
     /// The rules as we last sent them.
     in_force: Option<String>,
+    /// The notes are for the next process. This one remembers.
+    changed: BTreeMap<CardName, Changed>,
 }
 
 impl<N: Nft> Gateway<N> {
@@ -185,6 +209,7 @@ impl<N: Nft> Gateway<N> {
             settings,
             mesh,
             in_force: None,
+            changed: BTreeMap::new(),
         };
         let leftovers = gateway.withdraw()?;
         Ok((gateway, leftovers))
@@ -192,6 +217,8 @@ impl<N: Nft> Gateway<N> {
 
     /// Forwards to exactly these LANs. Call it again when they change, and from time to
     /// time: it repairs what others changed.
+    ///
+    /// After [`Error::TagInUse`], nothing is changed and nothing is forwarded.
     pub fn publish(&mut self, lans: &[Lan]) -> Result<Report, Error> {
         if lans.is_empty() {
             self.withdraw()?;
@@ -200,6 +227,14 @@ impl<N: Nft> Gateway<N> {
                 blockers: Ok(Vec::new()),
             });
         }
+        let lan_cards: BTreeSet<_> = lans.iter().map(|lan| &lan.card).collect();
+        let mesh_card = self.mesh.card.clone();
+        let used: BTreeSet<_> = lan_cards.iter().copied().chain([&mesh_card]).collect();
+        if let Err(error) = self.check_tags(&used) {
+            self.withdraw()?;
+            return Err(error);
+        }
+
         let seen = self.nft.list().and_then(|listing| {
             foreign::read(&listing, &self.mesh.card).map_err(|e| Error::Nft(e.to_string()))
         });
@@ -210,22 +245,19 @@ impl<N: Nft> Gateway<N> {
         }
 
         let everywhere = self.forwards_everywhere()?;
-        let lan_cards: BTreeSet<_> = lans.iter().map(|lan| &lan.card).collect();
-        let used: BTreeSet<_> = lan_cards.iter().copied().chain([&self.mesh.card]).collect();
-        let mut noted = self.noted()?;
+        let mut noted = self.all_changed()?;
         // Take away before adding. The rules in force until now still guard these cards.
         for (card, before) in &noted {
             if !used.contains(card) {
                 self.set_forwarding(card, before.followed(everywhere).card)?;
-                self.set_tag(&card.to_string(), 0)?;
+                self.clear_tag(&card.to_string())?;
+                self.changed.remove(card);
             }
         }
-        if self.tag(ALL_CARDS)? == 0 {
-            self.set_tag(ALL_CARDS, MARK)?;
-        }
+        self.set_tag(ALL_CARDS, MARK | i32::from(self.in_force.is_some()))?;
         let mut guarded = Vec::new();
         for card in &used {
-            // A card that was pulled out and put back has lost its note, and its setting too.
+            // A card that was pulled out and put back is another one, as it comes.
             let before = match noted.remove(card) {
                 Some(before) => before.followed(everywhere),
                 None => Before {
@@ -234,6 +266,10 @@ impl<N: Nft> Gateway<N> {
                 },
             };
             self.set_tag(&card.to_string(), before.to_tag())?;
+            let path = self.path(&card.to_string(), "tag");
+            let tag = File::open(&path).map_err(cannot("read", &path))?;
+            self.changed
+                .insert((*card).clone(), Changed { before, tag });
             if !before.card && lan_cards.contains(card) {
                 guarded.push(*card);
             }
@@ -262,26 +298,50 @@ impl<N: Nft> Gateway<N> {
             Err(Error::File { error, .. }) if is_gone(&error) => return Ok(false),
             state => state?,
         };
-        if state & !1 != MARK {
+        // Any trace of ours will do. Somebody may have overwritten one of them.
+        let changed = self.all_changed()?;
+        if !is_ours(state) && changed.is_empty() && self.in_force.is_none() {
             return Ok(false);
         }
         let everywhere = self.forwards_everywhere()?;
-        let noted = self.noted()?;
-        for (card, before) in &noted {
+        for (card, before) in &changed {
             self.set_forwarding(card, before.followed(everywhere).card)?;
         }
         let removed = self.nft.apply(ruleset::removal());
         // If they never were in force, that may be because nft is missing or does not work.
         // Then there is nothing to remove either.
-        if state & 1 != 0 {
+        if state != MARK || self.in_force.is_some() {
             removed?;
         }
         self.in_force = None;
-        for card in noted.keys() {
-            self.set_tag(&card.to_string(), 0)?;
+        for card in changed.keys() {
+            self.clear_tag(&card.to_string())?;
         }
-        self.set_tag(ALL_CARDS, 0)?;
+        self.changed.clear();
+        self.clear_tag(ALL_CARDS)?;
         Ok(true)
+    }
+
+    /// Whether every place for a note is free, or has one of ours.
+    fn check_tags(&self, cards: &BTreeSet<&CardName>) -> Result<(), Error> {
+        let cards = cards.iter().map(|card| card.to_string());
+        for card in cards.chain([ALL_CARDS.to_owned()]) {
+            let number = self.tag(&card)?;
+            if number != 0 && !is_ours(number) {
+                let path = self.path(&card, "tag");
+                return Err(Error::TagInUse { path, number });
+            }
+        }
+        Ok(())
+    }
+
+    /// Every card that we have changed and that is still there.
+    fn all_changed(&mut self) -> Result<BTreeMap<CardName, Before>, Error> {
+        let mut all = self.noted()?;
+        self.changed.retain(|_, changed| changed.is_there());
+        let remembered = self.changed.iter();
+        all.extend(remembered.map(|(card, changed)| (card.clone(), changed.before)));
+        Ok(all)
     }
 
     /// Every card with a note of ours.
@@ -310,17 +370,20 @@ impl<N: Nft> Gateway<N> {
         read_number(&self.path(card, "tag"))
     }
 
-    /// Never overwrites the number of somebody else.
+    /// Only after [`Self::check_tags`].
     fn set_tag(&self, card: &str, new: i32) -> Result<(), Error> {
-        let path = self.path(card, "tag");
-        match read_number(&path) {
-            Ok(number) if number == new => Ok(()),
-            Ok(number) if number != 0 && number & !3 != MARK => {
-                Err(Error::TagInUse { path, number })
-            }
-            Err(Error::File { error, .. }) if new == 0 && is_gone(&error) => Ok(()),
-            Err(error) => Err(error),
-            Ok(_) => write_number(&path, new),
+        if self.tag(card)? == new {
+            return Ok(());
+        }
+        write_number(&self.path(card, "tag"), new)
+    }
+
+    /// Leaves the number of somebody else alone.
+    fn clear_tag(&self, card: &str) -> Result<(), Error> {
+        match self.tag(card) {
+            Ok(number) if is_ours(number) => write_number(&self.path(card, "tag"), 0),
+            Err(Error::File { error, .. }) if is_gone(&error) => Ok(()),
+            other => other.map(drop),
         }
     }
 
@@ -349,6 +412,10 @@ impl<N: Nft> Drop for Gateway<N> {
         // Whoever wants to know about errors calls `withdraw` first.
         let _ = self.withdraw();
     }
+}
+
+fn is_ours(tag: i32) -> bool {
+    tag & !3 == MARK
 }
 
 fn is_gone(error: &io::Error) -> bool {

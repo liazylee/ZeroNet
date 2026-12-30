@@ -51,7 +51,7 @@ Exactly three things, and all are put back at the end:
 
 - **One table of rules** of our own, named `meshnet`. No other table is touched.
 - **Forwarding** for the card to the factory network. A computer normally throws away packets that are not for itself. There is one big switch to change that, for all cards at once. We do not use it, since the computer would then connect *all* its networks.
-- **A note** about how it was before. Linux keeps a free number for each card, called `tag`, for whoever needs one. We write it there. So the note is always about exactly this card, and disappears with it.
+- **A note** about how it was before. Linux keeps a free number for each card, called `tag`, for whoever needs one. We write it there. So the note is always about exactly this card, and disappears with it. If another program already uses that number, we change nothing at all and say so. If one starts to use it while we run, we put everything back within five seconds and leave its number alone.
 
 Switching on even one card has a side effect: the camera could now use the gateway as a way into the gateway's other networks. One of our rules forbids what we had made possible.
 
@@ -258,7 +258,7 @@ cargo test -p meshnet-agent
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-gateway /root/.cargo/bin/cargo test -p meshnet-gateway -p meshnet-engine -p meshnet-agent
 ```
 
-On Windows expect 18 passes (6 and 12), then 13 (12 and 1), then 25 (18, 6 and 1). The last line runs the same in the lab, together with all other tests of the engine. The agent has 23 there: two are only about Windows.
+On Windows expect 20 passes (6 and 14), then 13 (12 and 1), then 25 (18, 6 and 1). The last line runs the same in the lab, together with all other tests of the engine. The agent has 23 there: two are only about Windows.
 
 ## 5. Your own gateway
 
@@ -349,6 +349,7 @@ warning: 192.168.10.0/24 would not be published: this computer is not in that ne
 - **Only Linux can be a gateway.** On Windows the program refuses to start with `publishes` under `[device]`.
 - **One gateway per network**, and no way to reach two sites with the same addresses.
 - **Changes are noticed at the next look, up to 5 seconds later.** Only a network with *exactly* the same block wins at once.
+- **One gap in cleaning up.** If another program overwrites our note on a card, and the agent is killed within the next five seconds, nobody knows any more how that card was. It then goes on forwarding until the next reboot.
 - **Nothing distributes configs.** `publishes` must be written on every device by hand.
 
 **Unproven:** a real site with real machines; the route on Windows; Wi-Fi as the gateway's card; many visitors at once; kernels other than the lab's 5.15. One measurement in the lab, with a release build, gave about 800 Mbit/s to the camera and 700 back. That is one fast computer talking to itself, not a promise.
