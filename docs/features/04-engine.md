@@ -221,7 +221,7 @@ cargo test -p meshnet-engine
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-engine /root/.cargo/bin/cargo test -p meshnet-engine
 ```
 
-Expect 37 passes on each: 1 for the probe secret, 8 for the config, 16 for the engine, 12 for networks behind a gateway. One more is skipped because it waits for the real 90 seconds. To run it, which takes about two and a half minutes at most:
+Expect 38 passes on each: 1 for the probe secret, 8 for the config, 16 for the engine, 13 for networks behind a gateway. One more is skipped because it waits for the real 90 seconds. To run it, which takes about two and a half minutes at most:
 
 ```powershell
 cargo test -p meshnet-engine --test engine -- --ignored

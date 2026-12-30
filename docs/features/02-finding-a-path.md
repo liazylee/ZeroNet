@@ -60,7 +60,7 @@ A bad peer could still list other people's addresses, to make *us* bother them. 
 - A list holds at most 8 addresses, and only counts if it came over the relay.
 - A peer may bring up 16 new addresses at once, and after that one every 5 seconds. The rest wait for a later repetition.
 - Addresses that cannot be one device on a network are skipped: port 0, `0.x.x.x`, multicast and broadcast (one packet to many devices), and link-local (`169.254.x.x`, only valid on one cable). So is loopback (`127.x.x.x`, "this same computer"), or a peer could aim us at our own programs. The same rules apply to what we send.
-- The program can **exclude** address ranges. It must exclude the VPN's own: if a device tried to reach its peer at a VPN address, the tunnel would run inside itself.
+- The program can **exclude** address ranges. It must exclude the VPN's own: if a device tried to reach its peer at a VPN address, the tunnel would run inside itself. The same goes for networks behind a [gateway](07-subnet-gateway.md). Those come and go, so the list can change while running. A path that leads to a newly excluded address moves to the relay at once.
 
 ### When does it change its mind?
 
@@ -213,7 +213,7 @@ cargo test -p meshnet-connectivity -p meshnet-relay
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-connectivity /root/.cargo/bin/cargo test -p meshnet-connectivity -p meshnet-relay
 ```
 
-Expect 56 passes on each: 15 for formats and signatures, 19 for path logic, 10 for the relay and the whole thing together, 12 for its [TLS](08-relay-tls.md).
+Expect 57 passes on each: 15 for formats and signatures, 20 for path logic, 10 for the relay and the whole thing together, 12 for its [TLS](08-relay-tls.md).
 
 ### Two traps we fell into
 

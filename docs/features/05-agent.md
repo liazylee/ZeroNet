@@ -35,7 +35,7 @@ You run the agent on `laptop`. `server` is already running, behind another route
 
 1. **Read everything first.** The config and the two secret keys are read and checked. A mistake ends the program before it has touched your system.
 2. **Open a UDP port**, for the encrypted traffic.
-3. **Create the virtual card** and give it the address `10.77.0.2`. The system also learns one new **route**: "packets for `10.77.0.0/24` go into this card". Only those. Your other traffic keeps its normal way out.
+3. **Create the virtual card** and give it the address `10.77.0.2`. The system also learns one new **route**: "packets for `10.77.0.0/24` go into this card", and one more for each network behind a [gateway](07-subnet-gateway.md). Only those. Your other traffic keeps its normal way out.
 4. **Look for the server.** The agent connects to the relay, checks that it is [the right one](08-relay-tls.md), and logs in. Both devices tell each other, through it, where they might be reached directly, and start testing those addresses. The log says `relay: connected`.
 5. **Shake hands.** Within two seconds, or as soon as there is a path, one side sends the first message of a **handshake**. Both prove who they are and agree on fresh keys: `server: encrypted session ready`.
 6. **You type `ping 10.77.0.3`.** The system looks at its routes and puts the packet into the virtual card. There is no cable behind that card. There is our reader task, which puts the packet in the queue.
@@ -76,6 +76,8 @@ One loop that owns the engine, and the tun-rs library for the card: compared in 
 - **Look at the file instead of asking the system to report changes.** Those reports differ per system, and many editors replace the file instead of changing it. Reading one small file twice a second costs nothing.
 - **Reading the card is a task of its own.** On Windows, interrupting a read halfway can lose a packet, and a loop that listens to five things at once interrupts constantly.
 - **The card hides behind two functions**, "receive" and "send". Tests put a fake card there, so the real loop is tested without administrator rights.
+- **The card is also the lock.** The system gives a card to one program at a time and takes it back when that program ends, however it ends. An agent keeps it until everything it changed is put back. If the last one is not finished yet, the next one waits for it, at most five seconds.
+- **Closing the terminal is a request to stop**, like Ctrl-C, so that it can clean up. An agent started with `nohup` goes on.
 - **Few log lines.** Path changes, reloads and counters. Never single packets, since anyone who sends us rubbish could then fill the disk. Counters are printed only when packets were dropped, and less and less often if that goes on. Lines about the relay are [limited too](08-relay-tls.md#3-what-did-we-choose-and-what-did-we-reject).
 - **On Windows, `wintun.dll` is loaded only from the program's own folder.** A DLL runs with all our rights. Searching for it could find somebody else's.
 
@@ -203,7 +205,7 @@ cargo test -p meshnet-agent
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-agent /root/.cargo/bin/cargo test -p meshnet-agent
 ```
 
-Expect 16 passes on Windows and 15 on Linux; the extra one is about the missing `wintun.dll`.
+Expect 25 passes on Windows and 23 on Linux. The extra two are about things that only Windows lacks: `wintun.dll`, and the ability to be a gateway.
 
 ## 5. Two machines by hand
 
@@ -304,6 +306,7 @@ sudo ./target/release/meshnet-agent run ~/meshnet/agent.toml
 | One TCP connection survives a cut of the direct path, 5% loss, and a two-minute outage | Linux lab, checksum compared |
 | A full queue drops and counts; the loop goes on | In memory, both systems |
 | Stopping removes the card; a card that disappears ends the program with a reason | In memory on both systems; real card in the Linux lab |
+| A closed terminal stops it cleanly, but not if it was started with `nohup`; a hurried restart waits for the last one | Linux lab, in the [gateway's demo](07-subnet-gateway.md#the-demo) |
 
 **What is not safe:**
 
@@ -311,14 +314,15 @@ sudo ./target/release/meshnet-agent run ~/meshnet/agent.toml
 - **Whoever can edit the config decides everything.** Protect the file like a key.
 - **Secret keys lie unencrypted on disk.** On Linux only your own user can read them, and `check` and `run` warn if others can. On **Windows they get whatever permissions the folder has**; the program neither sets nor checks them.
 - **The agent runs as root the whole time**, although it needs that only to create the card.
+- **A neighbour in your local network can lie about a virtual address.** It writes `10.77.0.2` on a packet as the sender and sends it straight to your computer, past the tunnel, so the engine never sees it. We tried: a program on the computer believed it. The answer goes into the tunnel, to the real `10.77.0.2`, so the neighbour cannot have a conversation this way. But one packet can be enough for a program that trusts addresses. Linux drops such packets if its strict check is on: `rp_filter` must be 1 for the card and for `all`. Ubuntu's default is 2, which is not strict. A [gateway](07-subnet-gateway.md) drops them by itself, because it needs the program `nft` anyway. We did not want to demand that from every device.
 - **Nobody else has reviewed this.** It is a learning project.
 
 **Does not work yet:**
 
 - **It is not a system service.** It does not start with the computer. You start it in a terminal.
 - **Nothing distributes configs.** To take access away you edit the file on the device being visited.
-- **No check for a clash with your real network** when it uses the same addresses.
-- **IPv4 only, no networks behind a gateway, no names**: you type `10.77.0.3`, not `server`. No macOS for `run`.
+- **No check for a clash between the virtual network and your real one.** Only networks behind a gateway are checked.
+- **IPv4 only, no names**: you type `10.77.0.3`, not `server`. No macOS for `run`.
 - **"path is relay" does not prove that the peer is still there.** The relay path is not declared dead when only the peer disappears.
 - **After an outage, the relay may take up to about 25 seconds to be tried again.** The pause between attempts grows to 10 to 20 seconds, plus 5 for an attempt that gets no answer.
 - **Packets the system drops before we see them are not counted**, for example when its own UDP buffer is full.
@@ -334,9 +338,10 @@ In reading order:
 2. [`card.rs`](../../apps/agent/src/card.rs): the virtual card, the only part that differs per system.
 3. [`config_file.rs`](../../apps/agent/src/config_file.rs): noticing an edit.
 4. [`main.rs`](../../apps/agent/src/main.rs): the three commands, and the order in which things are created.
-5. [`keygen.rs`](../../apps/agent/src/keygen.rs) and [`report.rs`](../../apps/agent/src/report.rs): key files, and counters in words.
-6. [`tests/agent.rs`](../../apps/agent/tests/agent.rs): whole agents with fake cards.
-7. [`lab/demo.sh`](../../apps/agent/lab/demo.sh): the demo.
+5. [`lans.rs`](../../apps/agent/src/lans.rs) and [`local_networks.rs`](../../apps/agent/src/local_networks.rs): networks behind [gateways](07-subnet-gateway.md), and those this computer is in.
+6. [`keygen.rs`](../../apps/agent/src/keygen.rs) and [`report.rs`](../../apps/agent/src/report.rs): key files, and counters in words.
+7. [`tests/agent.rs`](../../apps/agent/tests/agent.rs): whole agents with fake cards.
+8. [`lab/demo.sh`](../../apps/agent/lab/demo.sh): the demo.
 
 ## 8. Words to know
 

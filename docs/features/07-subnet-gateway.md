@@ -51,17 +51,19 @@ Exactly three things, and all are put back at the end:
 
 - **One table of rules** of our own, named `meshnet`. No other table is touched.
 - **Forwarding** for the card to the factory network. A computer normally throws away packets that are not for itself. There is one big switch to change that, for all cards at once. We do not use it, since the computer would then connect *all* its networks.
-- **A note** in `/run/meshnet` about how it was before.
+- **A note** about how it was before. Linux keeps a free number for each card, called `tag`, for whoever needs one. We write it there. So the note is always about exactly this card, and disappears with it.
 
 Switching on even one card has a side effect: the camera could now use the gateway as a way into the gateway's other networks. One of our rules forbids what we had made possible.
 
-If the agent is killed, it cannot clean up. The next start finds the note, puts everything back and says so. Until then the rules stay as well, so what is left open is guarded.
+The order matters. First the note, then the rules, then forwarding; and at the end in the opposite order. If the agent is killed at any moment, it cannot clean up, but what is left is enough for the next start. That one puts everything back and says so. Until then the rules stay too, so what is left open is guarded.
+
+And if the next agent starts while the last one is still tidying up? Both would work on the same settings. So an agent keeps its virtual card until everything is back. The system gives a card to only one program at a time, and the next agent waits for it.
 
 ### When both networks have the same addresses
 
 Millions of home networks use `192.168.1.0/24`. If the factory does too, `192.168.1.50` could be the camera or your own printer.
 
-**Your own network always goes first.** The route is not installed, the log says why, and everything else keeps working. Every five seconds the agent looks again: when you leave that network, the way to the factory opens, and when you come back, it closes.
+**Your own network always goes first.** The route is not installed, the log says why, and everything else keeps working. Every five seconds the agent looks again: when you leave that network, the way to the factory opens, and when you come back, it closes. If another program has deleted the route, it is put back.
 
 There is no trick to reach both. Somebody must change the addresses of one network.
 
@@ -79,15 +81,17 @@ The kernel forwards instead of a TCP/IP stack of our own; rules go in through th
 - **The list can change while running**, on both sides. Other conversations do not notice.
 - **The last word about forwarding is not ours.** If Docker switches it on for the whole computer while we run, Docker needs it. Then we leave it on when we stop.
 
-### A trap we fell into
+### Two traps we fell into
 
-Hiding the laptop behind the gateway's address was one rule: "whatever comes from a virtual address gets my address". On a computer that forwards anyway, a second machine at the factory could simply *write* a virtual address on its packet, and the gateway sent it on under its own good name. The demo now tries that. A virtual address that does not come out of the tunnel is a lie, and is dropped.
+**A lie about the sender.** Hiding the laptop behind the gateway's address was one rule: "whatever comes from a virtual address gets my address". On a computer that forwards anyway, a second machine at the factory could simply *write* a virtual address on its packet, and the gateway sent it on under its own good name. We fixed that, and overlooked that programs on the gateway itself believed the lie as well. Now the first rule of all says: a virtual address that does not come out of the tunnel, or from this computer itself, is dropped.
+
+**A note in the wrong place.** The note used to be a file, named after the number of the computer's network surroundings. Files stay when the thing they describe is gone. A failed start left one behind that blocked every later start. A new agent took one over that the old agent then deleted. And Linux gives such numbers out again, so a note could describe somebody else's cards. Three bugs, one cause. Now the note is where the change is.
 
 ## 4. Try it yourself
 
 ### The demo
 
-From PowerShell, in the repository folder. After the first build it takes less than half a minute.
+From PowerShell, in the repository folder. After the first build it takes about half a minute.
 
 ```powershell
 wsl -d MeshNetLab -u root -- bash crates/gateway/lab/demo.sh
@@ -106,21 +110,24 @@ the laptop is told:  hello 1, says the camera to 192.168.10.10
 ping to the camera:  2 packets transmitted, 2 received, 0% packet loss, time 200ms
 a file of 3000000 bytes from the camera arrived intact
 and the encrypted packets, whose way must not lead into the tunnel, go like this:
-    [    3.77s] gateway: path is direct 198.51.100.2:41000 (5 direct probes in a row answered), round trip 0.4 ms
+    [    3.75s] gateway: path is direct 198.51.100.2:41000 (5 direct probes in a row answered), round trip 0.4 ms
 --- 2. The laptop and a guest gave themselves permission for everything. The gateway did not
+    laptop to 192.168.10.51 port 8000: TimeoutError: timed out
     laptop to 192.168.10.50 port 22: TimeoutError: timed out
     laptop to 172.30.0.2 port 8000: TimeoutError: timed out
-    laptop to 192.168.10.51 port 8000: TimeoutError: timed out
     guest to 192.168.10.50 port 8000: TimeoutError: timed out
-packets seen by the camera for port 22: 0, for port 8000: 6
+packets seen by the camera for port 22: 0, for port 8000: 7
 packets seen by the printer: 0, by the machine in the second network: 0 (besides one ping from the gateway to each)
 the gateway counted:
-    [   10.12s] out: 2455 passed, 0 refused by the rules; in: 1276 passed, 6 refused by the rules; dropped: 2 IPv6, not supported, 2 arrived but not meant for us
+    [   10.05s] out: 2455 passed, 0 refused by the rules; in: 1295 passed, 6 refused by the rules; dropped: 2 IPv6, not supported, 2 arrived but not meant for us
 --- 3. The camera tries to start a conversation, and to use the gateway as a router
     camera to 10.77.0.2 port 8000: TimeoutError: timed out
     camera to 172.30.0.2 port 8000: TimeoutError: timed out
+and it pretends to be the laptop, towards a program on the gateway that hears:
+    I am the camera, from 192.168.10.50
+    I am this computer, from 10.77.0.10
 dropped by the rules of the gateway:
-    iifname != "meshnet0" ip saddr 10.77.0.0/24 counter packets 0 bytes 0 drop
+    iifname != { "lo", "meshnet0" } ip saddr 10.77.0.0/24 counter packets 1 bytes 43 drop
     iifname "meshnet0" counter packets 0 bytes 0 drop
     oifname "meshnet0" counter packets 2 bytes 120 drop
     iifname "gw7eth" counter packets 2 bytes 120 drop
@@ -129,19 +136,23 @@ connections begun by the camera that reached the laptop's card: 0
     question of the laptop 200, says the camera to 192.168.10.10
     question of the tablet 200, says the camera to 192.168.10.10
 how the gateway told them apart (port towards the camera, last column):
-    10.77.0.2 port 40000 -> port 18536
+    10.77.0.2 port 40000 -> port 23745
     10.77.0.3 port 40000 -> port 40000
 --- 5. Access is taken away in the middle of a download
-bytes before the edit: 327680, just after it: 458752, 1.5 s later: 458752
+bytes before the edit: 327680, just after it: 524288, 1.5 s later: 524288
 the kernel of the gateway still knows the connection, but nothing gets as far as that:
-    tcp      6 299 ESTABLISHED src=10.77.0.2 dst=192.168.10.50 sport=45242 dport=8001 src=192.168.10.50 dst=192.16
-ping, all the while: 24 packets transmitted, 24 received, 0% packet loss, time 4595ms
+    tcp      6 299 ESTABLISHED src=10.77.0.2 dst=192.168.10.50 sport=58704 dport=8001 src=192.168.10.50 dst=192.16
+ping, all the while: 24 packets transmitted, 24 received, 0% packet loss, time 4612ms
 --- 6. Everybody is asked to stop
 while running, the gateway has:
     > table ip meshnet {
+    > 	chain prerouting {
+    > 		type filter hook prerouting priority raw; policy accept;
+    > 		iifname != { "lo", "meshnet0" } ip saddr 10.77.0.0/24 counter drop
+    > 	}
+    > 
     > 	chain forward {
     > 		type filter hook forward priority filter - 5; policy accept;
-    > 		iifname != "meshnet0" ip saddr 10.77.0.0/24 counter drop
     > 		iifname "meshnet0" oifname "gw7eth" ip saddr 10.77.0.0/24 ip daddr 192.168.10.0/24 counter accept
     > 		oifname "meshnet0" ct state established,related counter accept
     > 		iifname "meshnet0" counter drop
@@ -156,6 +167,10 @@ while running, the gateway has:
     > }
     < /proc/sys/net/ipv4/conf/gw7eth/forwarding:0
     > /proc/sys/net/ipv4/conf/gw7eth/forwarding:1
+    < /proc/sys/net/ipv4/conf/all/tag:0
+    > /proc/sys/net/ipv4/conf/all/tag:1296975617
+    < /proc/sys/net/ipv4/conf/gw7eth/tag:0
+    > /proc/sys/net/ipv4/conf/gw7eth/tag:1296975616
 afterwards: rules, forwarding and routes of gateway and laptop are exactly as before
 ```
 
@@ -163,10 +178,10 @@ What to look for:
 
 - **1: "says the camera to 192.168.10.10".** The camera repeats who asked. It believes it was the gateway.
 - **2: refused by whom?** Laptop and guest have configs that allow them everything. Their packets do arrive at the gateway. A recording at the camera, the printer and the second network shows that none of them got any further.
-- **3: "oifname meshnet0 ... packets 2 ... drop"** are the camera's attempts to reach the laptop. `iifname gw7eth ... packets 2` are its attempts to use the gateway as a router.
+- **3: what is dropped.** `oifname "meshnet0" ... packets 2` are the camera's attempts to reach the laptop. `iifname "gw7eth" ... packets 2` are its attempts to use the gateway as a router. The first line is the lie "I am the laptop": the program on the gateway never heard it. It did hear the camera under its true name, so the way there works.
 - **4: the same port twice.** For the camera both devices are the same neighbour. The kernel gives one of them another port number, and remembers. Each program checks that all 200 answers are its own.
 - **5: ESTABLISHED.** The kernel still believes in the connection. It has nothing to do any more.
-- **6** is everything that MeshNet changes on the gateway: `>` is new, `<` is how it was.
+- **6** is everything that MeshNet changes on the gateway: `>` is new, `<` is how it was. The two `tag` numbers are the notes.
 
 The other three situations, shortened:
 
@@ -178,6 +193,9 @@ The other three situations, shortened:
 --- 2. It leaves that network
     192.168.10.0/24 dev meshnet0 proto static metric 5000 
     who is there 1, says the camera to 192.168.10.10
+somebody deletes the route:
+    [   10.01s] 192.168.10.0/24: another program had deleted the route. It is back
+    who is there 1, says the camera to 192.168.10.10
 --- 3. It comes back
     who is there now 1, says the home to 192.168.10.2
 
@@ -186,12 +204,15 @@ The other three situations, shortened:
     [    0.06s] the last run was killed. What it had changed is put back
     hello again 1, says the camera to 192.168.10.10
 rules, forwarding and routes are exactly as before the first start
+--- 4. Its terminal is closed (SIGHUP)
+it stopped, and everything is as before
+    started with nohup 1, says the camera to 192.168.10.10
 
 === Other programs change rules on the gateway
 --- 1. A firewall like the one of Docker starts: it drops what it does not know
     laptop to 192.168.10.50 port 8000: TimeoutError: timed out
 the gateway says:
-    [    5.08s] Docker (table ip filter, chain FORWARD) drops everything we forward. To let it through, run as root:
+    [    5.06s] Docker (table ip filter, chain FORWARD) drops everything we forward. To let it through, run as root:
         iptables -I DOCKER-USER -i meshnet0 -j ACCEPT
         iptables -I DOCKER-USER -o meshnet0 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 exactly these commands are run:
@@ -200,17 +221,44 @@ exactly these commands are run:
 
 The demo copies the commands out of the log and runs them, so the advice itself is tested.
 
+Bad moments are rare, so there is a second demo that looks for them, in about a minute:
+
+```powershell
+wsl -d MeshNetLab -u root -- bash crates/gateway/lab/demo.sh restarts
+```
+
+```text
+=== Killed at any moment
+80 kills; 45 of them left changes behind; after the next start and stop everything was as before
+RESULT: PASS
+
+=== Killed at any moment, on a computer that forwards anyway
+80 kills; 44 of them left changes behind; after the next start and stop everything was as before
+RESULT: PASS
+
+=== Restarted in a hurry
+60 restarts, each new agent complete; 60 of them had to wait for the old one
+RESULT: PASS
+
+=== Ctrl-C held down
+40 stops with Ctrl-C held down, everything as before
+RESULT: PASS
+done in 45 s
+```
+
+Each time, rules, forwarding, notes and routes are compared with those from before. When we let the agent give its card away too early, on purpose, the fourth restart already failed.
+
 ### The tests
 
 ```powershell
 $env:Path += ";$HOME\.cargo\bin"
 cargo test -p meshnet-gateway
-cargo test -p meshnet-engine --test gateway
+cargo test -p meshnet-engine --test gateway --test gateway_random
 cargo test -p meshnet-agent
 wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-gateway /root/.cargo/bin/cargo test -p meshnet-gateway -p meshnet-engine -p meshnet-agent
 ```
 
-On Windows expect 15 passes (6 and 9), then 12, then 19 (13 and 6). The last line runs the same in the lab, together with all other tests of the engine. The agent has 17 there: two are only about Windows.
+On Windows expect 18 passes (6 and 12), then 13 (12 and 1), then 25 (18, 6 and 1). The last line runs the same in the lab, together with all other tests of the engine. The agent has 23 there: two are only about Windows.
 
 ## 5. Your own gateway
 
@@ -274,12 +322,14 @@ warning: 192.168.10.0/24 would not be published: this computer is not in that ne
 | A permitted service on a machine without MeshNet can be used; the machine needs no setting | Linux lab: conversation, 3 MB file with checksum, ping |
 | Another port, another machine, another network, another device: refused by the gateway | Linux lab, with recordings at each machine; in memory with 20,000 random packets |
 | Machines on the LAN cannot start a conversation, use the gateway as a router, or pass for a device | Linux lab, recordings and counters; the first also in memory with a modified gateway |
+| Whatever moves, shrinks or is lost, nothing arrives that both configs do not allow at that moment | In memory, both systems: random configs, networks that move between two gateways, lost packets |
 | An answer from the LAN counts only if its own gateway sends it | In memory, both systems, with a modified device |
 | Taking a rule away stops an open connection at once, others go on | Linux lab, and in memory on both systems |
 | Two devices with the same port number get their own answers | Linux lab, 200 questions each |
 | Own network first, also when it appears or disappears later | Linux lab; in memory on both systems |
-| After stop, and after a kill and a new start, rules, forwarding and routes are as before | Linux lab, compared line by line |
-| Rules deleted by somebody else come back within 5 seconds | Linux lab |
+| After stop, a closed terminal, or a kill and a new start, rules, forwarding and routes are as before | Linux lab, compared line by line: 160 kills at random moments of the start, 60 restarts in a hurry, 40 times Ctrl-C held down. Once by hand 240 restarts |
+| A start that fails, because `nft` is missing or the kernel cannot translate addresses, leaves nothing behind | In memory on both systems; once by hand in the lab |
+| Rules or routes deleted by somebody else come back within 5 seconds | Linux lab; routes also in memory, in random order with reloads and changing networks |
 | ufw and Docker are recognised, and the printed command helps | Once by hand with the real ufw 0.36.2 and the real Docker 29.1.3 in the lab, not repeated by the demo. The demo builds a chain like Docker's |
 
 **Good to know, for your safety:**
@@ -287,6 +337,8 @@ warning: 192.168.10.0/24 would not be published: this computer is not in that ne
 - **A rule for the whole network includes the gateway itself.** Its address `192.168.10.10` is one of them, so its own services open too. We tried it. Name single machines.
 - **The gateway sees the traffic.** Encryption ends there. Between gateway and camera it is an ordinary network, like before.
 - **The machine cannot tell visitors apart.** Its own log shows the gateway for everybody.
+- **Only a gateway drops lies about virtual addresses.** On an [ordinary device](05-agent.md#6-what-works-what-doesnt-what-is-unproven) a neighbour in the same local network can still tell them.
+- **Machines at the site can reach programs on the gateway at its virtual address**, under their own true address. That is how Linux works. The gateway's own firewall must stop it if you do not want that.
 - **IPv4 only.** IPv6 forwarding is not touched.
 
 **Does not work yet:**
@@ -311,7 +363,7 @@ In reading order:
 4. [`lans.rs`](../../apps/agent/src/lans.rs): what the agent does with it every five seconds; the visiting side is here too.
 5. [`engine.rs`](../../crates/engine/src/engine.rs): `judge_outgoing`, `judge_incoming`, and `apply` for networks that move.
 6. [`publish.rs`](../../crates/engine/src/publish.rs): what can be wrong with `publishes`.
-7. [`tests/gateway.rs`](../../crates/engine/tests/gateway.rs): the attacks, in memory. [`lab/demo.sh`](../../crates/gateway/lab/demo.sh): the demo.
+7. [`tests/gateway.rs`](../../crates/engine/tests/gateway.rs) and [`tests/gateway_random.rs`](../../crates/engine/tests/gateway_random.rs): the attacks, in memory. [`lab/demo.sh`](../../crates/gateway/lab/demo.sh): the demo.
 
 ## 8. Words to know
 

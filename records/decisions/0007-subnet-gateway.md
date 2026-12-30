@@ -28,13 +28,23 @@ A controller, camera or printer cannot run MeshNet. How does a permitted laptop 
 The kernel forwards, limited by our own table `ip meshnet`. **The engine stays the only firewall that decides**, for every packet in both directions. So a connection the kernel still remembers gives no access after a rule is revoked.
 
 - Forwarding is switched on for two cards, never for the whole computer. Machines on the LAN are kept from using the new way as a router.
-- Old values are noted in `/run/meshnet` before the first change, and put back at stop or at the next start.
+- Old values are noted before the first change, and put back at stop or at the next start (see below).
+- A virtual source address that does not come out of the tunnel is dropped, also when it is meant for the gateway itself.
 - A rule may name an address, if it lies in a published network. Publishing alone permits nothing. Published networks never overlap, so an address has one gateway.
 - On the visiting device its own network always goes first. The check is repeated every five seconds.
 - Changing `publishes` needs no restart, on the gateway or elsewhere.
 
+## Where to note how it was
+
+| Place | For | Against |
+|---|---|---|
+| A file in `/run`, one per network namespace | Readable, can hold anything | Outlives what it describes: other cards under a reused namespace number, failed starts. Needs a lock of its own. We had this, and each of these happened |
+| **The card's own `tag`**, a number the kernel keeps for free use | Belongs to one card, dies with it; one write is all or nothing | Another program could use it. Then we refuse the card and say so |
+
+**One agent at a time:** the virtual card is the lock. The system gives it to one process and takes it back when that process dies. An agent keeps it until everything is back; the next one waits up to five seconds, then says who is in the way.
+
 ## Left for later
-Gateways on Windows and macOS (our own TCP/IP stack, as Tailscale does), two gateways for one network, the same addresses at two sites, large UDP answers.
+Gateways on Windows and macOS (our own TCP/IP stack, as Tailscale does), two gateways for one network, the same addresses at two sites, large UDP answers. Dropping false virtual addresses on ordinary devices too, which would make `nft` a requirement for everybody.
 
 ## Revisit if
 We need a gateway on Windows, or sites with equal addresses turn out to be common. Then translating to other addresses is the way.
