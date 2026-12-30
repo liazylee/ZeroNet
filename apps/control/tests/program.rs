@@ -5,7 +5,7 @@ mod common;
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Write},
     path::Path,
     process::{Child, Command, Output, Stdio},
     sync::{
@@ -93,8 +93,13 @@ impl Running {
             .stderr(complaints)
             .spawn()
             .unwrap();
-        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let join = lines
+        let output = child.stdout.take().unwrap();
+        Self::when_ready(child, output)
+    }
+
+    fn when_ready(child: Child, output: impl Read) -> Self {
+        let join = BufReader::new(output)
+            .lines()
             .map(|line| line.unwrap())
             .find_map(|line| {
                 line.strip_prefix("devices join with http://")
@@ -347,6 +352,45 @@ async fn commands_beside_a_running_server() {
     assert_eq!(server.admin(new.trim(), "GET", status, "").await.0, 200);
 }
 
+/// Ctrl-S in a terminal, or the reader of a pipe hangs. Nobody else may have to wait.
+#[tokio::test]
+async fn a_reader_that_stops_holds_nobody_up() {
+    let folder = TestFolder::new("stalled");
+    let token = init(&folder.0);
+    // One for both outputs, like a terminal.
+    let (screen, mut input) = std::io::pipe().unwrap();
+    let child = program(&["run", folder.0.to_str().unwrap()])
+        .stdout(input.try_clone().unwrap())
+        .stderr(input.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    let mut server = Running::when_ready(child, &screen);
+    // Fills it, and then waits like everybody who writes.
+    let filler = std::thread::spawn(move || input.write_all(&vec![b'.'; 1 << 22]));
+
+    // A version that the server never had makes it complain, before it answers.
+    let mut device = server.join(&token, "a").await;
+    let mut held = device.snapshot().await.position();
+    held.version += 1;
+    let answer = timeout(Duration::from_secs(20), device.client.news(Some(held)));
+    let error = answer.await.expect("it should answer").unwrap_err();
+    assert!(error.to_string().contains("server_went_back"), "{error}");
+    #[cfg(unix)]
+    {
+        let id = server.child.id().to_string();
+        let asked = Command::new("kill").args(["-TERM", &id]).status();
+        assert!(asked.unwrap().success());
+        let end = Instant::now() + Duration::from_secs(20);
+        while server.child.try_wait().unwrap().is_none() {
+            assert!(Instant::now() < end, "it should end");
+            sleep(Duration::from_millis(20)).await;
+        }
+    }
+    server.kill();
+    drop(screen);
+    assert!(filler.join().unwrap().is_err(), "it should have been full");
+}
+
 /// The admin puts an old copy of the folder back. In between, the token was replaced and a
 /// device removed.
 #[tokio::test]
@@ -393,9 +437,13 @@ async fn an_old_backup_is_noticed_and_brings_no_old_token_back() {
         assert!(error.contains("server_went_back"), "{error}");
     }
     assert_eq!(ahead().await, json!([a.id]));
-    let warning = warnings();
-    assert_eq!(warning.matches("WARNING: a (device 1)").count(), 1);
-    assert!(warning.contains("meshnet-control restored"), "{warning}");
+    // It is written on the side, so it may come a moment after the answer.
+    let end = Instant::now() + Duration::from_secs(20);
+    while !warnings().contains("meshnet-control restored") {
+        assert!(Instant::now() < end, "{}", warnings());
+        sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(warnings().matches("WARNING: a (device 1)").count(), 1);
     // A device cannot raise the alarm with a version of some other life of the server.
     let mut other = held;
     other.generation = meshnet_control_domain::Generation::random();

@@ -374,7 +374,7 @@ On Linux or Windows:
 cargo test -p meshnet-control-domain -p meshnet-storage -p meshnet-control
 ```
 
-Expect 68 passes: 13 for what travels, 19 for the database, 36 for the server. On Windows it is three fewer, about files that only Linux has. One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 526 to 532 milliseconds later, in five rounds. Of that, 500 are the pause in which the server gathers changes. Server and devices ran on the same computer, so this says nothing about a real network.
+Expect 69 passes: 13 for what travels, 19 for the database, 37 for the server. On Windows it is three fewer, about files that only Linux has. One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 526 to 532 milliseconds later, in five rounds. Of that, 500 are the pause in which the server gathers changes. Server and devices ran on the same computer, so this says nothing about a real network.
 
 ## 5. What works, what doesn't, what is unproven
 
@@ -395,6 +395,7 @@ Expect 68 passes: 13 for what travels, 19 for the database, 36 for the server. O
 | A new network takes nothing from an old one | A server killed with changes in `control.db-wal`, only `control.db` deleted, then `init` |
 | A backup mixed with a later state is refused, or `restored` shows the later time | Three mixtures: with all later changes, with only the latest one, and with only the latest sixty |
 | The next server waits until the last change of the one before is finished | A change that outlasts its server |
+| Whoever stops reading what the server prints holds nobody up, for example with Ctrl-S in its terminal | Its outputs lead into a pipe that is full; it still answers, and still ends |
 | `init` can be interrupted at any moment | Killed 40 times; then there is a complete network, or `init` can be repeated |
 | The contract is enough to write a device | A device in Python that shares no code with ours: twelve of them, four admins, and `kill -9` now and then, for half a minute |
 | A device hears nothing about devices it shares no rule with | Four devices, three rules |

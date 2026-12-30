@@ -10,9 +10,10 @@ use std::{
 use meshnet_control::{
     admin::AdminToken,
     folder::{Folder, join_text},
-    server::{LONGEST_WAIT, Server},
+    server::{COMPLAINTS, LONGEST_WAIT, Server},
 };
 use meshnet_control_domain::{DeviceName, DeviceState, Prefix};
+use meshnet_telemetry::Lines;
 use tokio::net::TcpListener;
 
 const USAGE: &str = "usage:
@@ -59,12 +60,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// Nobody may be reading what we print. That is no reason to stop.
-fn say(line: &str) {
-    let _ = writeln!(io::stdout(), "{line}");
-}
-
-/// The same for what is not the result. `eprintln!` would panic.
+/// For words around the result. Nobody may be reading them, and `eprintln!` would panic then.
 fn note(line: &str) {
     let _ = writeln!(io::stderr(), "{line}");
 }
@@ -107,8 +103,18 @@ fn warn_about_permissions() {
     }
 }
 
+/// While this runs, nothing is printed directly: whoever reads it may have stopped, and the
+/// devices must not wait for that.
+fn run(path: &Path, without_encryption: bool) -> Result<(), String> {
+    let log = Lines::new(io::stdout());
+    let result = serve(path, without_encryption, &log);
+    log.flush();
+    COMPLAINTS.flush();
+    result
+}
+
 #[tokio::main]
-async fn run(path: &Path, without_encryption: bool) -> Result<(), String> {
+async fn serve(path: &Path, without_encryption: bool, log: &Lines) -> Result<(), String> {
     let folder = Folder::new(path);
     let mut store = folder.open()?;
     let overview = store
@@ -127,7 +133,7 @@ async fn run(path: &Path, without_encryption: bool) -> Result<(), String> {
         .apply_settings(&file.settings, SystemTime::now())
         .map_err(|error| error.to_string())?
     {
-        say("settings changed: every device will be told");
+        log.say("settings changed: every device will be told");
     }
 
     let stop = stop_signal().map_err(|error| format!("cannot listen for Ctrl-C: {error}"))?;
@@ -138,19 +144,19 @@ async fn run(path: &Path, without_encryption: bool) -> Result<(), String> {
     let key = store.server_key().map_err(|error| error.to_string())?;
     let version = store.version().map_err(|error| error.to_string())?;
     let server = Server::new(store, LONGEST_WAIT).map_err(|error| error.to_string())?;
-    say(&format!(
+    log.say(format!(
         "ready: network {} with {}, version {version}, on http://{address}",
         overview.name, overview.prefix
     ));
-    say(&format!("devices join with {}", join_text(address, &key)));
+    log.say(format!("devices join with {}", join_text(address, &key)));
     if !file.is_private() {
-        say("warning: no encryption. Anyone on the way can read the admin token");
+        log.say("warning: no encryption. Anyone on the way can read the admin token");
     }
     tokio::select! {
         result = server.serve(listener) => result.map_err(|error| error.to_string()),
         // No need to wait for open requests: whatever was confirmed is on the disk.
         () = stop => {
-            say("stopped");
+            log.say("stopped");
             Ok(())
         }
     }

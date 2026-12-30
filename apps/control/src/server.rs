@@ -4,8 +4,7 @@ use std::{
     collections::BTreeSet,
     error::Error,
     fmt::Display,
-    io::Write,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -18,6 +17,7 @@ use axum::{
 };
 use meshnet_control_domain::{DeviceId, ErrorAnswer, Identity, snapshot::Device};
 use meshnet_storage::{self as storage, Refusal, Store};
+use meshnet_telemetry::Lines;
 use serde::de::DeserializeOwned;
 use tokio::{
     net::TcpListener,
@@ -111,7 +111,7 @@ impl Server {
     pub(crate) fn went_back(&self, device: &Device, theirs: u64, ours: u64) -> Failure {
         let is_new = self.lock_ahead().insert(device.id);
         if is_new {
-            complain(&format!(
+            COMPLAINTS.say(format!(
                 "WARNING: {} ({}) has version {theirs} of this network, but this database is only at {ours}.\n\
                  Somebody has probably put an older backup back. Then devices that were removed since are\n\
                  members again, and the others refuse to go back. Stop the server now, and run:\n  \
@@ -140,11 +140,9 @@ impl Server {
     }
 }
 
-/// For the person who runs the server. Nobody may be reading it. `eprintln!` would panic
-/// then, and take the answer to somebody's request with it.
-fn complain(line: &str) {
-    let _ = writeln!(std::io::stderr(), "{line}");
-}
+/// For the person who runs the server. Nobody may be reading it, and no request may wait for
+/// that or fail because of it. Whoever ends the program should flush this.
+pub static COMPLAINTS: LazyLock<Lines> = LazyLock::new(|| Lines::new(std::io::stderr()));
 
 /// Any answer that is not a success. Always JSON, always with a word for programs and a
 /// sentence for people.
@@ -182,7 +180,7 @@ impl Failure {
 
     /// The cause goes to our own log. It is nobody else's business.
     fn internal(cause: &dyn Error) -> Self {
-        complain(&format!("internal error: {cause}"));
+        COMPLAINTS.say(format!("internal error: {cause}"));
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal",
