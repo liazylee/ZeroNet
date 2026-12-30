@@ -103,7 +103,7 @@ The router's note belongs to one port. If STUN used a different port from the da
 
 A WebSocket connection inside [TLS](08-relay-tls.md), like any web page, which strict networks tend to let through. TLS keeps others from listening, and proves to the device that this is its own relay. To log in, the relay sends a random number and the device signs it, together with the relay's name, with its **Ed25519** key. The public half of that key *is* the device's identity. After that, a device only says who a packet is *for*; the relay itself writes who it is *from*. It forwards only between pairs on its list. Each device has a queue of 128 packets, and when that is full new ones are thrown away, so one slow device cannot hold up the rest.
 
-The relay may be given by name, and a name may have several addresses. A device tries them all, each a quarter of a second after the one before, or at once if that one fails, and takes the first that answers. So a relay whose IPv6 address leads nowhere is still found at its IPv4 address. Finding out the addresses may take 20 seconds, because a system waits 5 for each name server that is gone.
+The relay may be given by name, and a name may have several addresses. A device tries them all, each a quarter of a second after the one before, or at once if that one fails, and takes the first that answers. So a relay whose IPv6 address leads nowhere is still found at its IPv4 address. If something answers but the login fails, for example because another program listens there, that address is tried only after all others from then on. Finding out the addresses may take 20 seconds, because a system waits 5 for each name server that is gone.
 
 A device has one connection. If it logs in again, for example because it lost its network, the older connection ends at once. The relay takes 1,000 connections at a time and hangs up on the next one, so that it does not wait in vain. For that, **the system's limit of open files must be higher than the limit of connections**. On Linux it is usually 1,024, which is enough. (`ulimit -n` shows it.) With a lower one, newcomers get no answer until others leave.
 
@@ -230,7 +230,7 @@ The tests, on Linux or Windows:
 cargo test -p meshnet-connectivity -p meshnet-relay
 ```
 
-Expect 81 passes on Linux: 21 for formats, signatures and the real socket, 33 for path logic, 12 for the relay and the whole thing together, 15 for its [TLS](08-relay-tls.md) and its program. Six of them are only for Linux, so on Windows we expect 75.
+Expect 82 passes on Linux: 22 for formats, signatures and the real socket, 33 for path logic, 12 for the relay and the whole thing together, 15 for its [TLS](08-relay-tls.md) and its program. Seven of them are only for Linux, so on Windows we expect 75.
 
 ### Two traps we fell into
 
@@ -261,7 +261,7 @@ Expect 81 passes on Linux: 21 for formats, signatures and the real socket, 33 fo
 | STUN reads the official samples (RFC 5769) and survives damaged input | Tests, Windows and Linux |
 | Relay refuses unknown devices, false identities, forbidden pairs and oversized frames; a stalled device does not delay others | Tests over local connections, Windows and Linux |
 | A device that sends and never reads costs the relay little memory (125 MB of pings, less than 40 MB), and holds one connection, not several | Tests over local connections, Linux; before the repair it cost as much memory as it sent |
-| A relay whose first address leads nowhere is reached in 0.3 s, and one whose name comes from the second name server in 5 s; before, never. A program that waits for a name server can still end at once | Linux lab; the first also by tests, Linux |
+| A relay whose first address leads nowhere is reached in 0.3 s, and one whose name comes from the second name server in 5 s; before, never. If another program answers at the first address, the relay is reached with the next attempt. A program that waits for a name server can still end at once | Linux lab; the first also by tests, Linux |
 | A full relay hangs up on newcomers at once, with Linux's usual limit of open files | Test that starts the program, Linux |
 | STUN, probes and data share one socket on Windows too | Test within one PC, no router in between |
 
