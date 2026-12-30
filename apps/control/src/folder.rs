@@ -6,6 +6,7 @@
 
 use std::{
     fs::{self, File, TryLockError},
+    io::Write,
     net::SocketAddr,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
@@ -94,7 +95,7 @@ impl Folder {
 
         let _lock = self.lock()?;
         let database = self.database();
-        if database.exists() {
+        if is_there(&database)? {
             return Err(format!(
                 "{} already exists; nothing was changed. If you do not have its admin token,\n\
                  make a new one with: meshnet-control new-admin-token",
@@ -104,9 +105,14 @@ impl Folder {
         // The settings first and the database last, each complete or not there at all. So
         // whenever we are interrupted: either there is a network, or `init` can be repeated.
         let settings = self.settings_file();
-        if !settings.exists() {
+        if !is_there(&settings)? {
             let unfinished = settings.with_extension("unfinished");
-            fs::write(&unfinished, FIRST_SETTINGS)
+            File::create(&unfinished)
+                .and_then(|mut file| {
+                    file.write_all(FIRST_SETTINGS.as_bytes())?;
+                    // Or the new name could survive a power failure, and the text not.
+                    file.sync_all()
+                })
                 .and_then(|()| fs::rename(&unfinished, &settings))
                 .map_err(|error| format!("cannot write {}: {error}", settings.display()))?;
         }
@@ -137,7 +143,7 @@ impl Folder {
 
     fn existing_database(&self) -> Result<PathBuf, String> {
         let database = self.database();
-        if database.exists() {
+        if is_there(&database)? {
             Ok(database)
         } else {
             Err(format!(
@@ -182,6 +188,12 @@ fn open_locked(database: &Path, lock: File) -> Result<LockedStore, String> {
     let store =
         Store::open(database).map_err(|error| format!("{}: {error}", database.display()))?;
     Ok(LockedStore { store, _lock: lock })
+}
+
+/// Not being allowed to look is an error, and not the same as "no".
+fn is_there(file: &Path) -> Result<bool, String> {
+    file.try_exists()
+        .map_err(|error| format!("cannot look for {}: {error}", file.display()))
 }
 
 impl ControlFile {

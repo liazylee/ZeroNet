@@ -30,23 +30,30 @@ const USAGE: &str = "usage:
 const NO_ENCRYPTION: &str = "--listen-without-encryption";
 
 fn main() -> ExitCode {
-    let arguments: Vec<_> = std::env::args().skip(1).collect();
-    let arguments: Vec<_> = arguments.iter().map(String::as_str).collect();
-    let result = match arguments[..] {
-        ["init", folder, name, prefix] => init(Path::new(folder), name, prefix),
-        ["run", folder] => run(Path::new(folder), false),
-        ["run", folder, NO_ENCRYPTION] => run(Path::new(folder), true),
-        ["new-admin-token", folder] => new_admin_token(Path::new(folder)),
-        ["restored", folder] => restored(Path::new(folder)),
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    // A folder may have any name. In the others, what is not text becomes a sign that no
+    // command, name or prefix contains, so each is refused in the usual way.
+    let folder = arguments.get(1).map_or(Path::new(""), Path::new);
+    let words: Vec<_> = arguments
+        .iter()
+        .map(|word| word.to_string_lossy())
+        .collect();
+    let words: Vec<_> = words.iter().map(AsRef::as_ref).collect();
+    let result = match words[..] {
+        ["init", _, name, prefix] => init(folder, name, prefix),
+        ["run", _] => run(folder, false),
+        ["run", _, NO_ENCRYPTION] => run(folder, true),
+        ["new-admin-token", _] => new_admin_token(folder),
+        ["restored", _] => restored(folder),
         _ => {
-            eprintln!("{USAGE}");
+            note(USAGE);
             return ExitCode::from(2);
         }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("error: {error}");
+            note(&format!("error: {error}"));
             ExitCode::FAILURE
         }
     }
@@ -57,30 +64,45 @@ fn say(line: &str) {
     let _ = writeln!(io::stdout(), "{line}");
 }
 
+/// The same for what is not the result. `eprintln!` would panic.
+fn note(line: &str) {
+    let _ = writeln!(io::stderr(), "{line}");
+}
+
 fn init(path: &Path, name: &str, prefix: &str) -> Result<(), String> {
     let name: DeviceName = name.parse().map_err(|error| format!("{name:?}: {error}"))?;
     let prefix: Prefix = prefix.parse().map_err(|error| format!("{error}"))?;
     let token = Folder::new(path).init(&name, prefix)?;
-    show(&token);
-    eprintln!(
+    note(&format!(
         "Network {name} with {prefix} created in {}. Settings are in control.toml there.",
         path.display()
-    );
+    ));
     warn_about_permissions();
-    Ok(())
+    show(&token, path)
 }
 
-/// The token alone goes to standard output, so that it can go straight to a file.
-fn show(token: &AdminToken) {
-    eprintln!("The admin token. It is shown only now, so keep it safe:");
-    say(token.expose());
+/// The token alone goes to standard output, so that it can go straight to a file. It exists
+/// nowhere else, so if it could not be written, the command has failed.
+fn show(token: &AdminToken, folder: &Path) -> Result<(), String> {
+    note("The admin token. It is shown only now, so keep it safe:");
+    let mut output = io::stdout();
+    writeln!(output, "{}", token.expose())
+        .and_then(|()| output.flush())
+        .map_err(|error| {
+            format!(
+                "the new admin token could not be written to standard output: {error}.\n\
+                 It is lost, and no other one works. Everything else is done. Get another one with:\n  \
+                 meshnet-control new-admin-token {}",
+                folder.display()
+            )
+        })
 }
 
 fn warn_about_permissions() {
     if !cfg!(unix) {
-        eprintln!(
+        note(
             "NOT PROTECTED: whoever may read this folder may read the server's secret key. Windows\n\
-             gives new files the folder's permissions, and this program does not change them."
+             gives new files the folder's permissions, and this program does not change them.",
         );
     }
 }
@@ -140,30 +162,28 @@ fn new_admin_token(path: &Path) -> Result<(), String> {
     store
         .replace_admin_token(token.hash(), SystemTime::now())
         .map_err(|error| error.to_string())?;
-    show(&token);
-    eprintln!("The old one does not work any more.");
-    Ok(())
+    note("The old admin token does not work any more.");
+    show(&token, path)
 }
 
 fn restored(path: &Path) -> Result<(), String> {
     let mut store = Folder::new(path).open()?;
+    let members = store
+        .devices(Some(DeviceState::Approved))
+        .map_err(|error| error.to_string())?;
     let token = AdminToken::generate();
     store
         .declare_restored(token.hash(), SystemTime::now())
         .map_err(|error| error.to_string())?;
-    show(&token);
-    eprintln!("No earlier one works any more, also not the one from the time of the backup.\n");
-    let members = store
-        .devices(Some(DeviceState::Approved))
-        .map_err(|error| error.to_string())?;
-    eprintln!(
+    note(
         "Devices will accept this older state. Whoever was removed after the backup was made is a\n\
-         member again. Start the server where no device can reach it, and remove those first:"
+         member again. Start the server where no device can reach it, and remove those first:",
     );
     for device in members {
-        eprintln!("  {} {}", device.id, device.name);
+        note(&format!("  {} {}", device.id, device.name));
     }
-    Ok(())
+    note("\nNo earlier admin token works any more, also not the one from the time of the backup.");
+    show(&token, path)
 }
 
 /// Completes when somebody wants us to end: Ctrl-C, or `kill` and service managers.

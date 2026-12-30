@@ -178,7 +178,7 @@ async fn hammer(
                 return;
             }
         };
-        if port % 3 == 0 {
+        if port.is_multiple_of(3) {
             let target = format!("/v1/admin/rules/{id}");
             let answer = send(&address, "DELETE", &target, &header, "").await;
             let mut confirmed = confirmed.lock().unwrap();
@@ -462,6 +462,96 @@ fn init_can_be_killed_at_any_moment() {
         Running::start(&folder.0, &[]);
     }
     println!("{complete} of {ROUNDS} were complete already");
+}
+
+/// The token is shown once, so either somebody gets it or the command has failed. Whether
+/// the words around it arrive does not matter.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_token_that_nobody_got_is_an_error() {
+    let full = || {
+        fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap()
+    };
+    let folder = TestFolder::new("full");
+    let path = folder.0.to_str().unwrap();
+    let init = ["init", path, "home", "10.77.0.0/24"];
+    for command in [&init[..], &["new-admin-token", path], &["restored", path]] {
+        for lost in [true, false] {
+            if command == init {
+                let _ = fs::remove_dir_all(&folder.0);
+            }
+            let mut program = program(command);
+            if lost {
+                program.stdout(full());
+            } else {
+                program.stderr(full());
+            }
+            let done = program.output().unwrap();
+            let (code, message) = (done.status.code(), text(&done.stderr));
+            if lost {
+                assert_eq!(code, Some(1), "{command:?}: {message}");
+                let advice = format!("meshnet-control new-admin-token {path}");
+                assert!(message.contains(&advice), "{command:?}: {message}");
+            } else {
+                assert_eq!(code, Some(0), "{command:?}");
+                assert!(text(&done.stdout).starts_with("meshnet-admin-"));
+            }
+        }
+    }
+}
+
+/// `exists()` says "no" when it could not look. `run` would then say that there is no
+/// network, and `init` would put a new one in its place. A link to itself stands for all
+/// reasons, because it stops the administrator of a computer too.
+#[test]
+#[cfg(unix)]
+fn a_file_that_cannot_be_looked_at_is_not_a_missing_one() {
+    let folder = TestFolder::new("hidden");
+    let path = folder.0.to_str().unwrap();
+    init(&folder.0);
+    for (hidden, commands) in [
+        ("control.db", &["run", "new-admin-token", "init"][..]),
+        ("control.toml", &["init"]),
+    ] {
+        let hidden = folder.0.join(hidden);
+        fs::remove_file(&hidden).unwrap();
+        std::os::unix::fs::symlink(&hidden, &hidden).unwrap();
+        for command in commands {
+            let mut arguments = vec![*command, path];
+            if *command == "init" {
+                arguments.extend(["home", "10.77.0.0/24"]);
+            }
+            let message = refusal(&arguments);
+            let expected = format!("cannot look for {}: ", hidden.display());
+            assert!(message.contains(&expected), "{command}: {message}");
+        }
+        assert!(hidden.is_symlink());
+        fs::remove_file(&hidden).unwrap();
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_folder_may_have_a_name_that_is_not_text() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    let folder = TestFolder::new("no-text");
+    let odd = OsStr::from_bytes(b"\xff");
+    let path = folder.0.join(odd);
+    let mut init = program(&["init"]);
+    let made = init.arg(&path).args(["home", "10.77.0.0/24"]).output();
+    assert!(made.unwrap().status.success());
+    assert!(path.join("control.db").exists());
+
+    // The other arguments may not. That is a mistake like any other.
+    let mut init = program(&["init", folder.0.to_str().unwrap()]);
+    let refused = init.arg(odd).arg("10.77.0.0/24").output().unwrap();
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(text(&refused.stderr).contains("a name has"));
+    let usage = program(&[]).arg(odd).output().unwrap();
+    assert_eq!(usage.status.code(), Some(2));
 }
 
 #[test]
