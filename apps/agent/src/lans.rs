@@ -1,4 +1,5 @@
-//! LANs behind gateways: the routes to those of others, and the way into our own.
+//! LANs behind gateways: the routes to those of others, and the way into our own. And
+//! whether one of this computer's networks uses the addresses of the virtual one.
 //!
 //! This has a thread of its own, because asking the system can take a while and the loop
 //! that carries packets must not wait. The loop hands over each new config *after* the
@@ -22,11 +23,12 @@ use meshnet_connectivity::Excluder;
 use meshnet_engine::{Config, DeviceId, Prefix};
 use meshnet_gateway::{Gateway, Lan, Mesh, Report, Settings, SystemNft};
 use meshnet_ipam::{Claim, NetworkId, User, conflicts};
+use meshnet_telemetry::{self as telemetry, Clash, LanState};
 use route_manager::{Route, RouteManager};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
 use crate::{
-    card,
+    card, clashes,
     local_networks::{LocalNetwork, local_networks, routes_into},
 };
 
@@ -52,7 +54,16 @@ pub trait System: Send + 'static {
 /// A running thread. Dropping this ends it too, but does not wait for it.
 pub struct Lans {
     orders: mpsc::Sender<Order>,
+    found: watch::Receiver<Found>,
     thread: JoinHandle<()>,
+}
+
+/// What the last look found, for whoever asks how things are.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Found {
+    /// `None` if the system did not say which networks this computer is in.
+    pub clashes: Option<Vec<Clash>>,
+    pub lans: Vec<telemetry::Lan>,
 }
 
 enum Order {
@@ -70,6 +81,7 @@ pub async fn start<S: System>(
 ) -> Result<Lans, String> {
     let (orders, queue) = mpsc::channel();
     let (ready, first_look) = oneshot::channel();
+    let (publish, found) = watch::channel(Found::default());
     let work = move || {
         let mut lookout = Lookout {
             system,
@@ -78,6 +90,7 @@ pub async fn start<S: System>(
             routes: BTreeSet::new(),
             excluded: BTreeSet::new(),
             said: BTreeMap::new(),
+            found: publish,
         };
         let first = lookout.look();
         if first.is_err() {
@@ -106,7 +119,11 @@ pub async fn start<S: System>(
     first_look
         .await
         .map_err(|_| "the thread for LANs ended unexpectedly")??;
-    Ok(Lans { orders, thread })
+    Ok(Lans {
+        orders,
+        found,
+        thread,
+    })
 }
 
 impl Lans {
@@ -115,6 +132,10 @@ impl Lans {
         let orders = self.orders.clone();
         // If the thread is gone, there is nothing left to tell.
         move |config| drop(orders.send(Order::Use(Box::new(config.clone()))))
+    }
+
+    pub fn found(&self) -> watch::Receiver<Found> {
+        self.found.clone()
     }
 
     /// Returns when everything on this computer is as it was, except for the routes. They go
@@ -130,6 +151,8 @@ impl Lans {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Topic {
     Networks,
+    /// With another network, named by [`Clash::place`].
+    Clash(String),
     Route(Prefix),
     Published(Prefix),
     Forwarding,
@@ -145,26 +168,34 @@ struct Lookout<S, F> {
     /// Told to the path finder, besides the virtual network.
     excluded: BTreeSet<Prefix>,
     said: BTreeMap<Topic, String>,
+    found: watch::Sender<Found>,
 }
 
 impl<S: System, F: Fn(String)> Lookout<S, F> {
     fn look(&mut self) -> Result<(), String> {
         let mut now = BTreeMap::new();
-        let publishes = !self.config.device().publishes.is_empty();
-        let others_publish = self.config.peers().iter().any(|p| !p.publishes.is_empty());
         let system = &mut self.system;
-        let seen = if publishes || others_publish || !self.routes.is_empty() {
-            let networks = system.local_networks();
-            networks.and_then(|networks| Ok((networks, system.own_routes()?)))
-        } else {
-            Ok((Vec::new(), BTreeSet::new()))
-        };
+        let networks = system.local_networks();
+        let seen = networks.and_then(|networks| Ok((networks, system.own_routes()?)));
         let result = match seen {
             Ok((networks, own_routes)) => {
-                self.look_at_routes(&networks, &own_routes, &mut now);
-                self.look_at_forwarding(&networks, &mut now)
+                let clashes = clashes::find(self.config.device().network, &networks);
+                for clash in &clashes {
+                    let advice = clash.advice();
+                    let line = format!("address clash: {clash}. What to do: {advice}");
+                    now.insert(Topic::Clash(clash.place()), line);
+                }
+                let mut lans = self.look_at_routes(&networks, &own_routes, &mut now);
+                let (own, result) = self.look_at_forwarding(&networks, &mut now);
+                lans.extend(own);
+                self.found.send_replace(Found {
+                    clashes: Some(clashes),
+                    lans,
+                });
+                result
             }
             Err(error) => {
+                self.found.send_modify(|found| found.clashes = None);
                 // Everything stays as it is until we know more.
                 now = self.said.clone();
                 let line = format!("cannot find out which networks this computer is in: {error}");
@@ -175,6 +206,11 @@ impl<S: System, F: Fn(String)> Lookout<S, F> {
         for (topic, line) in &now {
             if self.said.get(topic) != Some(line) {
                 (self.say)(line.clone());
+            }
+        }
+        for topic in self.said.keys().filter(|topic| !now.contains_key(topic)) {
+            if let Topic::Clash(place) = topic {
+                (self.say)(format!("address clash with {place} is over"));
             }
         }
         self.said = now;
@@ -192,9 +228,15 @@ impl<S: System, F: Fn(String)> Lookout<S, F> {
         networks: &[LocalNetwork],
         own_routes: &BTreeSet<Prefix>,
         now: &mut BTreeMap<Topic, String>,
-    ) {
+    ) -> Vec<telemetry::Lan> {
         let me = self.config.device().id;
         let mut wanted = BTreeMap::new();
+        let mut lans = Vec::new();
+        let lan = |prefix: Prefix, gateway: &str, state| telemetry::Lan {
+            network: prefix.to_string().into(),
+            gateway: Some(gateway.into()),
+            state,
+        };
         for peer in self.config.peers() {
             for &prefix in &peer.publishes {
                 match clash(prefix, peer.id, me, networks) {
@@ -207,6 +249,8 @@ impl<S: System, F: Fn(String)> Lookout<S, F> {
                             peer.name
                         );
                         now.insert(Topic::Route(prefix), line);
+                        let behind = own.to_string().into();
+                        lans.push(lan(prefix, &peer.name, LanState::Hidden { behind }));
                     }
                 }
             }
@@ -241,7 +285,7 @@ impl<S: System, F: Fn(String)> Lookout<S, F> {
             } else {
                 system.add_route(prefix)
             };
-            let line = match result {
+            let (line, state) = match result {
                 Ok(()) => {
                     self.routes.insert(prefix);
                     if deleted.contains(&prefix) {
@@ -249,32 +293,67 @@ impl<S: System, F: Fn(String)> Lookout<S, F> {
                             "{prefix}: another program had deleted the route. It is back"
                         ));
                     }
-                    format!("{prefix}: the way there is through {gateway}")
+                    let line = format!("{prefix}: the way there is through {gateway}");
+                    (line, LanState::Open)
                 }
-                Err(error) => format!("{prefix}: cannot add the route: {error}"),
+                Err(error) => {
+                    let why = format!("cannot add the route: {error}");
+                    let line = format!("{prefix}: {why}");
+                    (line, LanState::Failed { why: why.into() })
+                }
             };
             now.insert(Topic::Route(prefix), line);
+            lans.push(lan(prefix, gateway, state));
         }
+        lans
     }
 
     fn look_at_forwarding(
         &mut self,
         networks: &[LocalNetwork],
         now: &mut BTreeMap<Topic, String>,
-    ) -> Result<(), String> {
+    ) -> (Vec<telemetry::Lan>, Result<(), String>) {
         let mut lans = Vec::new();
+        let mut own = Vec::new();
         for (prefix, way) in ways(&self.config, networks) {
-            let line = match way {
+            let (line, state) = match way {
                 Ok(way) => {
                     let cards: Vec<_> = way.iter().map(|lan| lan.card.to_string()).collect();
                     lans.extend(way);
-                    format!("{prefix}: published, on the card {}", cards.join(" and "))
+                    let cards = cards.join(" and ");
+                    let line = format!("{prefix}: published, on the card {cards}");
+                    (line, LanState::Open)
                 }
-                Err(why) => format!("{prefix}: NOT published: {why}"),
+                Err(why) => {
+                    let line = format!("{prefix}: NOT published: {why}");
+                    (line, LanState::Failed { why: why.into() })
+                }
             };
             now.insert(Topic::Published(prefix), line);
+            own.push(telemetry::Lan {
+                network: prefix.to_string().into(),
+                gateway: None,
+                state,
+            });
         }
-        let report = match self.system.forward(&lans) {
+        let result = self.forward(&lans, now);
+        // Whatever stops forwarding stops it for all of them.
+        if let Ok(Some(why)) | Err(why) = &result {
+            for lan in own.iter_mut().filter(|lan| lan.state == LanState::Open) {
+                let why = why.as_str().into();
+                lan.state = LanState::Failed { why };
+            }
+        }
+        (own, result.map(drop))
+    }
+
+    /// Returns why nothing gets through although we do forward, if that is so.
+    fn forward(
+        &mut self,
+        lans: &[Lan],
+        now: &mut BTreeMap<Topic, String>,
+    ) -> Result<Option<String>, String> {
+        let report = match self.system.forward(lans) {
             Ok(report) => report,
             Err(error) => {
                 let line = format!("cannot forward into the published networks: {error}");
@@ -286,16 +365,23 @@ impl<S: System, F: Fn(String)> Lookout<S, F> {
             (self.say)("another program had removed the forwarding rules. They are back".into());
         }
         let mesh = card::NAME.parse().expect("an ordinary name");
+        let mut blocked = None;
         let line = match report.blockers {
             Ok(blockers) if blockers.is_empty() => {
                 if !lans.is_empty() && self.said.contains_key(&Topic::OtherFirewalls) {
                     (self.say)("no other firewall stops what we forward any more".into());
                 }
-                return Ok(());
+                return Ok(None);
             }
             Ok(blockers) => {
+                let names: Vec<_> = blockers.iter().map(ToString::to_string).collect();
+                blocked = Some(format!(
+                    "{} drops everything we forward. The agent's log has the commands that let \
+                     it through",
+                    names.join(" and ")
+                ));
                 let describe = |blocker: &meshnet_gateway::Blocker| {
-                    let commands = blocker.fix(&mesh, &lans).join("\n    ");
+                    let commands = blocker.fix(&mesh, lans).join("\n    ");
                     format!(
                         "{blocker} drops everything we forward. To let it through, run as root:\n    {commands}"
                     )
@@ -306,7 +392,7 @@ impl<S: System, F: Fn(String)> Lookout<S, F> {
             Err(error) => format!("cannot tell whether other firewalls block us: {error}"),
         };
         now.insert(Topic::OtherFirewalls, line);
-        Ok(())
+        Ok(blocked)
     }
 }
 
@@ -452,12 +538,11 @@ impl System for ThisComputer {
 
 fn route(to: Prefix) -> Route {
     let net = to.net();
+    let route = Route::new(net.network().into(), net.prefix_len()).with_if_name(card::NAME.into());
     // If this computer joins a network with the same addresses, the system prefers the one
     // with the lower number at once, and we take ours away at the next look.
-    const LAST_CHOICE: u32 = 5000;
-    let route = Route::new(net.network().into(), net.prefix_len()).with_if_name(card::NAME.into());
     #[cfg(any(target_os = "linux", windows))]
-    let route = route.with_metric(LAST_CHOICE);
+    let route = route.with_metric(5000);
     route
 }
 

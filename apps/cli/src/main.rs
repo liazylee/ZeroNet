@@ -9,12 +9,9 @@ use std::{
     ffi::OsString,
     io::{self, Write},
     process::ExitCode,
-    time::Duration,
 };
 
-use diagnose::Reach;
-use meshnet_telemetry::{FetchError, Location, RelayState, Status, fetch, printable_json};
-use tokio::{net::TcpStream, time::timeout};
+use meshnet_telemetry::{FetchError, Location, Status, fetch, printable_json};
 
 const USAGE: &str = "usage:
   meshnet status      what the agent on this computer is doing
@@ -35,8 +32,6 @@ mod exit {
     pub const NOT_RUNNING: u8 = 3;
 }
 
-const RELAY_PATIENCE: Duration = Duration::from_secs(3);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
     Status,
@@ -51,7 +46,8 @@ struct Request {
     place: Location,
 }
 
-fn main() -> ExitCode {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     if arguments
         .iter()
@@ -60,27 +56,13 @@ fn main() -> ExitCode {
         print(USAGE);
         return exit::GOOD.into();
     }
-    let request = match parse(arguments) {
-        Ok(request) => request,
+    match parse(arguments) {
+        Ok(request) => run(&request).await.into(),
         Err(mistake) => {
             eprintln!("error: {mistake}\n\n{USAGE}");
-            return exit::USAGE.into();
+            exit::USAGE.into()
         }
-    };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build();
-    let runtime = match runtime {
-        Ok(runtime) => runtime,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return exit::PROBLEM.into();
-        }
-    };
-    let code = runtime.block_on(run(&request));
-    // Looking up a name can hang for much longer than we want to wait for it.
-    runtime.shutdown_background();
-    code.into()
+    }
 }
 
 fn parse(arguments: Vec<OsString>) -> Result<Request, String> {
@@ -119,9 +101,9 @@ async fn run(request: &Request) -> u8 {
             if request.command == Command::Diagnose && !request.json {
                 print(&diagnose::report(&[diagnose::not_running(&request.place)]));
             } else {
+                let place = &request.place;
                 eprintln!(
-                    "the agent is not running (nobody answers at {})",
-                    request.place
+                    "the agent is not running (nobody answers at {place}). What to do: meshnet diagnose"
                 );
             }
             return exit::NOT_RUNNING;
@@ -139,7 +121,7 @@ async fn run(request: &Request) -> u8 {
         }
     };
     let findings = match request.command {
-        Command::Diagnose => diagnose::findings(&status, reach_relay(&status).await),
+        Command::Diagnose => diagnose::findings(&status),
         _ => Vec::new(),
     };
     match request.command {
@@ -153,19 +135,6 @@ async fn run(request: &Request) -> u8 {
     } else {
         exit::GOOD
     }
-}
-
-/// If the agent has no connection to the relay, finds out whether anything answers there.
-async fn reach_relay(status: &Status) -> Option<Reach> {
-    let relay = status.relay.as_ref()?;
-    if !matches!(relay.state, RelayState::NotConnected { .. }) {
-        return None;
-    }
-    let connect = TcpStream::connect(relay.address.to_string());
-    Some(match timeout(RELAY_PATIENCE, connect).await {
-        Ok(Ok(_)) => Reach::Answers,
-        Ok(Err(_)) | Err(_) => Reach::Silent,
-    })
 }
 
 /// Unlike `println!`, does not mind if the reader has gone, as in `meshnet peers | head -1`.

@@ -17,6 +17,7 @@ use meshnet_agent::{
     agent::{Failure, Parts, run},
     card::Card,
     config_file::{Reload, watch},
+    lans::Found,
     report::Totals,
     status::{Publisher, Sources},
 };
@@ -107,12 +108,12 @@ impl Ready {
             incoming,
         });
         let card_in_use = Arc::downgrade(&card);
-        let (clashes, clash_receiver) = latest::channel(None);
+        let (networks, found) = latest::channel(Found::default());
         let (publisher, status) = Publisher::new(Sources {
             started: Instant::now(),
             listening: address,
             public_address: endpoint.public_address(),
-            clashes: clash_receiver,
+            networks: found,
         });
         let parts = Parts {
             card,
@@ -137,7 +138,7 @@ impl Ready {
             stop,
             task,
             card_in_use,
-            clashes,
+            networks,
             status,
         }
     }
@@ -155,7 +156,7 @@ struct Running {
     stop: oneshot::Sender<()>,
     task: JoinHandle<(Totals, Result<(), Failure>)>,
     card_in_use: Weak<FakeCard>,
-    clashes: latest::Sender<Option<Vec<Clash>>>,
+    networks: latest::Sender<Found>,
     status: latest::Receiver<Option<Document>>,
 }
 
@@ -510,7 +511,10 @@ async fn the_status_says_what_the_agent_does() {
         interface: None,
         overlap: Overlap::Same,
     };
-    a.clashes.send_replace(Some(vec![clash.clone()]));
+    a.networks.send_replace(Found {
+        clashes: Some(vec![clash.clone()]),
+        lans: Vec::new(),
+    });
     a.reloads.send(Err("secret detail".into())).await.unwrap();
     let status = a.status(|status| status.agent.config_refused).await;
     assert_eq!(status.clashes, Some(vec![clash]));

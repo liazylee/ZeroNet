@@ -1,6 +1,8 @@
 //! What the facts in the document mean: what was looked at, what was seen, what to do.
 
-use meshnet_telemetry::{Location, Path, Peer, Relay, RelayState, Session, Status};
+use meshnet_telemetry::{
+    Lan, LanState, Location, Path, Peer, Relay, RelayProblemKind, RelayState, Session, Status,
+};
 
 use crate::view::duration;
 
@@ -25,13 +27,6 @@ pub struct Finding {
     pub seen: String,
     /// What to do.
     pub advice: Option<String>,
-}
-
-/// Whether anything answers at the relay's address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Reach {
-    Answers,
-    Silent,
 }
 
 fn good(about: impl ToString, seen: impl Into<String>) -> Finding {
@@ -62,8 +57,12 @@ pub fn not_running(place: &Location) -> Finding {
     let seen = format!("not running: nobody answers at {place}");
     let start = if cfg!(windows) {
         "start it in a terminal opened with \"Run as administrator\": meshnet-agent run <config>"
-    } else {
+    } else if cfg!(target_os = "linux") {
         "start it: sudo meshnet-agent run <config>"
+    } else {
+        let advice = "nothing: the agent does not run on this operating system yet, only on \
+                      Linux and Windows";
+        return problem("agent", seen, advice);
     };
     let advice = format!(
         "{start}. If it runs already, its log says why it does not answer, or it was started \
@@ -72,17 +71,17 @@ pub fn not_running(place: &Location) -> Finding {
     problem("agent", seen, &advice)
 }
 
-/// `reach` helps to explain a missing connection to the relay.
-pub fn findings(status: &Status, reach: Option<Reach>) -> Vec<Finding> {
+pub fn findings(status: &Status) -> Vec<Finding> {
     let mut all = agent(status);
     all.extend(addresses(status));
-    all.push(relay(status.relay.as_ref(), reach));
+    all.push(relay(status.relay.as_ref()));
     all.extend(stun(status));
     if status.peers.is_empty() {
         let advice = "add a [[peers]] entry to the config for each other device";
         all.push(note("peers", "there are none in the config", advice));
     }
     all.extend(status.peers.iter().map(|one| peer(one, status)));
+    all.extend(status.lans.iter().map(lan));
     all.extend(rules(status));
     all.extend(losses(status));
     all
@@ -131,7 +130,7 @@ fn addresses(status: &Status) -> Vec<Finding> {
     }
 }
 
-fn relay(relay: Option<&Relay>, reach: Option<Reach>) -> Finding {
+fn relay(relay: Option<&Relay>) -> Finding {
     let about = "relay";
     let Some(relay) = relay else {
         return note(
@@ -141,9 +140,9 @@ fn relay(relay: Option<&Relay>, reach: Option<Reach>) -> Finding {
         );
     };
     let address = &relay.address;
-    match relay.state {
+    match &relay.state {
         RelayState::Connected { for_seconds } => {
-            let time = duration(for_seconds);
+            let time = duration(*for_seconds);
             good(about, format!("connected to {address} for {time}"))
         }
         RelayState::Unknown => note(
@@ -151,29 +150,49 @@ fn relay(relay: Option<&Relay>, reach: Option<Reach>) -> Finding {
             "not known whether it is connected, because there are no peers",
             "add a peer",
         ),
-        RelayState::NotConnected { for_seconds } if for_seconds < STARTING => note(
+        RelayState::NotConnected { for_seconds, .. } if *for_seconds < STARTING => note(
             about,
             format!("not connected to {address} yet"),
             "wait a few seconds and ask again",
         ),
-        RelayState::NotConnected { for_seconds } => {
-            let time = duration(for_seconds);
+        RelayState::NotConnected {
+            for_seconds,
+            problem: why,
+        } => {
+            let time = duration(*for_seconds);
             let seen = format!("not connected to {address} for {time}");
-            match reach {
-                Some(Reach::Answers) => problem(
-                    about,
-                    format!("{seen}, although something answers there"),
-                    "compare the relay settings in this device's config with those of the \
-                     relay, and check that the relay allows this device's path_id",
-                ),
-                Some(Reach::Silent) => problem(
-                    about,
-                    format!("{seen}, and nothing answers there"),
-                    "check that this computer has internet, that the relay is running, and \
-                     that the relay's firewall lets this TCP port in",
-                ),
-                None => problem(about, seen, "check the relay and its firewall"),
+            match why {
+                Some(why) => problem(about, format!("{seen}: {}", why.text), advice(why.kind)),
+                None => problem(about, seen, "the agent's log may say more"),
             }
+        }
+    }
+}
+
+/// The agent's words say what happened. These say where to look.
+fn advice(kind: RelayProblemKind) -> &'static str {
+    match kind {
+        RelayProblemKind::Unreachable => {
+            "check that this computer has internet, that the relay is running, and that the \
+             relay's firewall lets this TCP port in"
+        }
+        RelayProblemKind::Silent => {
+            "check the address and the port in the config, and that the relay is not overloaded"
+        }
+        RelayProblemKind::NotProven => {
+            "ask whoever runs the relay whether its certificate has changed. If it has not, \
+             somebody on the way pretends to be the relay, and it is right not to connect"
+        }
+        RelayProblemKind::TlsFailed => {
+            "compare `tls` in this device's config with how the relay was started: --tls or \
+             --no-tls"
+        }
+        RelayProblemKind::NotARelay => {
+            "check the address and the port in the config: another program answers there"
+        }
+        RelayProblemKind::LoginRefused => {
+            "compare the relay's --name with `name` in this device's config, and its --allow \
+             with this device's path_id"
         }
     }
 }
@@ -237,7 +256,7 @@ fn peer(peer: &Peer, status: &Status) -> Finding {
                 "answers, but there has been no encrypted session for {}",
                 duration(for_seconds)
             ),
-            "check that the clocks of both computers are right, then restart both agents",
+            "this should not last. Restart the agent on both devices",
         ),
         (Some(path), Session::Ready { .. }) => {
             let time = peer.round_trip_ms.unwrap_or_default();
@@ -252,6 +271,28 @@ fn peer(peer: &Peer, status: &Status) -> Finding {
                 },
             )
         }
+    }
+}
+
+fn lan(lan: &Lan) -> Finding {
+    match (&lan.state, &lan.gateway) {
+        (LanState::Open, _) => good(&lan.network, lan.to_string()),
+        (LanState::Hidden { .. }, _) => note(
+            &lan.network,
+            lan.to_string(),
+            "nothing, if this computer is at that site itself. Otherwise two places use the same \
+             addresses. Leave this one, or change the addresses of one of them",
+        ),
+        (LanState::Failed { .. }, Some(_)) => problem(
+            &lan.network,
+            lan.to_string(),
+            "restart the agent. Until then the machines there cannot be reached",
+        ),
+        (LanState::Failed { .. }, None) => problem(
+            &lan.network,
+            lan.to_string(),
+            "repair this here, at the gateway. Until then nobody reaches the machines there",
+        ),
     }
 }
 
@@ -289,45 +330,44 @@ fn rules(status: &Status) -> Vec<Finding> {
 
 fn losses(status: &Status) -> Vec<Finding> {
     let dropped = &status.packets.dropped;
-    let network = &status.device.network;
     let kinds = [
         (
             dropped.no_path,
-            "lost, because there was no path or it was full".into(),
+            "lost, because there was no path or it was full",
             "nothing, if a path has just changed. If the number keeps growing, look at the peers \
              and the relay",
         ),
         (
             dropped.sending_too_fast + dropped.arriving_too_fast,
-            "dropped, because they came faster than this computer could handle".into(),
+            "dropped, because they came faster than this computer could handle",
             "nothing: programs notice and slow down. If transfers are too slow, give this \
              computer less to do",
         ),
         (
             dropped.card_refused,
-            "not accepted by this computer's network system".into(),
+            "not accepted by this computer's network system",
             "restart the agent if nothing arrives any more",
         ),
         (
             dropped.unknown_address,
-            format!("sent to an address in {network} that no device has"),
+            "sent to an address that no device has or publishes",
             "nothing, if all works: systems send a few unasked. Otherwise compare the address \
-             with those in meshnet peers",
+             with those in meshnet peers and meshnet status",
         ),
         (
             dropped.not_for_this_device,
-            "arrived, but for another address than ours".into(),
-            "check which address the configs of the peers give this device",
+            "arrived, but for an address that this device neither has nor publishes",
+            "check which address and which networks the configs of the peers give this device",
         ),
         (
             dropped.not_decryptable,
-            "arrived, but could not be decrypted".into(),
-            "nothing: a few are normal after a restart, and all are thrown away. If there are \
-             many, a config somewhere has an old key, or somebody sends rubbish",
+            "arrived, but could not be decrypted",
+            "nothing: a few are normal after a restart or a changed clock, and all are thrown \
+             away. If there are many, a config somewhere has an old key, or somebody sends rubbish",
         ),
         (
             dropped.unreadable,
-            "thrown away, because they were not proper IPv4 packets".into(),
+            "thrown away, because they were not proper IPv4 packets",
             "nothing, unless a program does not work",
         ),
         // Not IPv6: every system tries it, and it means nothing.
@@ -384,7 +424,7 @@ pub fn report(findings: &[Finding]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use meshnet_telemetry::{Clash, Overlap};
+    use meshnet_telemetry::{Clash, Overlap, RelayProblem};
 
     use super::*;
 
@@ -396,11 +436,11 @@ mod tests {
     }
 
     /// Changes something and returns what is no longer good, as "LEVEL about: seen, advice".
-    fn after(change: impl FnOnce(&mut Status), reach: Option<Reach>) -> Vec<String> {
+    fn after(change: impl FnOnce(&mut Status)) -> Vec<String> {
         let mut status = healthy();
         status.packets = Default::default();
         change(&mut status);
-        findings(&status, reach)
+        findings(&status)
             .into_iter()
             .filter(|finding| finding.level != Level::Good)
             .map(|f| {
@@ -424,25 +464,25 @@ mod tests {
 
     #[test]
     fn a_healthy_device_gets_no_advice() {
-        assert_eq!(after(|_| {}, None), [""; 0]);
+        assert_eq!(after(|_| {}), [""; 0]);
         let direct = Path::Direct {
             address: "192.0.2.1:1".parse().unwrap(),
         };
-        assert_eq!(after(|s| s.peers[0].path = Some(direct), None), [""; 0]);
+        assert_eq!(after(|s| s.peers[0].path = Some(direct)), [""; 0]);
         // Every system sends IPv6 into a new card.
-        assert_eq!(after(|s| s.packets.dropped.ipv6 = 9, None), [""; 0]);
+        assert_eq!(after(|s| s.packets.dropped.ipv6 = 9), [""; 0]);
     }
 
     #[test]
     fn a_peer_without_a_sign_of_life_is_a_problem() {
-        let gone = after(|s| s.peers[0].last_answer_seconds = Some(20), None);
+        let gone = after(|s| s.peers[0].last_answer_seconds = Some(20));
         expect(
             &gone,
             "Problem server: last answered 20 s ago",
             "at that computer",
         );
         assert_eq!(
-            after(|s| s.peers[0].last_answer_seconds = Some(19), None),
+            after(|s| s.peers[0].last_answer_seconds = Some(19)),
             [""; 0]
         );
 
@@ -454,12 +494,12 @@ mod tests {
             }
         };
         expect(
-            &after(never(3), None),
+            &after(never(3)),
             "Note server: has not answered yet",
             "wait",
         );
         expect(
-            &after(never(60), None),
+            &after(never(60)),
             "Problem server: has never answered",
             "tunnel_key and path_id",
         );
@@ -472,45 +512,94 @@ mod tests {
                 status.peers[0].session = Session::Missing { for_seconds };
             }
         };
-        expect(&after(without(70), None), "Note server: answers", "wait");
+        expect(&after(without(70)), "Note server: answers", "wait");
         expect(
-            &after(without(80), None),
+            &after(without(80)),
             "Problem server: answers, but there has been no encrypted session for 1 min 20 s",
-            "clocks",
+            "on both devices",
         );
     }
 
     #[test]
-    fn a_missing_relay_is_explained_by_what_answers_there() {
-        let down = |for_seconds| {
+    fn a_missing_relay_is_explained_by_what_the_agent_ran_into() {
+        let down = |for_seconds, kind: Option<RelayProblemKind>| {
             move |status: &mut Status| {
+                let problem = kind.map(|kind| RelayProblem {
+                    kind,
+                    text: "words of the agent".into(),
+                });
                 let relay = status.relay.as_mut().unwrap();
-                relay.state = RelayState::NotConnected { for_seconds };
+                relay.state = RelayState::NotConnected {
+                    for_seconds,
+                    problem,
+                };
             }
         };
-        expect(&after(down(5), None), "Note relay: not connected", "wait");
         expect(
-            &after(down(60), Some(Reach::Answers)),
-            "Problem relay: not connected to 10.1.0.1:8080 for 1 min 0 s, although something",
-            "path_id",
+            &after(down(5, None)),
+            "Note relay: not connected",
+            "wait a few",
         );
         expect(
-            &after(down(60), Some(Reach::Silent)),
+            &after(down(60, None)),
             "Problem relay: not connected",
-            "firewall",
+            "log",
         );
+        for (kind, advice) in [
+            (RelayProblemKind::Unreachable, "firewall"),
+            (RelayProblemKind::Silent, "the port"),
+            (RelayProblemKind::NotProven, "pretends to be the relay"),
+            (RelayProblemKind::TlsFailed, "--no-tls"),
+            (RelayProblemKind::NotARelay, "another program"),
+            (RelayProblemKind::LoginRefused, "--allow"),
+        ] {
+            let seen = "Problem relay: not connected to 10.1.0.1:8080 for 1 min 0 s: words of the";
+            expect(&after(down(60, Some(kind))), seen, advice);
+        }
         // Then the peer cannot help it.
-        let both = |status: &mut Status| {
-            down(60)(status);
+        let found = after(|status| {
+            down(60, None)(status);
             status.peers[0].last_answer_seconds = Some(60);
-        };
-        let found = after(both, Some(Reach::Silent));
+        });
         assert_eq!(found.len(), 2);
         assert!(found[1].contains("the relay comes first"), "{found:#?}");
         expect(
-            &after(|s| s.relay = None, None),
+            &after(|s| s.relay = None),
             "Note relay: none",
             "nothing, if",
+        );
+    }
+
+    #[test]
+    fn a_network_behind_a_gateway_is_open_hidden_or_broken() {
+        let lan = |gateway: Option<&str>, state: LanState| {
+            let gateway = gateway.map(Into::into);
+            move |status: &mut Status| {
+                status.lans = vec![Lan {
+                    network: "192.168.1.0/24".into(),
+                    gateway,
+                    state,
+                }];
+            }
+        };
+        let failed = || LanState::Failed { why: "no".into() };
+        assert_eq!(after(lan(None, LanState::Open)), [""; 0]);
+        assert_eq!(after(lan(Some("factory"), LanState::Open)), [""; 0]);
+        let behind = "192.168.0.0/16".into();
+        expect(
+            &after(lan(Some("factory"), LanState::Hidden { behind })),
+            "Note 192.168.1.0/24: not reached through factory, because this computer is itself in 192.168.0.0/16",
+            "two places use the same",
+        );
+        expect(
+            &after(lan(Some("factory"), failed())),
+            "Problem 192.168.1.0/24: NOT reached through factory: no",
+            "restart",
+        );
+        expect(
+            &after(lan(None, failed())),
+            "Problem 192.168.1.0/24: NOT published by this device: no",
+            "at the gateway",
         );
     }
 
@@ -531,11 +620,11 @@ mod tests {
             (Overlap::InsideOurs, "Problem"),
             (Overlap::AroundOurs, "Note"),
         ] {
-            let found = after(clash(overlap), None);
+            let found = after(clash(overlap));
             expect(&found, &format!("{level} {start}"), "choose a");
         }
         expect(
-            &after(|s| s.clashes = None, None),
+            &after(|s| s.clashes = None),
             "Note addresses: not known",
             "log",
         );
@@ -544,13 +633,13 @@ mod tests {
     /// The rules did their work, and lost packets are normal. Neither is a problem by itself.
     #[test]
     fn counters_are_explained_but_are_no_problem() {
-        let incoming = after(|s| s.packets.incoming.refused = 1, None);
+        let incoming = after(|s| s.packets.incoming.refused = 1);
         expect(
             &incoming,
             "Note rules: 1 packet from peers",
             "config of this device",
         );
-        let outgoing = after(|s| s.packets.outgoing.refused = 2, None);
+        let outgoing = after(|s| s.packets.outgoing.refused = 2);
         expect(&outgoing, "Note rules: 2 packets to peers", "both devices");
         let all = |status: &mut Status| {
             let dropped = &mut status.packets.dropped;
@@ -563,7 +652,7 @@ mod tests {
             dropped.not_decryptable = 7;
             dropped.unreadable = 8;
         };
-        let found = after(all, None);
+        let found = after(all);
         for (count, line) in [1, 5, 4, 5, 6, 7, 8].into_iter().zip(&found) {
             assert!(
                 line.starts_with(&format!("Note packets: {count} packet")),
@@ -575,9 +664,9 @@ mod tests {
 
     #[test]
     fn a_refused_config_and_another_release_are_mentioned() {
-        let refused = after(|s| s.agent.config_refused = true, None);
+        let refused = after(|s| s.agent.config_refused = true);
         expect(&refused, "Problem config", "meshnet-agent check");
-        let old = after(|s| s.agent.release = "0.0.9".into(), None);
+        let old = after(|s| s.agent.release = "0.0.9".into());
         expect(&old, "Note release: the agent is release 0.0.9", "restart");
     }
 
@@ -586,7 +675,7 @@ mod tests {
         let mut status = healthy();
         status.agent.config_refused = true;
         status.peers[0].last_answer_seconds = Some(90);
-        let report = report(&findings(&status, None));
+        let report = report(&findings(&status));
         assert!(report.ends_with("\n\n2 problems found"), "{report}");
         assert!(report.contains("\nPROBLEM  server     last answered 1 min 30 s ago\n"));
     }

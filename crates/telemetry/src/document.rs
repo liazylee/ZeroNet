@@ -26,6 +26,8 @@ pub struct Status {
     pub relay: Option<Relay>,
     /// In the order of the config file.
     pub peers: Vec<Peer>,
+    /// Networks behind gateways, this device among them.
+    pub lans: Vec<Lan>,
     pub packets: Packets,
     /// `None` if this computer's routing table could not be read.
     pub clashes: Option<Vec<Clash>>,
@@ -99,7 +101,7 @@ pub struct Relay {
     pub state: RelayState,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum RelayState {
     Connected {
@@ -107,9 +109,34 @@ pub enum RelayState {
     },
     NotConnected {
         for_seconds: u64,
+        /// What the last attempt ran into. `None` before the first one has failed.
+        problem: Option<RelayProblem>,
     },
     /// The agent only finds out while it has a peer.
     Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayProblem {
+    pub kind: RelayProblemKind,
+    /// The same in more detail, for people. The words may change. It never contains the
+    /// fingerprint that was shown: in an attack that is the attacker's, and people would
+    /// copy it into their config.
+    pub text: Text,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayProblemKind {
+    Unreachable,
+    /// Something accepted the connection, but did not answer in time.
+    Silent,
+    /// Whoever answers cannot prove to be the relay that the config names.
+    NotProven,
+    /// TLS did not come about for another reason.
+    TlsFailed,
+    NotARelay,
+    LoginRefused,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -154,6 +181,48 @@ pub enum Session {
     },
 }
 
+/// A network that a gateway publishes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lan {
+    pub network: Text,
+    /// The name of the peer that leads there. `None` if this device does.
+    pub gateway: Option<Text>,
+    #[serde(flatten)]
+    pub state: LanState,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LanState {
+    /// The way there is in place. Who may use it is for the rules to say.
+    Open,
+    /// This computer is itself in the network `behind`, which goes first. Only for a peer's.
+    Hidden { behind: Text },
+    /// Why there is no way, in words that may change.
+    Failed { why: Text },
+}
+
+impl fmt::Display for Lan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Some(gateway) = &self.gateway else {
+            return match &self.state {
+                LanState::Open => f.write_str("published by this device"),
+                LanState::Hidden { behind: why } | LanState::Failed { why } => {
+                    write!(f, "NOT published by this device: {why}")
+                }
+            };
+        };
+        match &self.state {
+            LanState::Open => write!(f, "reached through {gateway}"),
+            LanState::Hidden { behind } => write!(
+                f,
+                "not reached through {gateway}, because this computer is itself in {behind}"
+            ),
+            LanState::Failed { why } => write!(f, "NOT reached through {gateway}: {why}"),
+        }
+    }
+}
+
 /// Packets inside the tunnel, without what encryption adds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Traffic {
@@ -186,9 +255,9 @@ pub struct Dropped {
     /// Packets arrived faster than this computer could take them.
     pub arriving_too_fast: u64,
     pub card_refused: u64,
-    /// A program here sent to a virtual address that no device has.
+    /// A program here sent to an address that no device has or publishes.
     pub unknown_address: u64,
-    /// A peer sent something that is not addressed to this device.
+    /// A peer sent something for an address that this device neither has nor publishes.
     pub not_for_this_device: u64,
     pub not_decryptable: u64,
     /// Not a well-formed IPv4 packet.
@@ -219,6 +288,14 @@ pub enum Overlap {
 }
 
 impl Clash {
+    /// Which other network this is about.
+    pub fn place(&self) -> String {
+        match &self.interface {
+            Some(interface) => format!("{} on card {interface}", self.network),
+            None => format!("{} on several cards", self.network),
+        }
+    }
+
     /// Whether MeshNet itself suffers.
     pub fn harms_us(&self) -> bool {
         self.overlap != Overlap::AroundOurs
@@ -241,12 +318,7 @@ impl Clash {
 /// What was seen, and what it means.
 impl fmt::Display for Clash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self { network, .. } = self;
-        write!(f, "{network}")?;
-        match &self.interface {
-            Some(interface) => write!(f, " on card {interface}")?,
-            None => write!(f, " on several cards")?,
-        }
+        f.write_str(&self.place())?;
         f.write_str(match self.overlap {
             Overlap::Same => {
                 " has the same addresses as the virtual network. Only one of the two can be reached"

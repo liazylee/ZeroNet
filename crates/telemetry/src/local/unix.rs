@@ -12,8 +12,12 @@ use tokio::net::{UnixListener, UnixStream};
 
 use super::{BindError, Location};
 
-/// `/run` belongs to root and is empty after every start of the computer.
-pub const USUAL_PLACE: &str = "/run/meshnet/agent.sock";
+/// This folder belongs to root and is empty after every start of the computer.
+pub const USUAL_PLACE: &str = if cfg!(target_os = "macos") {
+    "/var/run/meshnet/agent.sock"
+} else {
+    "/run/meshnet/agent.sock"
+};
 
 /// What the system's address structure can hold, without the zero at the end.
 const LONGEST_PATH: usize = if cfg!(target_os = "linux") { 107 } else { 103 };

@@ -35,6 +35,9 @@ pub fn status(status: &Status) -> String {
         },
     );
     line("peers", peer_summary(&status.peers));
+    for lan in &status.lans {
+        line("network", format!("{} {lan}", lan.network));
+    }
     for (about, direction) in [("out", &packets.outgoing), ("in", &packets.incoming)] {
         line(
             about,
@@ -44,7 +47,7 @@ pub fn status(status: &Status) -> String {
             ),
         );
     }
-    let problems = diagnose::problems(&diagnose::findings(status, None));
+    let problems = diagnose::problems(&diagnose::findings(status));
     if problems > 0 {
         lines.push(String::new());
         lines.push(format!(
@@ -60,12 +63,22 @@ fn relay(status: &Status) -> String {
         return "none configured".into();
     };
     let address = &relay.address;
-    match relay.state {
+    match &relay.state {
         RelayState::Connected { for_seconds } => {
-            format!("connected to {address} for {}", duration(for_seconds))
+            format!("connected to {address} for {}", duration(*for_seconds))
         }
-        RelayState::NotConnected { for_seconds } => {
-            format!("NOT connected to {address} for {}", duration(for_seconds))
+        RelayState::NotConnected {
+            for_seconds,
+            problem,
+        } => {
+            let time = duration(*for_seconds);
+            let why = problem
+                .as_ref()
+                .map(|problem| format!(": {}", problem.text));
+            format!(
+                "NOT connected to {address} for {time}{}",
+                why.unwrap_or_default()
+            )
         }
         RelayState::Unknown => format!("{address}; not known whether connected, without peers"),
     }

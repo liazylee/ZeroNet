@@ -7,7 +7,7 @@
 #
 # Every question is asked by the user "nobody", who has no rights at all.
 #
-# usage: demo.sh         three situations side by side (about a minute)
+# usage: demo.sh         four situations side by side (about a minute)
 #        demo.sh idle    five minutes in which nobody sends anything: any false alarm?
 #
 # Run as root in the lab. Everything it creates starts with "st9" and is removed at the
@@ -32,7 +32,7 @@ remove_namespaces() {
         done
         ip netns delete "$ns" || true
     done
-    rm -rf /run/st9-story /run/st9-crowd /run/st9-clash /run/st9-idle
+    rm -rf /run/st9-{story,crowd,trouble,lan,idle}
 }
 clean_up() {
     trap - EXIT
@@ -52,7 +52,7 @@ remove_namespaces
 
 # ---------------------------------------------------------------- small helpers
 
-# Uptime, not the time of day, which WSL sometimes corrects by seconds.
+# Uptime, not the time of day, which jumps in WSL.
 uptime_ms() { local up; read -r up _ </proc/uptime; echo "${up/./}0"; }
 fail() { # Only called inside a situation, so there is something to look at.
     echo "FAILED: $*"
@@ -172,7 +172,7 @@ start_agent() { # start_agent NAME SOCKET
     in_ns "$1" "$work/bin/meshnet-agent" run "$dir/$1/agent.toml" --socket "$2" >"$dir/$1.log" 2>&1 &
     wait_for 5 'ready:' log "$1"
 }
-ping_server() { in_ns laptop ping -q "$@" 10.77.0.3; }
+steady_ping() { in_ns "$1" python3 "$work/bin/crowd.py" ping "$2" "$3"; } # WHO ADDRESS COUNT
 
 # --------------------------------------------------------------- the situations
 
@@ -195,7 +195,7 @@ story() {
     echo '--- 2. Direct UDP works'
     direct works
     wait_for 40 'direct 10.2.0.2:41000' meshnet peers
-    ping_server -c 50 -i 0.02 -s 1000 | sed -n 's/^rtt/ping says: &/p'
+    echo "50 pings from outside the program: $(steady_ping laptop 10.77.0.3 50)"
     local kernel
     kernel=$(in_ns laptop nft list counter inet st9count sent | awk '/packets/ {print $2, $4}')
     wait_for 3 "^$kernel\$" from_status "s['peers'][0]['sent']['packets'], s['peers'][0]['sent']['bytes']"
@@ -209,8 +209,7 @@ story() {
     show peers
 
     echo '--- 4. The server gave itself permission to ping the laptop'
-    in_ns server ping -q -c 3 -i 0.2 -W 1 10.77.0.2 >"$dir/ping" || true
-    grep -q '100% packet loss' "$dir/ping" || fail 'the laptop should have refused'
+    [ "$(steady_ping server 10.77.0.2 3)" = '3 of 3 lost' ] || fail 'the laptop should have refused'
     wait_for 3 '3 packets from peers refused' meshnet diagnose
     show diagnose
     exit_code 0 meshnet diagnose
@@ -246,23 +245,22 @@ crowd() {
     grep 'will not work' "$dir/server.log"
     wait_for 40 'direct' meshnet peers
     [ "$(from_status "s['device']['name']")" = laptop ] || fail 'the wrong agent answers'
-    ping_server -c 3 -i 0.2 | grep -q ' 0% packet loss' || fail 'the second agent does not work'
+    steady_ping laptop 10.77.0.3 3 | grep -q '^0 of 3 lost' || fail 'the second agent does not work'
     echo 'The first still answers there, and the second carries traffic without answering.'
 
     echo '--- 2. One client that never reads, and 100 at once, again and again'
-    local quiet busy files_before files_after
+    local files_before
     files_before=$(ls "/proc/$first/fd" | wc -l)
-    ping_server -c 1000 -i 0.005 >"$dir/quiet"
+    steady_ping laptop 10.77.0.3 1000 >"$dir/quiet"
     "${nobody[@]}" python3 "$work/bin/crowd.py" "$place" 6 >"$dir/clients" &
     local clients=$!
-    ping_server -c 1000 -i 0.005 >"$dir/busy"
+    steady_ping laptop 10.77.0.3 1000 >"$dir/busy"
     kill -0 "$clients" 2>/dev/null || fail 'the crowd left before the ping ended'
     wait "$clients" || fail 'some clients got no answer'
-    quiet=$(tail -n 1 "$dir/quiet") busy=$(tail -n 1 "$dir/busy")
     echo "clients: $(cat "$dir/clients")"
-    echo "ping without them: $(grep -o '[0-9.]*% packet loss' "$dir/quiet"), $quiet"
-    echo "ping meanwhile:    $(grep -o '[0-9.]*% packet loss' "$dir/busy"), $busy"
-    grep -q ' 0% packet loss' "$dir/busy" || fail 'packets were lost'
+    echo "ping without them: $(cat "$dir/quiet")"
+    echo "ping meanwhile:    $(cat "$dir/busy")"
+    grep -q '^0 of 1000 lost' "$dir/busy" || fail 'packets were lost'
     awk '{split($1, a, "="); split($2, c, "="); exit !(a[2] == c[2])}' <(cut -d' ' -f2,3 "$dir/clients") || fail 'incomplete answers'
     wait_for 5 "^$files_before\$" sh -c "ls /proc/$first/fd | wc -l"
     echo "open files of the agent before: $files_before, after: $files_before"
@@ -281,8 +279,13 @@ crowd() {
     echo '    stopped properly, it takes its socket with it'
 }
 
-clash() {
-    make_internet clash
+problems() { # What diagnose says about them, after making sure that there are some
+    exit_code 1 meshnet diagnose
+    grep -A1 PROBLEM "$dir/output" | sed 's/^/    /'
+}
+
+trouble() {
+    make_internet trouble
     # Like a route to a company that uses all these addresses.
     ip -n "$net-laptop" route add 10.77.0.0/16 via 10.1.0.1
     start_relay
@@ -297,24 +300,78 @@ clash() {
     ip -n "$net-laptop" link add st9wifi type dummy
     ip -n "$net-laptop" link set st9wifi up
     ip -n "$net-laptop" address add 10.77.0.65/26 dev st9wifi
-    wait_for 60 '10.77.0.64/26' log laptop
+    wait_for 10 '10.77.0.64/26' log laptop
     echo "after $took s: $(grep '10.77.0.64/26' "$dir/laptop.log")"
     echo "the kernel says: $(ip -n "$net-laptop" route get 10.77.0.66 | head -n 1)"
     wait_for 3 'PROBLEM  addresses' meshnet diagnose # The document is up to a second old.
-    exit_code 1 meshnet diagnose
-    grep -A1 PROBLEM "$dir/output" | sed 's/^/    /'
-    ping_server -c 3 -i 0.2 | grep -q ' 0% packet loss' || fail 'the server is not in that part'
-
-    echo '--- 3. It leaves again, and the relay stops'
+    problems
+    steady_ping laptop 10.77.0.3 3 | grep -q '^0 of 3 lost' || fail 'the server is not in that part'
     ip -n "$net-laptop" link delete st9wifi
+    wait_for 10 'is over' log laptop
+    echo "it leaves again, and after $took s: $(grep 'is over' "$dir/laptop.log")"
+    [ "$(grep -c 'address clash:' "$dir/laptop.log")" = 2 ] || fail 'each clash should be said once'
+
+    echo '--- 3. The relay stops'
     end TERM meshnet-relay net
-    wait_for 60 'is over' log laptop
-    echo "after $took s: $(grep 'is over' "$dir/laptop.log")"
-    wait_for 20 'nothing answers there' meshnet diagnose
-    wait_for 3 '^1 problem found' meshnet diagnose
-    exit_code 1 meshnet diagnose
-    grep -A1 PROBLEM "$dir/output" | sed 's/^/    /'
-    grep '10.77.0' "$dir/laptop.log" | grep -c 'address clash:' | grep -qx 2 || fail 'each clash should be said once'
+    wait_for 30 'PROBLEM  relay' meshnet diagnose
+    problems
+
+    echo '--- 4. Somebody else answers in its place'
+    "$work/bin/meshnet-relay" new-certificate "$dir/other-tls" >"$dir/other-tls.entry" 2>/dev/null
+    in_ns net "$work/bin/meshnet-relay" --tls "$dir/other-tls" --name lab-relay >"$dir/other.log" 2>&1 &
+    wait_for 30 'not in `tls`' meshnet diagnose
+    problems
+    ! meshnet status --json | grep -qF "$(grep -o 'sha256:[0-9a-f]*' "$dir/other-tls.entry")" ||
+        fail 'the fingerprint of the stranger is in the document'
+}
+
+lan() {
+    make_internet lan
+    # The server stands in a network of its own, and publishes it.
+    ip -n "$net-server" link add st9lan type dummy
+    ip -n "$net-server" link set st9lan up
+    ip -n "$net-server" address add 192.168.9.1/24 dev st9lan
+    sed -i '/^network = /a publishes = ["192.168.9.0/24"]' "$dir/server/agent.toml"
+    sed -i '/^name = "server"/a publishes = ["192.168.9.0/24"]' "$dir/laptop/agent.toml"
+    start_relay
+    local gateway=/run/st9-lan/server.sock
+    start_agent laptop "$place"
+    start_agent server "$gateway"
+    on_server() { in_ns server "${nobody[@]}" "$work/bin/meshnet" "$@" --socket "$gateway"; }
+    network() { "$@" status | grep '^network'; }
+
+    echo '--- 1. The server is a gateway to 192.168.9.0/24'
+    wait_for 40 'direct' meshnet peers
+    echo "laptop: $(network meshnet)"
+    echo "server: $(network on_server)"
+    echo "the kernel of the laptop says: $(ip -n "$net-laptop" route get 192.168.9.50 | head -n 1)"
+    exit_code 0 meshnet diagnose
+    exit_code 0 on_server diagnose
+
+    echo '--- 2. The laptop joins a network with the same addresses'
+    ip -n "$net-laptop" link add st9wifi type dummy
+    ip -n "$net-laptop" link set st9wifi up
+    ip -n "$net-laptop" address add 192.168.9.77/24 dev st9wifi
+    wait_for 10 'not reached' network meshnet
+    echo "after $took s, laptop: $(network meshnet)"
+    meshnet diagnose | grep -A1 'not reached'
+    ip -n "$net-laptop" link delete st9wifi
+    wait_for 10 'reached through server$' network meshnet
+
+    echo '--- 3. Another firewall on the gateway drops what it does not know'
+    in_ns server nft 'table ip st9other {
+        chain forward { type filter hook forward priority 0; policy drop; }; }'
+    wait_for 10 'NOT published' network on_server
+    echo "after $took s, server: $(network on_server)"
+    exit_code 1 on_server diagnose
+    in_ns server nft delete table ip st9other
+    wait_for 10 'published by this device$' network on_server
+
+    echo '--- 4. The cable of the gateway is pulled'
+    ip -n "$net-server" link set st9lan down
+    wait_for 10 'NOT published' network on_server
+    echo "after $took s, server: $(network on_server)"
+    exit_code 1 on_server diagnose
 }
 
 # --------------------------------------------------------------- the slow extra
@@ -343,7 +400,7 @@ idle() {
 # ------------------------------------------------------------------------ main
 
 case "$mode" in
-    story) jobs_to_run=(story crowd clash) ;;
+    story) jobs_to_run=(story crowd trouble lan) ;;
     idle) jobs_to_run=(idle) ;;
     *) echo "usage: demo.sh [idle]"; exit 2 ;;
 esac
@@ -358,7 +415,8 @@ chmod -R a+rX "$work/bin"
 declare -A titles=(
     [story]='Relay, direct, a cut, a refusal, and a server that disappears'
     [crowd]='Two agents, many clients, and kill -9'
-    [clash]='Address clashes, and a relay that stops'
+    [trouble]='Address clashes, and a relay that stops or is somebody else'
+    [lan]='A gateway, and what can keep its network from being reached'
     [idle]='Nobody sends anything'
 )
 echo "running: ${jobs_to_run[*]} ..."

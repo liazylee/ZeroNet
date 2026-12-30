@@ -14,8 +14,8 @@ mod local;
 mod text;
 
 pub use document::{
-    Agent, Clash, Device, Direction, Dropped, Overlap, Packets, Path, Peer, Relay, RelayState,
-    SILENT_AFTER, Session, Status, Traffic, Version,
+    Agent, Clash, Device, Direction, Dropped, Lan, LanState, Overlap, Packets, Path, Peer, Relay,
+    RelayProblem, RelayProblemKind, RelayState, SILENT_AFTER, Session, Status, Traffic, Version,
 };
 pub use local::{BindError, Document, FetchError, Listener, Location, fetch, serve};
 pub use text::{Text, printable, printable_json};

@@ -127,8 +127,11 @@ fn check(file: &Path) -> Result<(), String> {
         summary(&config),
         keygen::peer_entry(keys.tunnel.public_key(), keys.path.id())
     );
-    // Only a hint: the file may be meant for another computer, or for another day.
+    // Only hints: the file may be meant for another computer, or for another day.
     let networks = local_networks(card::NAME).unwrap_or_default();
+    for clash in clashes::find(config.device().network, &networks) {
+        eprintln!("warning: address clash: {clash}");
+    }
     for (prefix, way) in lans::ways(&config, &networks) {
         if let Err(why) = way {
             eprintln!("warning: {prefix} would not be published: {why}");
@@ -189,10 +192,6 @@ async fn run(file: &Path, place: &Location) -> Result<(), String> {
     .await
     .map_err(|error| format!("cannot use udp {}: {error}", connection.listen))?;
     let listening = endpoint.local_address();
-    // Before the card brings a route of its own.
-    let look = || local_networks(card::NAME);
-    let (mut clash_watch, clashes) = clashes::Watch::new(config.device().network);
-    clash_watch.compare(look()).into_iter().for_each(say);
     // We keep it until everything is put back, so that the next agent waits for that.
     let card = Arc::new(card::create(config.device(), say).await?);
     let computer = ThisComputer::new(&config, endpoint.excluder(), say)
@@ -206,12 +205,11 @@ async fn run(file: &Path, place: &Location) -> Result<(), String> {
 
     let (reloads, reload_queue) = mpsc::channel(1);
     let watcher = tokio::spawn(config_file::watch(file, text, LOOK_EVERY, reloads));
-    let clash_watcher = tokio::spawn(clash_watch.run(look, clashes::LOOK_EVERY, say));
     let (status, latest_status) = Publisher::new(Sources {
         started,
         listening,
         public_address: endpoint.public_address(),
-        clashes,
+        networks: lans.found(),
     });
     // Carrying traffic matters more than being asked about it.
     let server = match Listener::bind(place) {
@@ -232,7 +230,6 @@ async fn run(file: &Path, place: &Location) -> Result<(), String> {
     };
     let (totals, result) = agent::run(parts, say, stop).await;
     watcher.abort();
-    clash_watcher.abort();
     if let Some(server) = server {
         server.abort();
         // The socket is gone when this returns, so before the next agent can have the card.
@@ -245,9 +242,11 @@ async fn run(file: &Path, place: &Location) -> Result<(), String> {
     result.map_err(|failure| failure.to_string())
 }
 
-/// Names in a config may come from somebody else, and a terminal obeys what is in them.
-fn log_line(uptime: Duration, line: &str) -> String {
-    format!("[{:8.2}s] {}", uptime.as_secs_f64(), printable(line))
+/// Some words in a message come from others, such as the reason why the relay failed, and a
+/// terminal obeys what is in them. A few messages have several lines, on purpose.
+fn log_line(uptime: Duration, message: &str) -> String {
+    let lines: Vec<_> = message.split('\n').map(printable).collect();
+    format!("[{:8.2}s] {}", uptime.as_secs_f64(), lines.join("\n"))
 }
 
 /// Completes when somebody wants us to end: Ctrl-C, `kill` and service managers, or a
@@ -306,11 +305,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_name_can_control_the_terminal() {
-        let line = log_line(
-            Duration::from_millis(1500),
-            "ser\x1b[2Jver\n: path is relay",
+    fn no_message_can_control_the_terminal() {
+        let message = "relay: \x1b[2J\r. Run:\n    nft \u{9b}1m";
+        assert_eq!(
+            log_line(Duration::from_millis(1500), message),
+            "[    1.50s] relay: \\u{1b}[2J\\u{d}. Run:\n    nft \\u{9b}1m"
         );
-        assert_eq!(line, r"[    1.50s] ser\u{1b}[2Jver\u{a}: path is relay");
     }
 }

@@ -1,6 +1,8 @@
 //! The document as others see it.
 
-use meshnet_telemetry::{Clash, Overlap, Path, RelayState, Session, Status};
+use meshnet_telemetry::{
+    Clash, LanState, Overlap, Path, RelayProblem, RelayProblemKind, RelayState, Session, Status,
+};
 use serde_json::{Value, json};
 
 /// The example in the contract. Programs in other languages are written from that page.
@@ -25,7 +27,15 @@ fn the_contract_describes_what_the_agent_writes() {
 #[test]
 fn every_value_that_the_contract_names_is_understood() {
     let mut document = example();
-    document["relay"] = json!({"address": "x:1", "state": "not_connected", "for_seconds": 3});
+    document["relay"] = json!({
+        "address": "x:1", "state": "not_connected", "for_seconds": 3,
+        "problem": {"kind": "not_proven", "text": "why"},
+    });
+    document["lans"] = json!([
+        {"network": "192.168.10.0/24", "gateway": "factory", "state": "open"},
+        {"network": "192.168.20.0/24", "gateway": null, "state": "failed", "why": "why"},
+        {"network": "192.168.1.0/25", "gateway": "a", "state": "hidden", "behind": "192.168.1.0/24"},
+    ]);
     let peer = &mut document["peers"][0];
     peer["path"] = json!({"kind": "direct", "address": "10.2.0.2:41000"});
     peer["session"] = json!({"state": "missing", "for_seconds": 4});
@@ -35,8 +45,24 @@ fn every_value_that_the_contract_names_is_understood() {
         {"network": "10.77.0.0/25", "interface": "a", "overlap": "inside_ours"},
     ]);
     let status = read(&document).unwrap();
-    let relay = status.relay.unwrap();
-    assert_eq!(relay.state, RelayState::NotConnected { for_seconds: 3 });
+    assert_eq!(
+        status.relay.unwrap().state,
+        RelayState::NotConnected {
+            for_seconds: 3,
+            problem: Some(RelayProblem {
+                kind: RelayProblemKind::NotProven,
+                text: "why".into(),
+            }),
+        }
+    );
+    let lans = status.lans.into_iter().map(|lan| lan.state);
+    assert!(lans.eq([
+        LanState::Open,
+        LanState::Failed { why: "why".into() },
+        LanState::Hidden {
+            behind: "192.168.1.0/24".into(),
+        },
+    ]));
     let direct = Path::Direct {
         address: "10.2.0.2:41000".parse().unwrap(),
     };

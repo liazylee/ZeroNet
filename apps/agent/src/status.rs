@@ -7,17 +7,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use meshnet_connectivity::{PathStatus, Reason, Route};
+use meshnet_connectivity::{ConnectError, PathStatus, Reason, RelayProblem, Route};
 use meshnet_engine::{Config, Peer, PeerId, PeerStats};
 use meshnet_telemetry::{
-    self as telemetry, Document, RelayState, Session, Status, Traffic, Version,
+    self as telemetry, Document, RelayProblemKind as Kind, RelayState, Session, Status, Traffic,
+    Version,
 };
 use tokio::sync::watch;
 
 use crate::{
     agent::usable_route,
     card,
-    clashes::Clashes,
+    lans::Found,
     report::{Totals, not_decrypted, refused},
 };
 
@@ -29,7 +30,7 @@ pub struct Sources {
     pub started: Instant,
     pub listening: SocketAddr,
     pub public_address: watch::Receiver<Option<SocketAddr>>,
-    pub clashes: watch::Receiver<Clashes>,
+    pub networks: watch::Receiver<Found>,
 }
 
 /// Publishing means putting the finished text down. Who takes it, and how slowly, does not
@@ -49,6 +50,7 @@ pub(crate) struct Seen<'a> {
     /// `None` if the loop cannot tell.
     pub relay_connected: Option<bool>,
     pub relay_since: Instant,
+    pub relay_problem: Option<RelayProblem>,
     pub totals: Totals,
     pub peers: Vec<(&'a Peer, PathStatus, PeerStats)>,
 }
@@ -87,7 +89,7 @@ impl Publisher {
 
         let sources = &self.sources;
         let public_address = *sources.public_address.borrow();
-        let clashes = sources.clashes.borrow().clone();
+        let Found { clashes, lans } = sources.networks.borrow().clone();
         let (device, connection) = (seen.config.device(), seen.config.connection());
         let for_seconds = (now - seen.relay_since).as_secs();
         Status {
@@ -110,11 +112,15 @@ impl Publisher {
                 address: relay.address.clone().into(),
                 state: match seen.relay_connected {
                     Some(true) => RelayState::Connected { for_seconds },
-                    Some(false) => RelayState::NotConnected { for_seconds },
+                    Some(false) => RelayState::NotConnected {
+                        for_seconds,
+                        problem: seen.relay_problem.as_ref().map(relay_problem),
+                    },
                     None => RelayState::Unknown,
                 },
             }),
             peers,
+            lans,
             packets: packets(&seen.totals),
             clashes,
         }
@@ -173,6 +179,24 @@ fn peer(
     }
 }
 
+fn relay_problem(problem: &RelayProblem) -> telemetry::RelayProblem {
+    use ConnectError as Tls;
+    use RelayProblem as P;
+    telemetry::RelayProblem {
+        kind: match problem {
+            P::Unreachable(_) => Kind::Unreachable,
+            P::Silent => Kind::Silent,
+            P::Tls(Tls::UnknownCertificate | Tls::KeyNotProven | Tls::NotConfirmed(_)) => {
+                Kind::NotProven
+            }
+            P::Tls(Tls::BadHost(_) | Tls::NotTls | Tls::HungUp | Tls::Failed(_)) => Kind::TlsFailed,
+            P::NotARelay(_) => Kind::NotARelay,
+            P::LoginRefused(_) => Kind::LoginRefused,
+        },
+        text: problem.to_string().into(),
+    }
+}
+
 fn packets(totals: &Totals) -> telemetry::Packets {
     let Totals {
         engine,
@@ -198,5 +222,25 @@ fn packets(totals: &Totals) -> telemetry::Packets {
             unreadable: outgoing.unparseable + incoming.unparseable,
             ipv6: outgoing.ipv6 + incoming.ipv6,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Who meets an attacker needs other advice than who made a mistake.
+    #[test]
+    fn only_a_relay_that_cannot_prove_itself_is_called_not_proven() {
+        let kind = |problem| relay_problem(&problem).kind;
+        for tls in [ConnectError::UnknownCertificate, ConnectError::KeyNotProven] {
+            assert_eq!(kind(RelayProblem::Tls(tls)), Kind::NotProven);
+        }
+        for tls in [ConnectError::NotTls, ConnectError::HungUp] {
+            assert_eq!(kind(RelayProblem::Tls(tls)), Kind::TlsFailed);
+        }
+        let refused = relay_problem(&RelayProblem::LoginRefused("lab".into()));
+        assert_eq!(refused.kind, Kind::LoginRefused);
+        assert!(refused.text.to_string().contains("\"lab\""));
     }
 }
