@@ -531,6 +531,15 @@ neighbours() {
     in_ns camera ip route add 172.30.0.0/24 via 192.168.10.10
     echo 'from now on the camera may use it as a router, as it could without us:'
     ask camera 172.30.0.2 8000 'may I' | quote
+    echo 'but not to pass for the laptop, whose packets the gateway sends on under its own name:'
+    capture printer gw7eth
+    in_ns camera ip address add 10.77.0.2/32 dev lo
+    in_ns camera ip route add 192.168.10.51 via 192.168.10.10 src 10.77.0.2
+    no_answer camera 192.168.10.51 8000
+    in_ns gateway ping -c 1 -W 2 192.168.10.51 >/dev/null
+    within 3 grep -q 'ICMP echo reply' "$dir/printer.packets"
+    echo "packets seen by the printer: $(seen printer Flags)"
+    [ "$(seen printer Flags)" = 0 ] || fail 'the camera passed for the laptop'
     stop_agents gateway laptop
     ask camera 172.30.0.2 8000 'still' | quote
     [ -z "$(in_ns gateway nft list ruleset)" ] || fail 'rules left behind'

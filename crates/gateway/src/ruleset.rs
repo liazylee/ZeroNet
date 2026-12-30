@@ -70,7 +70,8 @@ pub fn render(mesh: &Mesh, lans: &[Lan], guarded: &[&CardName]) -> String {
     for Lan { card: lan, prefix } in lans {
         let way = format!(r#"oifname "{lan}" ip saddr {network} ip daddr {prefix} counter"#);
         let _ = writeln!(accept, r#"        iifname "{card}" {way} accept"#);
-        // Not `iifname` here: kernels before 5.5 do not know it in this place.
+        // This would also hide somebody who only claims a virtual address, so the first rule
+        // below drops them. Testing `iifname` here instead needs kernel 5.5.
         let _ = writeln!(hide, "        {way} masquerade");
     }
     let mut guard = String::new();
@@ -84,6 +85,7 @@ pub fn render(mesh: &Mesh, lans: &[Lan], guarded: &[&CardName]) -> String {
         r#"{EMPTY}table ip meshnet {{
     chain forward {{
         type filter hook forward priority filter - 5; policy accept;
+        iifname != "{card}" ip saddr {network} counter drop
 {accept}        oifname "{card}" ct state established,related counter accept
         iifname "{card}" counter drop
         oifname "{card}" counter drop
@@ -119,6 +121,7 @@ delete table ip meshnet
 table ip meshnet {
     chain forward {
         type filter hook forward priority filter - 5; policy accept;
+        iifname != "meshnet0" ip saddr 10.77.0.0/24 counter drop
         iifname "meshnet0" oifname "eth0" ip saddr 10.77.0.0/24 ip daddr 192.168.10.0/24 counter accept
         iifname "meshnet0" oifname "eth1.7" ip saddr 10.77.0.0/24 ip daddr 172.16.5.8/32 counter accept
         oifname "meshnet0" ct state established,related counter accept

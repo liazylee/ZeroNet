@@ -286,20 +286,18 @@ fn a_network_can_be_published_and_withdrawn_while_running() {
 fn a_network_that_moves_to_another_gateway_takes_its_conversations_along() {
     let laptop = Device::new("laptop", 1);
     let (old, new) = (Device::new("old", 2), Device::new("new", 3));
-    let half = "192.168.10.128/25";
-    let old_with = old.publishing(&[LAN]);
-    let (old_without, new_with) = (
-        old.publishing(&[half]),
-        new.publishing(&["192.168.10.0/25"]),
-    );
-    let stays = ("laptop", "192.168.10.200", "tcp/443");
+    let cellar = "172.20.0.0/24";
+    let old_with = old.publishing(&[LAN, cellar]);
+    let (old_without, new_with) = (old.publishing(&[cellar]), new.publishing(&[LAN]));
+    let stays = ("laptop", "172.20.0.7", "tcp/443");
     let mut net = Net::new(&[&laptop, &old_with, &new], &[WEB]);
     let now = net.now;
     let request = tcp((laptop.ip, 5000), (CAMERA, 443));
     let answer = tcp((CAMERA, 443), (laptop.ip, 5000));
     net.delivers(&laptop, request.clone());
 
-    let peers = [&old_without, &new_with];
+    // The new owner comes first, while the old one still has it.
+    let peers = [&new_with, &old_without];
     let config = laptop.config(&peers, &[WEB, stays]);
     let _ = net.engine(&laptop).apply(now, config).unwrap();
     let config = new_with.config(&[&laptop, &old_without], &[WEB]);

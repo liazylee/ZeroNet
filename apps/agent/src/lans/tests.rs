@@ -258,7 +258,7 @@ fn problems_are_said_once_and_tried_again() {
     }
     fake.with(|state| state.fails = Some("forward"));
     for _ in 0..2 {
-        assert_eq!(lookout.look(), Err("no".into()));
+        assert!(lookout.look().is_err());
     }
     // Without knowing the networks, nothing is changed.
     fake.asked();
@@ -273,7 +273,7 @@ fn problems_are_said_once_and_tried_again() {
             "192.168.10.0/24: cannot add the route: no",
             "192.168.20.0/24: published, on the card eth0",
             "192.168.10.0/24: the way there is through gate",
-            "cannot forward: no",
+            "cannot forward into the published networks: no",
             "cannot find out which networks this computer is in: no",
         ]
     );
@@ -332,6 +332,7 @@ async fn the_thread_follows_the_config_and_puts_everything_back_at_the_end() {
 
     fake.with(|state| state.fails = Some("forward"));
     let failed = start(&fake, &["192.168.1.0/24"], never).await;
-    assert_eq!(failed.err(), Some("no".into()));
+    let why = "cannot forward into the published networks: no";
+    assert_eq!(failed.err().as_deref(), Some(why));
     assert_eq!(fake.asked(), ["forward 192.168.1.0/24 on wlan0", "stop "]);
 }

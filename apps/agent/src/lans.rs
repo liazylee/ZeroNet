@@ -255,8 +255,9 @@ impl<S: System, F: Fn(String)> Lookout<S, F> {
         let report = match self.system.forward(&lans) {
             Ok(report) => report,
             Err(error) => {
-                now.insert(Topic::Forwarding, format!("cannot forward: {error}"));
-                return Err(error);
+                let line = format!("cannot forward into the published networks: {error}");
+                now.insert(Topic::Forwarding, line.clone());
+                return Err(line);
             }
         };
         if report.restored {
