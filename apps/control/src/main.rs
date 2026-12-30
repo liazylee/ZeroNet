@@ -88,7 +88,7 @@ fn warn_about_permissions() {
 #[tokio::main]
 async fn run(path: &Path, without_encryption: bool) -> Result<(), String> {
     let folder = Folder::new(path);
-    let (_lock, mut store) = folder.open()?;
+    let mut store = folder.open()?;
     let overview = store
         .overview(SystemTime::now())
         .map_err(|error| error.to_string())?;
@@ -146,7 +146,7 @@ fn new_admin_token(path: &Path) -> Result<(), String> {
 }
 
 fn restored(path: &Path) -> Result<(), String> {
-    let (_lock, mut store) = Folder::new(path).open()?;
+    let mut store = Folder::new(path).open()?;
     let token = AdminToken::generate();
     store
         .declare_restored(token.hash(), SystemTime::now())

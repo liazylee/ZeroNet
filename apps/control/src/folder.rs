@@ -7,6 +7,7 @@
 use std::{
     fs::{self, File, TryLockError},
     net::SocketAddr,
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -53,10 +54,27 @@ struct RawControlFile {
 
 pub struct Folder(PathBuf);
 
-/// Proof that nobody else uses the folder. The system lets go of it when the program ends,
-/// however it ends.
-pub struct Lock {
-    _file: File,
+/// The store of a folder that nobody else uses. The lock is a part of it, so nobody can let
+/// go of the folder while something may still be written. The system does it when the program
+/// ends, however it ends.
+pub struct LockedStore {
+    // Dropped in this order: closing the store still writes.
+    store: Store,
+    _lock: File,
+}
+
+impl Deref for LockedStore {
+    type Target = Store;
+
+    fn deref(&self) -> &Store {
+        &self.store
+    }
+}
+
+impl DerefMut for LockedStore {
+    fn deref_mut(&mut self) -> &mut Store {
+        &mut self.store
+    }
 }
 
 impl Folder {
@@ -105,14 +123,10 @@ impl Folder {
 
     /// For whoever needs the folder alone. The lock comes first: opening may change the
     /// database, and another server that is running would no longer understand it.
-    ///
-    /// Keep the lock for as long as the store.
-    pub fn open(&self) -> Result<(Lock, Store), String> {
+    pub fn open(&self) -> Result<LockedStore, String> {
         let database = self.existing_database()?;
         let lock = self.lock()?;
-        let store =
-            Store::open(&database).map_err(|error| format!("{}: {error}", database.display()))?;
-        Ok((lock, store))
+        open_locked(&database, lock)
     }
 
     /// For a small change next to a server that may be running.
@@ -134,12 +148,12 @@ impl Folder {
     }
 
     /// Two servers on one database would not notice each other's changes.
-    fn lock(&self) -> Result<Lock, String> {
+    fn lock(&self) -> Result<File, String> {
         let path = self.0.join("control.lock");
         let describe = |error| format!("cannot use {}: {error}", path.display());
         let file = File::create(&path).map_err(describe)?;
         match file.try_lock() {
-            Ok(()) => Ok(Lock { _file: file }),
+            Ok(()) => Ok(file),
             Err(TryLockError::WouldBlock) => Err(format!(
                 "a control server is running with {}. Stop it first",
                 self.0.display()
@@ -162,6 +176,12 @@ impl Folder {
     fn settings_file(&self) -> PathBuf {
         self.0.join("control.toml")
     }
+}
+
+fn open_locked(database: &Path, lock: File) -> Result<LockedStore, String> {
+    let store =
+        Store::open(database).map_err(|error| format!("{}: {error}", database.display()))?;
+    Ok(LockedStore { store, _lock: lock })
 }
 
 impl ControlFile {

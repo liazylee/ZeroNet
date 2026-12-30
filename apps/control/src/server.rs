@@ -25,7 +25,7 @@ use tokio::{
     task::spawn_blocking,
 };
 
-use crate::{admin, device, guard::Guard};
+use crate::{admin, device, folder::LockedStore, guard::Guard};
 
 /// Nothing that we expect is nearly this long.
 const LARGEST_BODY: usize = 16 * 1024;
@@ -35,7 +35,7 @@ pub const LONGEST_WAIT: Duration = Duration::from_secs(25);
 pub type Shared = Arc<Server>;
 
 pub struct Server {
-    store: Arc<AsyncMutex<Store>>,
+    store: Arc<AsyncMutex<LockedStore>>,
     /// The version of the network that is in the database. Waiting devices watch it.
     pub(crate) version: watch::Sender<u64>,
     pub(crate) guard: Mutex<Guard>,
@@ -47,9 +47,9 @@ pub struct Server {
 }
 
 impl Server {
-    /// `store` must not be used by another server at the same time: neither would notice
-    /// the other's changes.
-    pub fn new(store: Store, longest_wait: Duration) -> Result<Shared, storage::Error> {
+    /// The store is a locked one, because two servers on one database would not notice each
+    /// other's changes.
+    pub fn new(store: LockedStore, longest_wait: Duration) -> Result<Shared, storage::Error> {
         Ok(Arc::new(Self {
             version: watch::Sender::new(store.version()?),
             guard: Mutex::new(Guard::new(Instant::now(), SystemTime::now())),
@@ -82,7 +82,8 @@ impl Server {
     /// If the version rose, all waiting devices are woken. This is the only way to the
     /// database, so no change can forget them.
     ///
-    /// Once started, `work` is finished even if the client hangs up.
+    /// Once started, `work` is finished even if the client hangs up or the server is told to
+    /// stop. The folder stays locked until then.
     pub(crate) async fn store<T: Send + 'static>(
         self: &Shared,
         work: impl FnOnce(&mut Store) -> Result<T, storage::Error> + Send + 'static,
@@ -271,5 +272,48 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Params<T> {
             .await
             .map(|Query(params)| Self(params))
             .map_err(|error| Failure::bad_request(error.body_text()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+
+    use super::*;
+    use crate::folder::Folder;
+
+    /// Work with the database can outlast the server, for example when the disk is slow. The
+    /// next server must wait for its end.
+    #[test]
+    fn the_folder_stays_locked_until_the_last_work_is_done() {
+        let path = std::env::temp_dir().join(format!("ct6-server-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let folder = Folder::new(&path);
+        let prefix = "10.77.0.0/24".parse().unwrap();
+        folder.init(&"home".parse().unwrap(), prefix).unwrap();
+
+        let server = Server::new(folder.open().unwrap(), LONGEST_WAIT).unwrap();
+        let (has_begun, begun) = mpsc::channel();
+        let (finish, may_finish) = mpsc::channel::<()>();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.spawn(async move {
+            let work = move |_: &mut Store| {
+                has_begun.send(()).unwrap();
+                let _ = may_finish.recv();
+                Ok(())
+            };
+            server.store(work).await
+        });
+        begun.recv().unwrap();
+        runtime.shutdown_background();
+        assert!(folder.open().err().unwrap().contains("is running with"));
+
+        drop(finish);
+        let end = Instant::now() + Duration::from_secs(30);
+        while folder.open().is_err() {
+            assert!(Instant::now() < end, "it should be free now");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::fs::remove_dir_all(&path).unwrap();
     }
 }
