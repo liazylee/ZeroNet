@@ -69,9 +69,17 @@ If the relay is gone too, the agent keeps trying. When a path returns, it tells 
 
 The system sends packets for `10.77.0.0/24` into our card only as long as two things are there: our address on the card, and the route. Another program can take either away, for example a network manager that "cleans up", or somebody who types `ip address flush`. Then these packets go where all others go: out to your router, **unencrypted**. Nothing fails loudly, so you would not notice.
 
-So every five seconds the agent looks, puts back what is missing, and says so: `another program had deleted the route. It is back`. If that is not possible, for example because somebody has switched the card off, the log says why, and warns that packets may leave unencrypted. When the card is on again, everything goes on.
+So every five seconds the agent looks, puts back what is missing, and says so: `another program had deleted the route. It is back`. If the card has another address of the virtual network in place of ours, that one goes: programs would send from it, and the engine refuses every sender but ours. If all that is not possible, for example because somebody has switched the card off, the log says why, and warns that packets may leave unencrypted. When the card is on again, everything goes on.
 
-This is a repair, not a wall. **Up to five seconds of such packets can leave your computer unencrypted**, and more while the card is off. The programs that sent them usually get no answer, since nobody out there has these addresses.
+This is a repair, not a wall. **About five seconds of such packets can leave your computer unencrypted**, and more while the card is off. On a [gateway](07-subnet-gateway.md) it can be longer by the time that the program `nft` needs, because the same look checks the kernel's rules. That is a small part of a second normally; with an `nft` that we made take three seconds, we measured 6.8. The programs that sent them usually get no answer, since nobody out there has these addresses.
+
+If that is too much for you, there is a wall that needs no firewall, one line for your own virtual network:
+
+```sh
+sudo ip route add unreachable 10.77.0.0/24 metric 4278198272
+```
+
+Of two routes for the same addresses, the system takes the one with the lower number. That is the agent's, as long as it is there. When it is gone, this one says "no route to host" instead of letting the packets out. We tried it in the lab. It lasts until the computer restarts, and the agent leaves it alone.
 
 ### When something cannot keep up
 
@@ -180,14 +188,18 @@ Two situations were added later. This output is from Ubuntu 24.04 with kernel 7.
 ```text
 === Another program changes the virtual card
 --- ip address flush dev meshnet0
-[    5.00s] 10.77.0.0/24: another program had removed the address 10.77.0.2 from the card meshnet0. It is back
-ping: 3 packets transmitted, 3 received, 0% packet loss, time 405ms
+[    5.00s] 10.77.0.0/24: another program had changed the address of the card meshnet0. It is 10.77.0.2 again
+ping: 3 packets transmitted, 3 received, 0% packet loss, time 408ms
+--- ip address add 10.77.0.99/24 dev meshnet0
+    ip address del 10.77.0.2/24 dev meshnet0
+[   10.00s] 10.77.0.0/24: another program had changed the address of the card meshnet0. It is 10.77.0.2 again
+ping: 3 packets transmitted, 3 received, 0% packet loss, time 414ms
 --- ip route del 10.77.0.0/24 dev meshnet0
-[   10.01s] 10.77.0.0/24: another program had deleted the route. It is back
-ping: 3 packets transmitted, 3 received, 0% packet loss, time 401ms
+[   15.00s] 10.77.0.0/24: another program had deleted the route. It is back
+ping: 3 packets transmitted, 3 received, 0% packet loss, time 412ms
 --- ip link set meshnet0 down
-[   15.01s] 10.77.0.0/24: cannot add the route: Network is down (os error 100). As long as this lasts, packets for other devices may leave this computer UNENCRYPTED
-[   25.01s] 10.77.0.0/24: the way into the card is open again
+[   20.00s] 10.77.0.0/24: cannot add the route: Network is down (os error 100). As long as this lasts, packets for other devices may leave this computer UNENCRYPTED
+[   30.01s] 10.77.0.0/24: the way into the card is open again
 ping: 3 packets transmitted, 3 received, 0% packet loss, time 401ms
 until the agent looked again, 3 pings for the server went to the router, unencrypted; afterwards 0
 RESULT: PASS
@@ -208,7 +220,7 @@ What to look for:
 - **4: revoking.** The 41 packets that the server refused to send are the server's system trying again and again to continue the stopped download.
 - **5: the secret.** A recognisable text was in the pings and the files. The capture in the middle contains all traffic, by relay and direct, and the text is not in it. On the virtual card, before encryption, it is there hundreds of thousands of times, so the search does work.
 - **The cut.** The pause is two seconds at most until the path changes, plus the time until TCP tries again. TCP waits longer after each failure. In eleven runs we saw 1.6 to 3.4 seconds.
-- **The changed card.** The three pings that got out unencrypted are the demo's own, sent at once after each change. They are counted at the first router the laptop's packets come to.
+- **The changed card.** The demo sends one ping at once after each change. Three of the four got out unencrypted, counted at the first router the laptop's packets come to. The one from the wrong address `10.77.0.99` did go into the card, where the engine refused it.
 - **"IPv6, not supported"** is normal: Linux tries IPv6 on every new card, unasked.
 
 Two more situations take longer, so they are separate:
@@ -240,7 +252,7 @@ On Linux or Windows:
 cargo test -p meshnet-agent
 ```
 
-Expect 34 passes on Linux. On Windows we expect 35, but have not run them since the last three were added: two are about things that only Windows lacks, `wintun.dll` and the ability to be a gateway, and one is about routes that only Linux has.
+Expect 35 passes on Linux. On Windows we expect 36, but have not run them since the last four were added: two are about things that only Windows lacks, `wintun.dll` and the ability to be a gateway, and one is about routes that only Linux has.
 
 ## 5. Two machines by hand
 
@@ -331,7 +343,7 @@ The agent's log says the same in fewer words:
 | `relay: connected`, but no `path is` line | The other agent is not running, or a key or `path_id` was copied wrongly |
 | `path is`, but no answer to ping | A missing rule: look at "refused by the rules" on both sides. Or the server's own firewall |
 | `cannot create the virtual card` | Not root, or another agent is running |
-| `another program had removed the address`, or `had deleted the route`, again and again | Another program manages the card `meshnet0`. Tell it to leave this one alone |
+| `another program had changed the address`, or `had deleted the route`, again and again | Another program manages the card `meshnet0`. Tell it to leave this one alone |
 | `packets for other devices may leave this computer UNENCRYPTED` | The line says why. `Network is down`: switch the card on, with `sudo ip link set meshnet0 up` |
 | `lines are missing here: nobody was reading` | The terminal was stopped with Ctrl-S, or the program that reads the log was. The traffic went on |
 
@@ -360,7 +372,7 @@ The agent's log says the same in fewer words:
 **What is not safe:**
 
 - **Not everything is hidden.** The relay connection is protected by [TLS](08-relay-tls.md), but whoever is on the way sees that you use the relay, when and how much. Attempts to connect directly show the device's id.
-- **Packets can leave unencrypted for up to five seconds** if another program takes the address or the route of the card away, and for as long as the card is switched off. [More above](#when-another-program-changes-the-card). `meshnet diagnose` does not show it; only the log does.
+- **Packets can leave unencrypted for about five seconds** if another program takes the address or the route of the card away, and for as long as the card is switched off. [More above](#when-another-program-changes-the-card), also how to prevent it. `meshnet diagnose` does not show it; only the log does.
 - **Whoever can edit the config decides everything.** Protect the file like a key.
 - **Secret keys lie unencrypted on disk.** On Linux only your own user can read them, and `check` and `run` warn if others can. On **Windows they get whatever permissions the folder has**; the program neither sets nor checks them.
 - **The agent runs as root the whole time**, although it needs that only to create the card.
