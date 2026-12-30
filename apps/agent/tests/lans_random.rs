@@ -12,7 +12,7 @@ use std::{
 
 use meshnet_agent::{
     lans::{self, System, range},
-    local_networks::LocalNetwork,
+    local_networks::{LocalNetwork, Reach},
 };
 use meshnet_engine::{Config, Prefix};
 use meshnet_gateway::{Lan, Report};
@@ -178,7 +178,11 @@ async fn run(seed: u64) {
             .map(|prefix| LocalNetwork {
                 prefix: prefix.parse().unwrap(),
                 interface: Some("eth0".into()),
-                attached: random.below(4) != 0,
+                reach: match random.below(5) {
+                    0 => Reach::Router,
+                    1 => Reach::Nowhere,
+                    _ => Reach::Attached,
+                },
             })
             .collect();
         fake.with(|state| {
@@ -205,7 +209,7 @@ async fn run(seed: u64) {
         assert!(state.stopped);
         let theirs = last.peers()[0].publishes.iter().copied();
         let wanted: BTreeSet<_> = theirs
-            .filter(|p| !state.networks.iter().any(|n| n.prefix.overlaps(*p)))
+            .filter(|p| !state.networks.iter().any(|n| n.competes_with(*p)))
             .collect();
         assert_eq!(state.routes, wanted, "seed {seed}");
         assert_eq!(
@@ -216,7 +220,7 @@ async fn run(seed: u64) {
         );
         let is_in = |p: &Prefix| {
             let mut networks = state.networks.iter();
-            networks.any(|n| n.attached && n.prefix.net().contains(&p.net()))
+            networks.any(|n| n.reach == Reach::Attached && n.prefix.net().contains(&p.net()))
         };
         let own = last.device().publishes.iter().copied();
         let published: Vec<_> = own.filter(is_in).collect();

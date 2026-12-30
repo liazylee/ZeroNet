@@ -29,7 +29,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::{
     card, clashes,
-    local_networks::{LocalNetwork, local_networks, routes_into},
+    local_networks::{LocalNetwork, Reach, local_networks, routes_into},
 };
 
 pub const LOOK_EVERY: Duration = Duration::from_secs(5);
@@ -244,12 +244,21 @@ impl<S: System, F: Fn(String)> Lookout<S, F> {
                         wanted.insert(prefix, &peer.name);
                     }
                     Some(own) => {
-                        let line = format!(
-                            "{prefix}: not reachable through {}, because this computer is itself in {own}. Its own network goes first",
-                            peer.name
-                        );
+                        let why = match own.reach {
+                            Reach::Attached | Reach::Router => format!(
+                                "this computer is itself in {}. Its own network goes first",
+                                own.prefix
+                            ),
+                            Reach::Nowhere => format!(
+                                "a route of this computer throws away what goes to {}. Its own routes go first",
+                                own.prefix
+                            ),
+                        };
+                        let gateway = &peer.name;
+                        let line =
+                            format!("{prefix}: not reachable through {gateway}, because {why}");
                         now.insert(Topic::Route(prefix), line);
-                        let behind = own.to_string().into();
+                        let behind = own.prefix.to_string().into();
                         lans.push(lan(prefix, &peer.name, LanState::Hidden { behind }));
                     }
                 }
@@ -398,33 +407,32 @@ impl<S: System, F: Fn(String)> Lookout<S, F> {
 
 const NETWORK: NetworkId = NetworkId(1);
 
-/// The own network that a route to `prefix` behind `gateway` would hide.
+/// The own network that a route to `prefix` behind `gateway` would hide, or be hidden by.
 fn clash(
     prefix: Prefix,
     gateway: DeviceId,
     me: DeviceId,
     networks: &[LocalNetwork],
-) -> Option<Prefix> {
+) -> Option<&LocalNetwork> {
     let user = User::PublishedRoute {
         network: NETWORK,
         gateway,
     };
-    let own: Vec<_> = networks
-        .iter()
-        .map(|network| Claim {
+    networks.iter().find(|network| {
+        let own = Claim {
             prefix: network.prefix,
             user: User::LocalLan(me),
-        })
-        .collect();
-    let found = conflicts(&Claim { prefix, user }, &own);
-    found.first().map(|conflict| conflict.existing.prefix)
+        };
+        network.competes_with(prefix) && !conflicts(&Claim { prefix, user }, &[own]).is_empty()
+    })
 }
 
 /// The cards that lead to each network this device publishes, or why there is none.
 pub fn ways(config: &Config, networks: &[LocalNetwork]) -> Vec<(Prefix, Result<Vec<Lan>, String>)> {
     let me = config.device().id;
     // Behind a router of ours it would be somebody else's network.
-    let attached: Vec<_> = networks.iter().filter(|n| n.attached).cloned().collect();
+    let mut attached = networks.to_vec();
+    attached.retain(|network| network.reach == Reach::Attached);
     let way = |prefix: Prefix| {
         let cards: BTreeSet<_> = attached
             .iter()
@@ -434,7 +442,8 @@ pub fn ways(config: &Config, networks: &[LocalNetwork]) -> Vec<(Prefix, Result<V
         if cards.is_empty() {
             return Err(match clash(prefix, me, me, &attached) {
                 Some(lan) => format!(
-                    "this computer is only in {lan}. A gateway can publish its own network or a part of it, not more"
+                    "this computer is only in {}. A gateway can publish its own network or a part of it, not more",
+                    lan.prefix
                 ),
                 None => "this computer is not in that network right now".into(),
             });

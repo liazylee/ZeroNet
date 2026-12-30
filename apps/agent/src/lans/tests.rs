@@ -49,7 +49,10 @@ impl Fake {
             .map(|(prefix, card, attached)| LocalNetwork {
                 prefix: prefix.parse().unwrap(),
                 interface: Some((*card).into()),
-                attached: *attached,
+                reach: match attached {
+                    true => Reach::Attached,
+                    false => Reach::Router,
+                },
             });
         self.with(|state| state.networks = networks.collect());
     }
@@ -222,6 +225,38 @@ fn the_computers_own_network_goes_first_whenever_it_appears() {
         lookout.look().unwrap();
         assert_eq!(fake.asked()[1], "add 192.168.10.0/24");
     }
+}
+
+/// Such a route has the better number, so ours would be there and do nothing.
+#[test]
+fn a_route_that_throws_the_same_addresses_away_goes_first_too() {
+    let fake = Fake::default();
+    let throws_away = |prefix: &str| {
+        fake.with(|state| {
+            state.networks = vec![LocalNetwork {
+                prefix: prefix.parse().unwrap(),
+                interface: None,
+                reach: Reach::Nowhere,
+            }];
+        });
+    };
+    let mut lookout = lookout(&fake, config(&[], &[LAN]));
+    for prefix in [LAN, "192.168.10.128/25"] {
+        throws_away(prefix);
+        lookout.look().unwrap();
+        assert_eq!(fake.asked(), ["forward "], "no route");
+        let why = format!(
+            "192.168.10.0/24: not reachable through gate, because a route of this computer throws away what goes to {prefix}. Its own routes go first"
+        );
+        assert_eq!(fake.said(), [why]);
+    }
+    // Ours is the smaller one, and wins.
+    throws_away("192.168.0.0/16");
+    lookout.look().unwrap();
+    assert_eq!(
+        fake.said(),
+        ["192.168.10.0/24: the way there is through gate"]
+    );
 }
 
 #[test]
