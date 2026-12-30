@@ -1,0 +1,374 @@
+# 06: The control server, one place that knows who is in the network
+
+> **The server works, but nothing real uses it yet.** The [agent](05-agent.md) still reads its config file; learning to ask this server is the next step. The server has **no encryption of its own (TLS)**, so it only listens on its own computer. It was tested on Windows and in the Linux lab, never on the internet.
+
+## 1. What problem does this solve?
+
+With three devices you can copy config files by hand. With thirty you cannot. Every new device means editing a file on every other device. And if a laptop is stolen, you must reach each device that trusted it, quickly.
+
+Somebody has to hold the list: who belongs to the network, which address each device has, who may use what. That is the control server. You change the list in one place, and every device that is online knows within a moment.
+
+It does **not** carry your data. That still goes directly from device to device, or through the relay. The control server only tells devices about each other.
+
+## 2. How does it work?
+
+```text
+   you, the admin                                       control.db
+   (with a token)                                    who is in the network
+        |                                            who may do what
+        | approve, allow, remove                     what was changed, and when
+        v                                                  |
+   +---------------------- control server ----------------------+
+        ^                                          |
+        | "I am laptop, may I join?"               | a signed letter for each device:
+        | "anything new since version 4?"          | your address, your peers, your rules
+        |                                          v
+      laptop                                laptop, desk, ...
+```
+
+### How a laptop gets in
+
+1. **The laptop has two keys of its own**, as before ([decision 0004](../../records/decisions/0004-device-identity.md)). The secret halves never leave it.
+2. **It introduces itself.** It gets one line from you, `http://...#7a68...`. The part after `#` is the public key of the server, so that nobody else can play the server. It sends its name and its public keys. The server puts it on a waiting list and answers `pending`. The laptop now knows nothing about the network, not even how many devices there are.
+3. **You compare.** The laptop shows a **fingerprint** on its own screen: `e5f4-9b12-b8ed-5f12-8674`. Your list shows one too. If they are the same, it is really this laptop that waits, and not a stranger who chose the same name. You cannot skip this: the server wants the fingerprint in your approval.
+4. **It becomes a member.** The server picks a free address, `10.77.0.2`. The address, the entry in the log and the new version number are written together, or not at all.
+5. **You allow something**: laptop may use `tcp/443` on `desk`. Only now do the two devices hear of each other. A third device hears nothing.
+
+### How a device hears of a change
+
+Asking every second would be wasteful. Asking every minute would be slow. So a device asks once, "anything newer than version 4?", and the server **does not answer until there is**. If nothing happens for 25 seconds, it says "nothing new", and the device asks again. This is called a **long poll**. A lost connection is no problem: the device asks again, with the version it has.
+
+The answer is a **snapshot**: everything this device needs, and nothing else. Always the whole, never "add this, delete that". So a device that was away for a week needs one answer, like everybody else.
+
+### Why the answer is signed
+
+The server signs each snapshot with its own key. The device accepts it only if
+
+- the signature fits to every single byte,
+- it is meant for this device,
+- it answers **this** question (the device puts a random number in each question, and the answer must repeat it),
+- and its version is not older than the one in use.
+
+The third point looks odd. Is a signature not enough? Think of somebody on the way who keeps genuine answers from last week, when the stolen laptop was still a member. The signatures are right for ever. Without the number, handing out one old answer each day would keep the laptop in the network for a long time.
+
+### Why every question is signed too
+
+There is no login. The device signs **each request** with its path key: what it asks, when, and a random number. So there is no password to steal, and a removed device is out at once.
+
+A recorded request would still have a good signature. So the server accepts only requests from about now, and remembers each random number until its time has passed. What about a restart, when that memory is lost? The server then refuses every time that it could have accepted before the restart. The device is told a time that works, and asks again.
+
+That also helps small devices that start with a wrong clock. They learn the server's time and use it for signing. They never set their clock by it.
+
+### Taking a device out
+
+The laptop is stolen. You remove it.
+
+1. In one step, the server deletes its membership and its rules, writes the log and raises the version.
+2. All waiting devices are woken. The laptop gets `removed`. The desk gets a snapshot without the laptop, and from then on refuses its packets. **The lock is on the desk's door, not on the laptop.**
+3. Its address **rests** for a day, and then may be used again.
+
+And a device that cannot reach the server at that moment? It does not know, and would still let the laptop in. For this, each snapshot has a **lease**: 24 hours, if you do not change it. Without news from the server for that long, a device must stop. (Keeping to that is the device's job. The agent will learn it in the next step.) This is a compromise, and you decide:
+
+| Lease | If the server fails | A removed device can still reach others that lost the server |
+|---|---|---|
+| 5 minutes | The whole network stops after 5 minutes | for 5 minutes at most |
+| 24 hours | You have a day to repair it | for a day at most |
+
+That is also why the address rests: until the last lease has ended, somebody may still know it as the laptop's.
+
+### If the power goes
+
+Whatever the server has confirmed is on the disk. The most important rules are not only in our program but in the database itself: one address has one owner, only members have an address, rules exist only between members, the log can only grow. A mistake in our code ends in an error message, not in a wrong network.
+
+## 3. What did we choose, and what did we reject?
+
+SQLite instead of a database server, signed requests instead of logins, one open question instead of asking all the time: compared in [decision 0006](../../records/decisions/0006-control-server.md). Choices made while building:
+
+- **Only members compete for names and keys.** The first plan was that no two registrations could have the same tunnel key. But public keys are public: a stranger could register yours before you, and lock you out.
+- **An approval works from every state.** You can take back a mistake. A device that returns gets a new address and none of its old rules.
+- **Unknown fields are errors.** A later version may say "only this one machine behind the gateway". An older program that skips what it does not know would allow more than you meant.
+- **Asking twice is harmless.** If an answer gets lost, repeat the request. It changes nothing and returns what there is.
+
+### A trap we fell into
+
+A waiting request does two things: it looks into the database, and then it sleeps until somebody says "something changed". What if the change comes exactly **between** looking and sleeping? Then nobody wakes it, and the device sleeps through the news.
+
+Our code took care of that with the right order and a comment. When we turned the order around, to see whether a test would notice, none did: the gap is a tiny part of a second wide. So we did not write a cleverer test. The server now sleeps "until the version is something else than the 4 that I saw". That is true at once if the change came already, whatever the order.
+
+## 4. Try it yourself
+
+### The demo
+
+From PowerShell, in the repository folder. After the first build it takes about six seconds.
+
+```powershell
+wsl -d MeshNetLab -u root -- bash apps/control/lab/demo.sh
+```
+
+It runs the real server, uses `curl` as the admin, and a [small example program](../../apps/control/examples/device.rs) as the devices. Real output:
+
+```text
+--- 1. A new network
+the admin token: meshnet-admin-81a7e234... (78 characters, shown once)
+asked to listen for everybody, it says:
+  error: 0.0.0.0:8070 can be reached from other computers, and this server has no encryption yet.
+  Anyone on the way could read the admin token and take over the network. Listen on
+  127.0.0.1, or add --listen-without-encryption if you know that nobody can listen.
+ready: network home with 10.77.0.0/24, version 1, on http://127.0.0.1:8070
+devices join with http://127.0.0.1:8070#7bf17e0632bd020c9a889291510af6b114ea043702b44644a3f383801ac8aad8
+--- 2. Two devices ask to join
+device 1 is pending
+  laptop shows on its own screen: 50c5-3a03-2c1b-310b-7b98
+  laptop heard: refused, pending: this device is pending, not approved
+device 2 is pending
+  desk shows on its own screen: a0b3-bc7a-8f4b-42a2-119c
+  desk heard: refused, pending: this device is pending, not approved
+the admin sees:
+  1  laptop  pending  50c5-3a03-2c1b-310b-7b98
+  2  desk    pending  a0b3-bc7a-8f4b-42a2-119c
+--- 3. The admin compares the fingerprints and approves
+a wrong fingerprint: 409 wrong_fingerprint
+laptop: 200, address 10.77.0.2
+desk: 200, address 10.77.0.3
+--- 4. One rule. Both devices are already waiting for news
+the admin gets: {"id":1,"source":1,"destination":2,"service":"tcp/443"}
+both know after 20 ms:
+  laptop heard: version 5: I am laptop 10.77.0.2; peers: [desk 10.77.0.3]; rules: [laptop -> desk tcp/443]
+  desk heard: version 5: I am desk 10.77.0.3; peers: [laptop 10.77.0.2]; rules: [laptop -> desk tcp/443]
+  guest heard: version 5: I am guest 10.77.0.4; peers: []; rules: []
+--- 5. Requests that are not genuine
+a genuine request:              200 a snapshot
+the same one again:             401 repeated
+a genuine one, page changed:    401 signature
+a stranger's:                   403 not_registered
+the admin's page, wrong token:  401 not_admin
+--- 6. OpenSSL, which shares no code with us, checks the signature on the snapshot of desk
+  as received:            Signature Verified Successfully
+  one digit of 443 changed: Signature Verification Failure
+--- 7. kill -9 in the middle of many changes, three times
+  round 1: 150 rules confirmed, 0 of them lost; 1 written but not confirmed in time; file check: ok
+  round 2: 302 rules confirmed, 0 of them lost; 2 written but not confirmed in time; file check: ok
+  round 3: 455 rules confirmed, 0 of them lost; 3 written but not confirmed in time; file check: ok
+  both devices found the server again and have version 463
+--- 8. The laptop is stolen. The admin removes it while both devices wait for news
+both know after 30 ms:
+  laptop heard: refused, removed: this device is removed, not approved
+  desk heard: version 464: I am desk 10.77.0.3; peers: []; rules: []
+the next device gets 10.77.0.5, not 10.77.0.2, which rests for a day
+--- 9. The log
+   465  admin     device approved: new-laptop (device 4), fingerprint b6b2-1987-7a69-b129-4cc5, address 10.77.0.5
+   464  device 4  asked to join: new-laptop (device 4), fingerprint b6b2-1987-7a69-b129-4cc5
+   464  admin     device removed: laptop (device 1), address 10.77.0.2, rules: 459
+   463  admin     rule added: rule 459: laptop -> desk udp/33025
+  ...
+     1  console   network created: home with 10.77.0.0/24
+     1  device 1  asked to join: laptop (device 1), fingerprint 50c5-3a03-2c1b-310b-7b98
+     1  device 2  asked to join: desk (device 2), fingerprint a0b3-bc7a-8f4b-42a2-119c
+     2  admin     device approved: laptop (device 1), fingerprint 50c5-3a03-2c1b-310b-7b98, address 10.77.0.2
+     3  admin     device approved: desk (device 2), fingerprint a0b3-bc7a-8f4b-42a2-119c, address 10.77.0.3
+     3  device 3  asked to join: guest (device 3), fingerprint ec39-eb9e-d86b-8c9b-1891
+  DELETE FROM audit: the audit log is append-only
+  UPDATE audit SET actor = 'nobody': the audit log is append-only
+--- 10. What could somebody on the way read?
+  in 1269815 recorded bytes: secret keys 0 times, the admin token 478 times
+  The token is the reason why this server must stay on 127.0.0.1 until it has TLS.
+RESULT: PASS
+```
+
+What to look for:
+
+- **3: a wrong fingerprint** is refused, although the admin's token is right.
+- **4: the guest** is a member too, but shares no rule. It does not learn that the other two exist.
+- **5: the same request again** is refused, although not a byte is wrong with it.
+- **6: a second opinion.** OpenSSL shares no code with us. It accepts the snapshot, and refuses it with one digit changed.
+- **7: `kill -9`** ends a program without any warning. Six programs were adding rules at that moment. Python then reads the database file directly. A rule that is "written but not confirmed" is normal: the server was killed after writing and before answering.
+- **8: the next device** gets `.5`. The laptop's `.2` rests.
+- **10: the admin token can be read** on the way. No secret key can.
+
+### By hand, on Windows
+
+Nothing here needs administrator rights, and the server can only be reached from your own computer. Build it first:
+
+```powershell
+$env:Path += ";$HOME\.cargo\bin"
+cargo build -p meshnet-control --bins --examples
+```
+
+**Terminal 1, the admin.** Create a network. The token is shown only once, so keep it in a variable:
+
+```powershell
+$token = .\target\debug\meshnet-control.exe init "$env:TEMP\mn-control" home 10.77.0.0/24
+```
+
+**Terminal 2, the server.** It runs until Ctrl-C:
+
+```powershell
+.\target\debug\meshnet-control.exe run "$env:TEMP\mn-control"
+```
+
+```text
+ready: network home with 10.77.0.0/24, version 1, on http://127.0.0.1:8070
+devices join with http://127.0.0.1:8070#7a6850b7c50459cf51c29fdc1059114707ba93a8abb6d0ab60bf4716900a0cc2
+```
+
+**Terminal 3, two devices.** Put your own line in place of `JOIN`, in quotes:
+
+```powershell
+$join = "JOIN"
+.\target\debug\examples\device.exe "$env:TEMP\mn-laptop" register $join laptop
+.\target\debug\examples\device.exe "$env:TEMP\mn-laptop" fingerprint
+.\target\debug\examples\device.exe "$env:TEMP\mn-desk" register $join desk
+.\target\debug\examples\device.exe "$env:TEMP\mn-desk" fingerprint
+```
+
+```text
+device 1 is pending
+e5f4-9b12-b8ed-5f12-8674
+device 2 is pending
+0594-5061-f38f-387a-32bb
+```
+
+**Terminal 1 again.** See who waits, and compare:
+
+```powershell
+$api = "http://127.0.0.1:8070/v1/admin"
+$admin = @{ Authorization = "Bearer $token" }
+(Invoke-RestMethod "$api/devices" -Headers $admin).devices | Format-Table id, name, state, fingerprint
+```
+
+```text
+id name   state   fingerprint
+-- ----   -----   -----------
+ 1 laptop pending e5f4-9b12-b8ed-5f12-8674
+ 2 desk   pending 0594-5061-f38f-387a-32bb
+```
+
+Approve both, with the fingerprints that **your** devices showed, and allow something:
+
+```powershell
+Invoke-RestMethod "$api/devices/1/approve" -Method Post -Headers $admin -Body '{"fingerprint": "e5f4-9b12-b8ed-5f12-8674"}'
+Invoke-RestMethod "$api/devices/2/approve" -Method Post -Headers $admin -Body '{"fingerprint": "0594-5061-f38f-387a-32bb"}'
+Invoke-RestMethod "$api/rules" -Method Post -Headers $admin -Body '{"source": 1, "destination": 2, "service": "tcp/443"}'
+```
+
+**Terminal 3.** Let the desk follow the network:
+
+```powershell
+.\target\debug\examples\device.exe "$env:TEMP\mn-desk" watch $join
+```
+
+**Terminal 1.** Remove the laptop, and look at terminal 3 while you press Enter:
+
+```powershell
+Invoke-RestMethod "$api/devices/1" -Method Delete -Headers $admin
+(Invoke-RestMethod "$api/audit" -Headers $admin).entries | Format-Table version, actor, action, detail
+```
+
+Terminal 3 shows:
+
+```text
+[  0.02s] version 4: I am desk 10.77.0.3; peers: [laptop 10.77.0.2]; rules: [laptop -> desk tcp/443]
+[  1.95s] version 5: I am desk 10.77.0.3; peers: []; rules: []
+```
+
+Stop both programs with Ctrl-C and clean up:
+
+```powershell
+Remove-Item -Recurse "$env:TEMP\mn-control", "$env:TEMP\mn-laptop", "$env:TEMP\mn-desk"
+```
+
+### The other commands
+
+| Command | Use |
+|---|---|
+| `meshnet-control new-admin-token <folder>` | The token was lost or seen by somebody. The old one stops working at once, also while the server runs |
+| `meshnet-control restored <folder>` | You put a backup back. See below |
+
+Settings are in `control.toml` in the server's folder: address, lease, STUN server and relay. They count from the next start. Everything the admin and the devices can ask is described in [the admin contract](../../contracts/admin-api/README.md) and [the device contract](../../contracts/device-sync/README.md).
+
+**Backup:** stop the server and copy the whole folder. The copy contains the server's secret key, so protect it. If you ever put it back, whoever you removed since then **is a member again**. The devices notice that the version went back and refuse it, until you run `restored`. That command lists the members. Remove those who should not be there while no device can reach the server yet.
+
+### The tests
+
+On Windows, and then in the lab:
+
+```powershell
+cargo test -p meshnet-control-domain -p meshnet-storage -p meshnet-control
+wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-control /root/.cargo/bin/cargo test -p meshnet-control-domain -p meshnet-storage -p meshnet-control
+```
+
+Expect 54 passes on each: 13 for what travels, 17 for the database, 24 for the server. One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 34 to 82 milliseconds later, in five rounds. Server and devices ran on the same computer, so this says nothing about a real network.
+
+## 5. What works, what doesn't, what is unproven
+
+**Works**, tested on Windows and Linux. Where a server is needed it is the real one, with real connections, all on one computer:
+
+| Claim | How it was tested |
+|---|---|
+| Two approvals at the same time never give one address twice | 24 requests at once for 5 addresses; and four threads, each with its own connection to the database |
+| A full network leaves nothing half done | Everything stored compared before and after |
+| Without a log entry nothing changes, and a change that breaks in the middle is undone | Each of the 10 kinds of change, with a log that cannot be written; a removal whose last step fails |
+| A device that is not approved, rejected or removed gets no snapshot, also if it was waiting | Real waiting requests |
+| A forged, changed, repeated or old request is refused, also after a restart | One by one; the restart with `kill -9` |
+| A snapshot that is changed, for another device, for another question or older is refused | One by one, and with OpenSSL as a second opinion |
+| `kill -9` loses nothing that was confirmed | Six times during several hundred changes, and in the demo |
+| A device hears nothing about devices it shares no rule with | Four devices, three rules |
+| An address rests until the last lease has ended, also if the lease was made shorter meanwhile | With a pretended clock |
+| A snapshot is enough to run a device | Two [engines](04-engine.md) built from two snapshots pass a packet, and stop when the rule is gone |
+
+We also removed 38 single checks from the code, one at a time, and ran the tests again. Each time at least one test failed.
+
+**What is not safe:**
+
+- **No TLS.** Whoever is on the way can read the admin token and take over the network. The server therefore refuses any address but its own computer's, unless you add `--listen-without-encryption`. For now that means: a server to learn with.
+- **You must trust the server completely.** Whoever controls it can invent a device and approve it.
+- **Anybody who can reach it can fill the waiting list.** It has 100 places. New devices must then wait until you reject some.
+- **Slow clients are not cut off.** Somebody could open very many connections and leave them open.
+- **The server's secret key lies unencrypted in `control.db`.** On Linux only its owner can read the file. On **Windows it gets the permissions of the folder**.
+- **There is one admin.** Whoever has the token can do everything, and the log only says "admin".
+- **The log is protected against our mistakes, not against someone who can write to the file.**
+- **The server's own clock must be right.** The rest of an address and the age of requests are measured with it.
+
+**Does not work yet:**
+
+- **The agent does not use the server.** Only the example program does. Whether the lease is kept is up to the device, so nothing enforces it yet.
+- **The relay still has its own list** of who may talk to whom, given on its command line.
+- **No networks behind a gateway.** One server serves one network, and its addresses cannot be changed later.
+- **You cannot see who is online**, or whether a device has applied its snapshot.
+- **After a restored backup**, addresses given out since then are unknown to the server, and it may give them to somebody else within the lease.
+- **No web page.**
+
+**Unproven:** a power failure (`kill -9` is not one; we only checked that the database is told to wait for the disk each time); more than 300 devices; running for days; a proxy in front of the server.
+
+## 6. Where is the code?
+
+In reading order:
+
+1. [`request.rs`](../../crates/control-domain/src/request.rs) and [`snapshot.rs`](../../crates/control-domain/src/snapshot.rs): what travels, and what makes it trustworthy.
+2. [`0001_control_server.sql`](../../db/migrations/0001_control_server.sql): **the heart.** The rules that hold in any case.
+3. [`devices.rs`](../../crates/storage/src/devices.rs): registering, approving, removing. And `change` in [`lib.rs`](../../crates/storage/src/lib.rs): all or nothing.
+4. [`guard.rs`](../../apps/control/src/guard.rs): is this request fresh?
+5. [`device.rs`](../../apps/control/src/device.rs): the question that stays open. Then [`admin.rs`](../../apps/control/src/admin.rs).
+6. [`program.rs`](../../apps/control/tests/program.rs): the server killed in the middle of its work. [`engines.rs`](../../apps/control/tests/engines.rs): two devices made from two snapshots.
+7. [`lab/demo.sh`](../../apps/control/lab/demo.sh): the demo.
+
+## 7. Words to know
+
+| Word | Meaning |
+|---|---|
+| **Control server** | Knows who is in the network and who may do what. Carries no data |
+| **Register** | A device introduces itself. That alone gives it nothing |
+| **Member** | An approved device. It has an address |
+| **Fingerprint** | A short form of a device's public keys, for people to compare |
+| **Signature** | Proof that the owner of a key made exactly this text |
+| **Nonce** | A random number used once, so that no two requests are the same |
+| **Replay** | Sending somebody's genuine message a second time |
+| **Snapshot** | Everything one device needs to know, at one version |
+| **Version** | Rises by one with each change that devices must know |
+| **Generation** | Changes when a backup was put back, so that devices accept the lower version |
+| **Lease** | How long a snapshot may be used without hearing from the server again |
+| **Long poll** | A question that stays open until there is an answer |
+| **Token** | A long random text. Whoever has it is the admin |
+| **Audit log** | Who changed what, and when |
+| **Transaction** | Several changes that the database makes together, or not at all |
+| **SQLite** | A database that is one file, and part of our program |
