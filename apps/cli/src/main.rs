@@ -6,6 +6,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 mod diagnose;
+mod shell;
 mod view;
 
 use std::{
@@ -106,7 +107,9 @@ async fn run(request: &Request) -> u8 {
                 return print(&report, exit::NOT_RUNNING);
             }
             complain(&format!(
-                "the agent is not running (nobody answers at {place}). What to do: meshnet diagnose"
+                "the agent is not running (nobody answers at {}). What to do: {}",
+                printable(&place.to_string()),
+                shell::meshnet_diagnose(place)
             ));
             return exit::NOT_RUNNING;
         }
@@ -138,7 +141,7 @@ async fn run(request: &Request) -> u8 {
     };
     match request.command {
         _ if request.json => print(printable_json(&text).trim_end(), code),
-        Command::Status => print(&view::status(&status), code),
+        Command::Status => print(&view::status(&status, &request.place), code),
         Command::Peers => print(&view::peers(&status), code),
         Command::Diagnose => print(&diagnose::report(&findings), code),
     }

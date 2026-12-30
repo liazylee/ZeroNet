@@ -3,6 +3,7 @@
 use std::{
     ffi::OsString,
     io,
+    path::Path,
     process::{Command, Output, Stdio},
     sync::{
         Arc,
@@ -270,4 +271,96 @@ async fn senseless_numbers_and_endless_names_are_no_reason_to_crash() {
         assert!(long <= 1, "{words:?}: {long}");
     }
     server.abort();
+}
+
+/// Copied into a shell, it does.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_suggested_command_asks_the_same_agent() {
+    let mut place = new_place();
+    place.push(" it's");
+    let location = Location::try_from(place.clone()).unwrap();
+    let mut gone = healthy();
+    gone.peers[0].last_answer_seconds = Some(60);
+
+    let (output, _) = meshnet(&["status"], &place);
+    let error = String::from_utf8(output.stderr).unwrap();
+    let (_, hint) = error.split_once("What to do: ").unwrap();
+    follow(hint, &place, 3, "nobody answers at");
+
+    let (_latest, receiver) = watch::channel(Some(Arc::from(gone.to_json())));
+    let listener = Listener::bind(&location).unwrap();
+    let server = tokio::spawn(serve(listener, receiver)).abort_handle();
+    let (_, text) = meshnet(&["status"], &place);
+    let (_, hint) = text.split_once("This explains: ").unwrap();
+    follow(hint, &place, 1, "last answered 1 min 0 s ago");
+    server.abort();
+}
+
+/// Types the suggested command into a shell. Windows has several, so there we only read it.
+fn follow(hint: &str, place: &OsString, code: i32, shown: &str) {
+    if cfg!(windows) {
+        let place = place.to_str().unwrap();
+        assert_eq!(
+            hint.trim_end(),
+            format!("meshnet diagnose --socket \"{place}\"")
+        );
+        return;
+    }
+    let mut shell = Command::new("/bin/sh");
+    shell.arg("-c").arg(hint);
+    shell.env("PATH", Path::new(PROGRAM).parent().unwrap());
+    let (output, text) = run(shell);
+    assert_eq!(output.status.code(), Some(code), "{hint}: {text}");
+    assert!(text.contains(shown), "{hint}: {text}");
+}
+
+/// A shell finds the agent only where it was installed, and sudo looks in even fewer places.
+#[cfg(any(windows, target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_agent_is_named_by_its_path_if_it_lies_beside_this_program() {
+    use std::{env::consts::EXE_SUFFIX, fs};
+
+    let name = format!("st9 beside {}", std::process::id());
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let program = folder.join(format!("meshnet{EXE_SUFFIX}"));
+    let agent = folder.join(format!("meshnet-agent{EXE_SUFFIX}"));
+    fs::create_dir_all(&folder).unwrap();
+    // Not a copy: a program that was just written may still be busy.
+    fs::hard_link(PROGRAM, &program).unwrap();
+    let place = new_place();
+    let advice = || {
+        let mut command = Command::new(&program);
+        command.arg("diagnose").arg("--socket").arg(&place);
+        run(command).1
+    };
+    let without = advice();
+    fs::write(&agent, "").unwrap();
+    let with = advice();
+    fs::remove_dir_all(&folder).unwrap();
+
+    let (start, quote) = if cfg!(windows) {
+        ("administrator\": ", '"')
+    } else {
+        ("start it: sudo ", '\'')
+    };
+    let place = place.display();
+    let expected = format!("{start}meshnet-agent run <config> --socket {place}");
+    assert!(without.contains(&expected), "{without}");
+    let agent = agent.display();
+    let expected = format!("{start}{quote}{agent}{quote} run <config> --socket {place}");
+    assert!(with.contains(&expected), "{with}");
+}
+
+/// It is the user's own, but may have been copied from somewhere.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn no_place_can_control_the_terminal() {
+    let place = "/tmp/st9\x1b[2J\n\u{202e}".into();
+    for command in ["status", "diagnose"] {
+        let (output, text) = meshnet(&[command], &place);
+        let text = text + &String::from_utf8(output.stderr).unwrap();
+        assert!(text.contains(r"\u{1b}[2J\u{a}\u{202e}"), "{text:?}");
+        assert!(!text.contains(['\x1b', '\u{202e}']), "{text:?}");
+        assert_eq!(output.status.code(), Some(3));
+    }
 }

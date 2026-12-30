@@ -1,15 +1,15 @@
 //! The document in words. Names in it are [`Text`](meshnet_telemetry::Text), which is safe
 //! to print.
 
-use meshnet_telemetry::{Path, Peer, RelayState, Session, Status};
+use meshnet_telemetry::{Location, Path, Peer, RelayState, Session, Status};
 
-use crate::diagnose;
+use crate::{diagnose, shell};
 
 /// More than any usual cell needs. A longer one sticks out, instead of making every line as
 /// long. `format!` would panic at 65,536.
 const WIDEST_COLUMN: usize = 100;
 
-pub fn status(status: &Status) -> String {
+pub fn status(status: &Status, place: &Location) -> String {
     let Status {
         agent,
         device,
@@ -55,8 +55,9 @@ pub fn status(status: &Status) -> String {
     if problems > 0 {
         lines.push(String::new());
         lines.push(format!(
-            "{}. This explains: meshnet diagnose",
-            diagnose::problem_count(problems)
+            "{}. This explains: {}",
+            diagnose::problem_count(problems),
+            shell::meshnet_diagnose(place)
         ));
     }
     lines.join("\n")
