@@ -18,7 +18,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.run_id }}
   cancel-in-progress: true
 
 defaults:
@@ -46,7 +46,7 @@ jobs:
           mkdir -p logs downloads
           curl -sSfL -o downloads/wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
           echo '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51 *downloads/wintun.zip' | sha256sum -c
-          unzip -q downloads/wintun.zip -d downloads
+          powershell.exe -NoProfile -Command 'Expand-Archive downloads/wintun.zip downloads'
       - id: old
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -70,7 +70,8 @@ jobs:
           cargo build --release --locked -p meshnet-agent -p meshnet-cli -p meshnet-desktop 2>&1 | tee logs/build.txt
           cargo build --release --locked -p meshnet-control -p meshnet-relay 2>&1 | tee -a logs/build.txt
           cargo build --release --locked -p meshnet-agent --example visitor 2>&1 | tee -a logs/build.txt
-      - name: The installer, and one whose agent does not start
+      - id: made
+        name: The installer, and one whose agent does not start
         run: |
           mkdir broken
           cp target/release/meshnet.exe target/release/meshnet-app.exe broken
@@ -85,7 +86,7 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging/windows/test.ps1 \
             -App target/release/meshnet-app.exe 2>&1 | tee logs/without-rights.txt
       - name: The installer for real
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.made.outcome == 'success' }}
         env:
           MESHNET_DISPOSABLE_COMPUTER: "yes"
         run: |
@@ -142,7 +143,8 @@ jobs:
           cargo build --release --locked -p meshnet-agent -p meshnet-cli -p meshnet-desktop 2>&1 | tee logs/build.txt
           cargo build --release --locked -p meshnet-control -p meshnet-relay 2>&1 | tee -a logs/build.txt
           cargo build --release --locked -p meshnet-agent --example visitor 2>&1 | tee -a logs/build.txt
-      - name: The package, and one whose agent does not work
+      - id: made
+        name: The package, and one whose agent does not work
         run: |
           mkdir broken
           cp target/release/meshnet target/release/meshnet-app broken
@@ -153,7 +155,7 @@ jobs:
       - name: The package without rights
         run: packaging/macos/test.sh 2>&1 | tee logs/without-rights.txt
       - name: The package for real
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.made.outcome == 'success' }}
         env:
           MESHNET_DISPOSABLE_COMPUTER: "yes"
         run: |
@@ -181,6 +183,7 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: found
+          pattern: logs-${{ github.job == 'logs-windows' && 'windows' || 'macos-*' }}
       - name: Push the logs
         env:
           TOKEN: ${{ github.token }}
@@ -189,7 +192,6 @@ jobs:
           for try in 1 2 3 4 5; do
             rm -rf logs
             git clone -q --depth 1 --branch trial-logs "$url" logs || git init -q -b trial-logs logs
-            rm -rf found/MeshNet-*
             mkdir -p "logs/$GITHUB_RUN_NUMBER"
             cp -R found/. "logs/$GITHUB_RUN_NUMBER"
             cd logs
