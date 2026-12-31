@@ -77,14 +77,14 @@ pub(super) fn join(
         let state = registration.state;
         match state {
             DeviceState::Pending => {
-                writeln!(io::stdout().lock(), "device fingerprint: {fingerprint}\ndevice {device} is pending. Compare the fingerprint with the admin and repeat after approval.")?;
+                writeln!(io::stdout().lock(), "device fingerprint: {fingerprint}\n{device} is pending. Compare the fingerprint with the admin and repeat after approval.")?;
                 return Ok(ExitCode::from(3));
             }
-            DeviceState::Rejected | DeviceState::Removed => return Err(format!("device {device} is {state}").into()),
+            DeviceState::Rejected | DeviceState::Removed => return Err(format!("{device} is {state}").into()),
             DeviceState::Approved => {}
         }
         let first = client.snapshot(device, None).await?;
-        writeln!(io::stdout().lock(), "device fingerprint: {fingerprint}\ndevice {device} is approved")?;
+        writeln!(io::stdout().lock(), "device fingerprint: {fingerprint}\n{device} is approved")?;
         if mode == Mode::Preview {
             writeln!(io::stdout().lock(), "{}", preview(&first.snapshot))?;
         } else {

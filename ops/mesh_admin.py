@@ -98,6 +98,8 @@ class Admin:
             reply = conn.getresponse()
             if 300 <= reply.status < 400:
                 raise ValueError("control server redirect refused")
+            if method == "DELETE" and reply.status == 204:
+                return None
             body = reply.read(4 * 1024 * 1024 + 1)
             if len(body) > 4 * 1024 * 1024:
                 raise ValueError("admin response exceeds 4 MiB")
@@ -145,6 +147,7 @@ def main():
     approve.add_argument("fingerprint", help="compare with the device's own screen")
     commands.add_parser("remove").add_argument("id", type=int)
     commands.add_parser("allow-ping").add_argument("ids", type=int, nargs="+")
+    commands.add_parser("remove-rule").add_argument("id", type=int)
     args = parser.parse_args()
     if os.name == "posix" and args.folder.exists() and args.folder.stat().st_mode & 0o022:
         raise ValueError("the control folder is writable by other users")
@@ -163,6 +166,9 @@ def main():
         show(admin.request("DELETE", f"devices/{args.id}"))
     elif args.command == "allow-ping":
         allow_ping(admin, args.ids)
+    elif args.command == "remove-rule":
+        admin.request("DELETE", f"rules/{args.id}")
+        print(f"removed rule {args.id}")
 
 
 if __name__ == "__main__":
