@@ -68,7 +68,8 @@ pub fn removal() -> &'static str {
 /// So whatever comes from there goes into the mesh as an answer, or nowhere.
 ///
 /// The exception is a bridge. The kernel may show us what its own ports say to each other,
-/// which is nothing that we have made possible. The rule must name what is allowed:
+/// which is nothing that we have made possible. We do not tell that from routing by the same
+/// card, so on a bridge that stays open. The rule must name what is allowed:
 /// `iifkind != "bridge"` is never true for a real network card, as that has no kind at all.
 pub fn render(mesh: &Mesh, lans: &[Lan], guarded: &[&CardName]) -> String {
     let Mesh {

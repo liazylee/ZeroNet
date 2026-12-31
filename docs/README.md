@@ -42,6 +42,7 @@ Smaller things, each explained on its page:
 | The relay's log grows by about 100 MB a day for 40 connected pairs, also when nobody uses them | [02](features/02-finding-a-path.md) |
 | On IPv6 paths with small packets, full packets can still be lost while the path counts as good | [02](features/02-finding-a-path.md) |
 | `meshnet status` and `diagnose` do not show that another program closed the way into the virtual card. Only the log does | [05](features/05-agent.md) |
+| An `unreachable` or `blackhole` route in the table `default` keeps the way to a published network closed, though the kernel would ask it last | [07](features/07-subnet-gateway.md) |
 | If the clocks of two devices were both set back, an attacker with recordings can keep them apart | [04](features/04-engine.md) |
 | No real network card yet on Windows, none at all on macOS; nothing tried on the real internet. Since the move to Linux at the end of 2026, new code is only compiled for Windows, not run there | [05](features/05-agent.md) |
 | No system service, no installer, no web page | [plan](TODO/12-开发顺序与验证计划.md) |
