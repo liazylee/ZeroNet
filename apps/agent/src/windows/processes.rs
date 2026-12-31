@@ -1,4 +1,6 @@
-//! Ends the agent of an installation from before. Stopping its task does not always do that.
+//! Makes sure that nobody runs a program any more, so that its file can be replaced. Stopping a
+//! task does not always end its program, and a service says that it has stopped a moment before
+//! its process is gone.
 
 use std::{
     io,
@@ -27,16 +29,24 @@ const PATIENCE_MS: u32 = 10_000;
 /// Ends every other process that runs exactly this file, and waits until it is gone. A program
 /// of the same name in another folder is left alone.
 pub(super) fn end_all(program: &Path) -> io::Result<()> {
+    others(program)?.iter().try_for_each(end)
+}
+
+/// The same for those that are about to end by themselves. They get the time for it.
+pub(super) fn let_all_end(program: &Path) -> io::Result<()> {
+    let still_there = |process: &&OwnedHandle| !is_gone(process);
+    others(program)?
+        .iter()
+        .filter(still_there)
+        .try_for_each(end)
+}
+
+fn others(program: &Path) -> io::Result<Vec<OwnedHandle>> {
     let ours = std::process::id();
-    for id in ids()?.into_iter().filter(|&id| id != ours) {
-        // One that has ended in the meantime, or that we may not even look at, is not it.
-        if let Ok(process) = open(id)
-            && image(&process).is_ok_and(|path| is_same(&path, program))
-        {
-            end(&process)?;
-        }
-    }
-    Ok(())
+    let ids = ids()?.into_iter().filter(|&id| id != ours);
+    // One that has ended in the meantime, or that we may not even look at, is not it.
+    let runs_it = |process: &OwnedHandle| image(process).is_ok_and(|path| is_same(&path, program));
+    Ok(ids.filter_map(|id| open(id).ok()).filter(runs_it).collect())
 }
 
 #[allow(unsafe_code)]
@@ -93,22 +103,29 @@ fn image(process: &OwnedHandle) -> io::Result<PathBuf> {
 
 #[allow(unsafe_code)]
 fn end(process: &OwnedHandle) -> io::Result<()> {
-    // SAFETY: the process is open, with the right to do both.
-    let ended = unsafe {
-        TerminateProcess(process.as_raw_handle(), 1);
-        WaitForSingleObject(process.as_raw_handle(), PATIENCE_MS)
-    };
-    match ended {
-        WAIT_OBJECT_0 => Ok(()),
-        _ => Err(io::Error::other("the old agent does not end")),
+    // SAFETY: the process is open, with the right to do this.
+    unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+    match is_gone(process) {
+        true => Ok(()),
+        false => Err(io::Error::other("the old agent does not end")),
     }
+}
+
+/// Waits a while for it.
+#[allow(unsafe_code)]
+fn is_gone(process: &OwnedHandle) -> bool {
+    // SAFETY: the process is open, with the right to wait for it.
+    unsafe { WaitForSingleObject(process.as_raw_handle(), PATIENCE_MS) == WAIT_OBJECT_0 }
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
         fs,
+        io::Write,
         process::{Child, Command, Stdio},
+        thread,
+        time::Duration,
     };
 
     use super::*;
@@ -134,8 +151,16 @@ mod tests {
         end_all(&in_capitals).unwrap();
         assert_eq!(old.try_wait().unwrap().unwrap().code(), Some(1));
         assert_eq!(other.try_wait().unwrap(), None);
-        other.kill().unwrap();
-        other.wait().unwrap();
+        // One that ends by itself is not disturbed.
+        let its_program = folder.join("b").join("meshnet-agent.exe");
+        let mut input = other.stdin.take().unwrap();
+        let answer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(300));
+            input.write_all(b"\r\n").unwrap();
+        });
+        let_all_end(&its_program).unwrap();
+        assert_eq!(other.try_wait().unwrap().unwrap().code(), Some(0));
+        answer.join().unwrap();
         // Nobody to end is fine, too.
         end_all(&ours).unwrap();
         fs::remove_dir_all(&folder).unwrap();

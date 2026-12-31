@@ -193,7 +193,7 @@ struct ThisComputer {
     /// The one that runs now, and that Windows will start.
     program: PathBuf,
     data: PathBuf,
-    /// Of the installation from before, which had its own place.
+    /// In the installation from before, and usually still.
     old_agent: PathBuf,
     old_runner: PathBuf,
 }
@@ -247,10 +247,14 @@ fn open_service(rights: ServiceAccess) -> Result<Option<Service>, String> {
     }
 }
 
+fn state(service: &Service) -> Result<ServiceState, String> {
+    Ok(service.query_status().map_err(explain)?.current_state)
+}
+
 fn wait_for(service: &Service, wanted: ServiceState) -> Result<(), String> {
     let start = Instant::now();
     loop {
-        let found = service.query_status().map_err(explain)?.current_state;
+        let found = state(service)?;
         if found == wanted {
             return Ok(());
         }
@@ -357,10 +361,22 @@ impl Computer for ThisComputer {
         let Some(service) = open_service(rights)? else {
             return Ok(());
         };
-        if service.query_status().map_err(explain)?.current_state != ServiceState::Stopped {
-            service.stop().map_err(explain)?;
+        // Between two states it hears nothing, and Windows refuses to tell it.
+        let start = Instant::now();
+        while state(&service)? != ServiceState::Stopped {
+            if state(&service)? == ServiceState::Running
+                && let Err(error) = service.stop()
+                // It may have ended, or begun to end, since we have looked.
+                && state(&service)? == ServiceState::Running
+            {
+                return Err(explain(error));
+            }
+            if start.elapsed() > PATIENCE {
+                return Err(format!("the service {SERVICE} does not stop"));
+            }
+            sleep(Duration::from_millis(100));
         }
-        wait_for(&service, ServiceState::Stopped)
+        processes::let_all_end(&self.old_agent).map_err(|error| error.to_string())
     }
 
     fn register_service(&self) -> Result<(), String> {
@@ -400,7 +416,7 @@ impl Computer for ThisComputer {
     fn start_service(&self) -> Result<(), String> {
         let rights = ServiceAccess::QUERY_STATUS | ServiceAccess::START;
         let service = open_service(rights)?.ok_or("there is no service")?;
-        if service.query_status().map_err(explain)?.current_state == ServiceState::Stopped {
+        if state(&service)? == ServiceState::Stopped {
             service.start::<&str>(&[]).map_err(explain)?;
         }
         wait_for(&service, ServiceState::Running)
