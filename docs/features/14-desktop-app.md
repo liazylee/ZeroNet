@@ -102,7 +102,7 @@ The old one goes only after the new one has answered. The keys of this computer 
 MESHNET_PICTURES="$PWD/target/pictures" cargo test -p meshnet-desktop --test window
 ```
 
-On Windows in `bash`, write `"$(cygpath -m "$PWD")/target/pictures"`. You should see nine lines that begin with `ok`:
+On Windows, use `bash`. You should see nine lines that begin with `ok`:
 
 ```text
 ok  joining, 10.0 s

@@ -78,7 +78,7 @@ END
     chmod 755 "$data/meshnet" "$data/meshnet-agent"
 }
 
-# As packaging/macos/install.sh wrote it until version 0.2, and running.
+# As packaging/macos/install.sh wrote it before there was a package, and running.
 old_daemon() {
     mkdir -p "$data/node" "$fake/Library/Logs/MeshNet"
     echo secret >"$data/node/tunnel.key"

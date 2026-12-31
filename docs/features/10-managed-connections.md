@@ -187,7 +187,7 @@ The [operator's guide](../../ops/runbooks/three-nodes.md), in Chinese, has every
 
 | Command | What it does |
 |---|---|
-| `install.ps1 -Join '<line>'` in an administrator's PowerShell, or `sudo ./install.sh '<line>'` on Linux and macOS | The normal way: the agent starts with the computer, and starts again if it ends |
+| An [installer](../../packaging/README.md), and the line or a key pasted into [the app](14-desktop-app.md). On Linux `sudo ./install.sh <key>` | The normal way: the agent starts with the computer, and starts again if it ends |
 | `meshnet-agent connect <folder> <line> <name>` | The same in a terminal, until Ctrl-C. Needs administrator rights for the card, and on Windows [`wintun.dll`](05-agent.md#windows) |
 | the same with `--probe` | Only the agent's own pings. Needs no special rights |
 | `meshnet-agent join <folder> <line> <name>` | Asks once, shows what the device would get, and applies nothing. The keys must exist (`meshnet-agent keygen <folder>`) |
