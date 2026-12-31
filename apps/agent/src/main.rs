@@ -57,6 +57,16 @@ const USAGE: &str = "usage:
 
   <key> is a space key or a join line from the admin.";
 
+/// For the installer. Everybody else has a window for it.
+#[cfg(windows)]
+const USAGE_ON_WINDOWS: &str = "
+  As administrator, with this program in its place in Program Files:
+  meshnet-agent install            make the service MeshNet, or bring it up to date
+  meshnet-agent uninstall [--forget]
+                                   remove it, with --forget also the device's keys and spaces
+  meshnet-agent stop               stop what is installed, so that its files can be replaced
+  meshnet-agent start              start it again";
+
 fn main() -> ExitCode {
     match execute() {
         Ok(code) => code,
@@ -72,11 +82,15 @@ fn main() -> ExitCode {
 
 fn execute() -> Result<ExitCode, String> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    if let Some(result) = on_windows(&arguments) {
+        return result.map(|()| ExitCode::SUCCESS);
+    }
     match &arguments[..] {
         [command, folder] if command == "keygen" => keygen(Path::new(folder)),
         [command, folder, options @ ..] if command == "service" => {
             match service_options(folder, options) {
-                Some(options) => service::run(options?, || {}, stop_signal),
+                Some(options) => service::run(options?, say_ready, stop_signal),
                 None => return Ok(wrong_usage()),
             }
         }
@@ -107,10 +121,56 @@ fn execute() -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// `None` if it is a command that other systems have, too.
+#[cfg(windows)]
+fn on_windows(arguments: &[OsString]) -> Option<Result<(), String>> {
+    use windows::{host, install};
+    let words: Vec<_> = arguments.iter().map(|word| word.to_str()).collect();
+    Some(match words[..] {
+        [Some("install")] => install::install(),
+        [Some("uninstall")] => install::uninstall(false),
+        [Some("uninstall"), Some("--forget")] => install::uninstall(true),
+        [Some("stop")] => install::stop(),
+        [Some("start")] => install::start(),
+        // Not for people: it is in the registration of the service.
+        [Some("windows-service"), _] => host::run(PathBuf::from(&arguments[1])),
+        _ => return None,
+    })
+}
+
 fn wrong_usage() -> ExitCode {
     eprintln!("{USAGE}");
+    #[cfg(windows)]
+    eprintln!("{USAGE_ON_WINDOWS}");
     ExitCode::from(2)
 }
+
+/// systemd waits for this before it says that the service runs (`Type=notify`).
+#[cfg(target_os = "linux")]
+fn say_ready() {
+    use std::os::{
+        linux::net::SocketAddrExt,
+        unix::{
+            ffi::OsStrExt,
+            net::{SocketAddr, UnixDatagram},
+        },
+    };
+    let Some(place) = std::env::var_os("NOTIFY_SOCKET") else {
+        return;
+    };
+    let address = match place.as_bytes() {
+        [b'@', name @ ..] => SocketAddr::from_abstract_name(name),
+        _ => SocketAddr::from_pathname(&place),
+    };
+    let said =
+        address.and_then(|address| UnixDatagram::unbound()?.send_to_addr(b"READY=1", &address));
+    if let Err(error) = said {
+        eprintln!("cannot tell systemd that the service runs: {error}");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn say_ready() {}
 
 /// `None` if they are not to be understood.
 fn service_options(folder: &OsStr, words: &[OsString]) -> Option<Result<Options, String>> {

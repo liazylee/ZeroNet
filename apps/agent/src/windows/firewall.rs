@@ -4,13 +4,11 @@
 //! refused what is not allowed, so everything from the virtual network to our own address there
 //! may come in. Windows does not take a packet for that address on another card.
 
-use std::process::{Command, Stdio};
-
 use meshnet_engine::Device;
 
-use super::system_program;
+use super::run;
 
-const RULE: &str = "MeshNet network";
+pub(crate) const RULE: &str = "MeshNet network";
 /// Of an installation from before there was a service.
 pub(crate) const RULE_FROM_BEFORE: &str = "MeshNet ping";
 
@@ -22,7 +20,7 @@ impl Door {
     pub(crate) fn open(own: &Device, say: impl Fn(String)) -> Option<Self> {
         // One that a killed run has left behind may be for another address.
         remove(RULE);
-        match netsh(&rule_for(own)) {
+        match run("netsh.exe", &rule_for(own)) {
             Ok(()) => Some(Self(())),
             Err(why) => {
                 say(format!(
@@ -61,24 +59,10 @@ fn rule_for(own: &Device) -> Vec<String> {
 /// It is no mistake if there is none.
 pub(crate) fn remove(rule: &str) {
     let name = format!("name={rule}");
-    let _ = netsh(&["advfirewall", "firewall", "delete", "rule", &name].map(String::from));
-}
-
-fn netsh(arguments: &[String]) -> Result<(), String> {
-    let output = Command::new(system_program("netsh.exe"))
-        .args(arguments)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("cannot run netsh.exe: {error}"))?;
-    match output.status.success() {
-        true => Ok(()),
-        // Its words are in the language and the letters of this Windows.
-        false => Err(format!(
-            "netsh.exe ends with {}: {}",
-            output.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&output.stdout).trim()
-        )),
-    }
+    let _ = run(
+        "netsh.exe",
+        &["advfirewall", "firewall", "delete", "rule", &name],
+    );
 }
 
 #[cfg(test)]
@@ -99,6 +83,6 @@ mod tests {
             ),
             "{rule}"
         );
-        assert!(system_program("netsh.exe").is_file());
+        assert!(crate::windows::system_program("netsh.exe").is_file());
     }
 }
