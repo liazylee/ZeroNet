@@ -1,6 +1,6 @@
 # 05: The agent, the first program you can run
 
-> **Works in the Linux lab, between simulated routers.** Since the end of 2026 it can also [join a network that an admin runs](10-managed-connections.md), without a config file; that page has what was tried on real devices and the internet. This page is about `run` with a config file. On Windows it passes its in-memory tests, but has **never created a real network card there**.
+> **Works in the Linux lab, between simulated routers.** Since the end of 2026 it can also [join a network that an admin runs](10-managed-connections.md), without a config file; that page has what was tried on real devices and the internet. This page is about `run` with a config file. On Windows `run` has **never been tried with a real network card**; `connect` has, and both use the same code for it.
 
 ## 1. What problem does this solve?
 
@@ -349,7 +349,7 @@ The agent's log says the same in fewer words:
 
 ### Windows
 
-`keygen` and `check` work. `run` is **untested**: it has never created a card. It would need an administrator terminal, and `wintun.dll` from [wintun.net](https://www.wintun.net) in the same folder as `meshnet-agent.exe`. Without the DLL it stops with a clear message, which is the only part of `run` we tried.
+`keygen` and `check` work. `run` is **untested** with a real card. [`connect`](10-managed-connections.md) creates the same card and has worked. `run` needs an administrator terminal too, and `wintun.dll` from [wintun.net](https://www.wintun.net) in the same folder as `meshnet-agent.exe`. Without the DLL it stops with a clear message, which is the only part of `run` we tried there. The Windows firewall probably drops pings that come in through the new card.
 
 ## 6. What works, what doesn't, what is unproven
 
@@ -389,7 +389,7 @@ The agent's log says the same in fewer words:
 - **Packets the system drops before we see them are not counted**, for example when its own UDP buffer is full.
 - **One agent per computer**, because the card's name is fixed.
 
-**Unproven:** the Windows card; `run` on macOS, where only `connect` has been used; `run` across real routers and the real internet; more than three devices; running for longer than about four minutes; sleep and wake; changing from one Wi-Fi to another.
+**Unproven:** `run` on Windows and macOS, where only `connect` has used a real card; `run` across real routers and the real internet; more than three devices; running for longer than about four minutes; sleep and wake; changing from one Wi-Fi to another.
 
 ## 7. Where is the code?
 

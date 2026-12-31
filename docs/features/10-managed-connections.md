@@ -1,6 +1,6 @@
 # 10: Joining a network that an admin runs
 
-> **Works between three real devices**: Windows, macOS and Linux joined one network through a public domain on 2026-12-31, and lost and regained rights while running. Linux and the Mac have carried traffic of ordinary programs through a real network card. **Windows has not**: there only the agent's own pings ran, and the three have never all used real cards at the same time. The installers are new and **have not been run yet**.
+> **Works between three real devices**: Windows, macOS and Linux joined one network through a public domain on 2026-12-31, and lost and regained rights while running. Each of the three systems has carried traffic of ordinary programs through a real network card, but **never all three at the same time**, and with its card Windows has not yet answered a ping from another device. All were in one home network. The installers are new and **have not been run yet**.
 
 ## 1. What problem does this solve?
 
@@ -42,7 +42,9 @@ A laptop is new. Its owner wants to `ping` the desk.
 
 ### When the admin changes something
 
-At the next question the server answers with a higher version. The agent **keeps the card, throws the engine away and builds a new one** from the new snapshot. This has a price, also if the change was about somebody else. Every session starts anew, first over the relay, so packets can be lost for a few seconds. And the new engine has forgotten which conversations were open: each goes on only when the side that began it sends something again.
+At the next question the server answers with a higher version. Every change in the network raises it, so the agent first compares: does this snapshot say anything new **for me**? If only strangers joined, it renews the lease and nothing is interrupted.
+
+If something is new, such as a rule, a peer or the relay, the agent **keeps the card, throws the engine away and builds a new one**. This has a price, also for peers that the change is not about. Every session starts anew, first over the relay, so packets can be lost for a few seconds. And the new engine has forgotten which conversations were open: each goes on only when the side that began it sends something again.
 
 A removed device is told so and stops. That is a courtesy. The lock is on the other doors: they get a snapshot without it, and refuse its packets. If the admin approves it again, it comes back with the same keys, a new address and none of its old rules.
 
@@ -52,9 +54,9 @@ This is the part we got wrong first ([decision 0012](../../records/decisions/001
 
 | What the agent gets | What it does |
 |---|---|
-| No connection, a timeout, an error such as 502, an answer that is not valid | Goes on with what it has, says so once, and asks again every five seconds |
+| No connection, a timeout, an error such as 502, an answer that is not valid, a 403 from a proxy | Goes on with what it has, says so once, and asks again every five seconds |
 | Still nothing when the **lease** ends. The admin sets its length, 24 hours if you do not change it | Stops the engine. Nothing passes. **The card stays**, or programs would send packets for the virtual network out unencrypted. It goes on when the server answers |
-| A refusal: HTTP 403 or 409 | Ends with exit code 1. The card disappears |
+| A refusal: HTTP 403 with the server's own word `not_registered`, `pending`, `rejected` or `removed`, or 409 with `other_tunnel_key` | Ends with exit code 1. The card disappears |
 
 The lease is counted from *before* the question was sent, with a clock that nobody can set and that goes on while the computer sleeps. The agent looks at it before every packet.
 
@@ -81,7 +83,7 @@ The files in [`deploy/single-vps`](../../deploy/single-vps/) put everything on o
 | The server cannot be reached | Go on until the lease ends | Stop at once: every restart of the server would have stopped every device |
 | The lease has ended | Keep the card, pass nothing | Remove the card: packets would leave by the ordinary way, unencrypted |
 | Hearing of changes | A new question every five seconds | A question that stays open until there is news. It is faster, but does not renew the lease, so it needs a second timer |
-| A new version | Build the engine anew | Change the old one in place, which on a mistake keeps the old rights |
+| A new version | Build the engine anew, if it says something new for this device | Always build it anew: whoever joins would interrupt everybody. Change the old one in place: on a mistake that keeps the old rights |
 | Networks behind [gateways](07-subnet-gateway.md) | Leave them out for now | Accept them from the server alone, which could then open somebody's home |
 
 [Decision 0012](../../records/decisions/0012-managed-connections.md) has the reasons. The messages are described in the [contract](../../contracts/device-sync/README.md).
@@ -137,6 +139,7 @@ It prints `devices join with https://127.0.0.1:8070#...`. Put that line in place
 ```
 
 ```text
+Secret keys written to /tmp/mn-laptop. Never share those files.
 device fingerprint: 8128-c9aa-e0c9-08d7-f006
 device 1 is pending. Compare the fingerprint with the admin. Waiting for approval
 ```
@@ -193,10 +196,14 @@ Exit codes: 0 good, 1 an error or a refusal, 2 wrong usage, 3 `join` is still wa
 | Claim | How it was tested |
 |---|---|
 | Three devices join through a public domain, behind Cloudflare and nginx | Trial, third run. All six directions answered |
-| Ordinary programs use the network | Trial. `ping` of the system on Linux and macOS, both through real cards, in the second run. TCP between the two only after its rule was added, and no longer once it was removed |
+| Ordinary programs use the network, through real cards | Trial. Second run: `ping` of the system on Linux and macOS, and TCP between the two only after its rule was added, and no longer once it was removed. Fourth run: on Windows `ping` to both others, and `curl` to a web server on Linux |
+| On Windows the card takes only the virtual network | Trial, fourth run: one route to it, and no default route |
+| `meshnet status` and `meshnet peers` ask an agent that joined this way, without administrator rights | Trial, fourth run, on Windows and Linux |
 | The direct path is used, and the relay if UDP is blocked | Trial, third run: about 8 ms direct from Linux to the Mac, 310 to 330 ms over the relay, and back about 7 seconds after the block was lifted |
 | The server is away for 14 seconds and no ping is lost | Trial, third run, 26 of 26 to each of two devices |
 | A rule taken away stops the traffic of a running device, a removal ends it | The join test, and trial |
+| Somebody else joins, and nothing is interrupted | The join test, and the demo above with a third device |
+| A 403 without the server's own word is only an outage | A unit test of the decision. Not tried with a real proxy |
 | After the lease nothing goes on until the server answers | The join test in probe mode, with a lease of 6 seconds. A copy of the program without the check fails it |
 | A changed, repeated, older or foreign snapshot is refused | Unit tests in memory |
 | No device registers over plain HTTP or with a wrong certificate | The join test |
@@ -206,15 +213,16 @@ Exit codes: 0 good, 1 an error or a refusal, 2 wrong usage, 3 `join` is still wa
 
 - **You must trust the server completely.** Whoever controls it can add a device and give it every right. The [page about the server](06-control-server.md#5-what-works-what-doesnt-what-is-unproven) has more about this.
 - **With `public-ca`, a proxy such as Cloudflare reads along.** It sees names, addresses, public keys and rules. It cannot change a snapshot, because the server signs it, and it sees no traffic between devices.
-- **Any HTTP 403 ends the agent, whoever sent it.** This answer is not signed. So a proxy that suddenly wants to check for robots, or somebody who controls it, can switch devices off. Exempt the two device pages from such checks.
+- **A refusal is not signed.** Whoever controls the proxy can write the server's word `removed` and switch devices off. They gain no access by that.
+- **A proxy that blocks devices is an outage.** If it takes them for robots for longer than the lease, their network stops. Exempt the two device pages from such checks.
 - **When the agent ends, the card is gone**, and packets for the virtual network leave by the ordinary way, unencrypted. That is so after a refusal, after Ctrl-C and after an error. Stop programs that depend on the network first.
-- **On Windows, `connect` in a terminal leaves the keys readable for whoever may read the folder**, and unlike `keygen` it does not say so. The installer is meant to use a folder that only administrators can open.
+- **On Windows, `connect` in a terminal leaves the keys readable for whoever may read the folder**, and says so when it makes them. The installer is meant to use a folder that only administrators can open.
 - **The agent runs as root or administrator all the time.** Nobody else has reviewed this code.
 
 **Does not work yet:**
 
 - **Networks behind gateways are left out**, with a line in the log. For them you still need [config files](07-subnet-gateway.md).
-- **A download can hang after any change in the network.** The side that sends the data did not begin the conversation, so the new engines refuse its packets until the other side says something. We read this in the code and have not measured it.
+- **A download can hang after a change that concerns the device**, such as a new rule with anybody. The side that sends the data did not begin the conversation, so the new engines refuse its packets until the other side says something. We read this in the code and have not measured it.
 - **Nothing is stored.** A device that starts while the server is away waits until it is back, also if its lease would still be good.
 - **`meshnet status` answers only while the engine runs.** While the device waits for approval, or after the end of the lease, it says that the agent is not running. With `--probe` it never answers.
 - **A new address for the device or the network** ends the agent. Start it again.
@@ -224,12 +232,13 @@ Exit codes: 0 good, 1 an error or a refusal, 2 wrong usage, 3 `join` is still wa
 
 **Unproven:**
 
-- **A real card on Windows**, and all three devices with real cards at once. The [record](../../records/acceptance/managed-trio.md#三台都用系统网卡) has a place for it.
+- **All three devices with real cards at once.** The [record](../../records/acceptance/managed-trio.md#三台都用系统网卡) has a place for it.
+- **Windows as the one that is visited.** With its real card it did not answer pings from Linux. Probably its firewall drops them. The installer adds a rule for that, which has not been tried.
 - **The installers**, and with them the start with the computer.
 - **That the card stays after the lease.** The test runs without a card.
 - **Sleep and wake** on real hardware. We only chose clocks that should be right.
-- **Different home routers.** The first run noted that all three devices left through the same public address, so the direct paths say little about two strangers' networks.
-- **`meshnet status` with `connect`.** No test covers it.
+- **Different home routers.** All three devices were in one home network, and the Linux one is a virtual machine (WSL2) on the Windows computer. So the direct paths say little about two strangers' networks.
+- **`meshnet status` on macOS**, and `meshnet diagnose` with an agent that joined this way.
 - Long runs, more than three devices, and changing from one Wi-Fi to another.
 
 ## 6. Where is the code?
