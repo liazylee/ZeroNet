@@ -79,7 +79,8 @@ def main():
         sys.exit(f"Without their licence. Put the texts into {ADDED}:\n" + "\n".join(without))
     parts = [f"MeshNet contains the work of others. These are the licences of {len(crates)} libraries."]
     parts += ["\n".join(names) + f"\n{'-' * 80}\n" + text for text, names in users.items()]
-    Path(output).write_text(f"\n\n{'=' * 80}\n".join(parts) + "\n", encoding="utf-8", newline="\n")
+    text = f"\n\n{'=' * 80}\n".join(parts) + "\n"
+    Path(output).write_bytes(text.encode())
     print(f"{output}: {len(crates)} libraries")
 
 
