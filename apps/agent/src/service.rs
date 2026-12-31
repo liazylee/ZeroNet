@@ -18,16 +18,18 @@ mod log_file;
 pub(crate) mod spaces;
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::HashMap,
     io,
     net::Ipv4Addr,
     path::PathBuf,
+    rc::Rc,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Instant,
 };
 
 use meshnet_agent::keygen::{self, PATH_KEY_FILE, TUNNEL_KEY_FILE};
-use meshnet_control_domain::{DeviceName, Fingerprint, Registration, Snapshot};
+use meshnet_control_domain::{DeviceName, Fingerprint, PeerId, Position, Registration, Snapshot};
 use meshnet_engine::Keys;
 use meshnet_telemetry::{
     Asked, Command, CommandListener, Document, Joining, Lines, Listener, Location, Phase, Refused,
@@ -140,6 +142,7 @@ async fn serve_until(
             started,
             say,
             our_address: Cell::new(None),
+            seen: RefCell::default(),
         };
         tokio::join!(work.stay_connected(), work.join_the_next());
     };
@@ -281,6 +284,7 @@ impl Desk {
 
     fn read(&self, inside: &mut Inside) -> Result<Keys, String> {
         if inside.spaces.is_none() {
+            spaces::forget_unfinished(&self.folder);
             inside.spaces = Some(Spaces::read(&self.folder)?.unwrap_or_default());
         }
         let node = self.folder.join("node");
@@ -332,6 +336,11 @@ impl Desk {
         }
         // Without the key: only the kind of a command is printed.
         (self.say)(format!("somebody on this computer says: {command:?}"));
+        if inside.spaces.is_none() {
+            // Nobody knows in which space this device is. "In none" would be a lie.
+            let why = inside.here.why.clone().unwrap_or_default();
+            return Err(refused(RefusedKind::Failed, why));
+        }
         match command {
             Command::Look => {}
             Command::Join { key, name } => {
@@ -412,10 +421,7 @@ impl Desk {
         inside: &mut Inside,
         change: impl FnOnce(&mut Spaces) -> Result<(), Missing>,
     ) -> Result<(), Refused> {
-        let Some(spaces) = &mut inside.spaces else {
-            let why = inside.here.why.clone().unwrap_or_default();
-            return Err(refused(RefusedKind::Failed, why));
-        };
+        let spaces = inside.spaces.as_mut().expect("looked at in `carry_out`");
         let mut new = spaces.clone();
         change(&mut new).map_err(missing)?;
         if new != *spaces {
@@ -580,6 +586,9 @@ struct Work<'a, S> {
     started: Instant,
     say: &'a S,
     our_address: Cell<Option<Ipv4Addr>>,
+    /// The newest snapshot of each space, by the key of its server. Whoever leaves a space and
+    /// comes back must not be given an older one, which may allow more.
+    seen: RefCell<HashMap<PeerId, Rc<Cell<Option<Position>>>>>,
 }
 
 impl<S: Fn(String) + Clone + Send + Sync + 'static> Work<'_, S> {
@@ -660,9 +669,11 @@ impl<S: Fn(String) + Clone + Send + Sync + 'static> Work<'_, S> {
         attempt: &'a Attempt<'a>,
         status: StatusPlace,
     ) -> Membership<'a, Attempt<'a>, S> {
+        let server = lock(&attempt.target.entry).key.join.clone();
+        let held = Rc::clone(self.seen.borrow_mut().entry(server.server).or_default());
         Membership {
             client: Client {
-                server: lock(&attempt.target.entry).key.join.clone(),
+                server,
                 path: self.keys.path.clone(),
             },
             tunnel: self.keys.tunnel.clone(),
@@ -671,7 +682,7 @@ impl<S: Fn(String) + Clone + Send + Sync + 'static> Work<'_, S> {
             status,
             started: self.started,
             say: self.say.clone(),
-            held: Cell::new(None),
+            held,
             our_address: &self.our_address,
         }
     }
@@ -699,30 +710,37 @@ impl Attempt<'_> {
         if !is_current(place, self.target) {
             return;
         }
-        if let News::Connected(snapshot) | News::Changed(snapshot) = &news {
-            self.learn_names(&mut inside, snapshot);
+        match &news {
+            News::Connected(snapshot) | News::Changed(snapshot) => {
+                inside.called = Some(snapshot.device.name.to_string());
+                self.learn_name(&mut inside, snapshot);
+            }
+            // Also if a pause or something on this computer keeps it from connecting.
+            News::Approved(_, snapshot) => self.learn_name(&mut inside, snapshot),
+            _ => {}
         }
         let view = match self.next {
             false => &mut inside.here,
             true => &mut inside.next,
         };
         let (phase, why) = match news {
-            News::Approved(_) | News::Changed(_) => return,
+            News::Approved(..) | News::Changed(_) => return,
             News::Pending(_) => (Phase::Waiting, Some(WAITS.into())),
-            News::Unreachable(error) => match view.phase {
-                Phase::Waiting => (
-                    Phase::Waiting,
-                    Some(format!(
-                        "{WAITS}. Right now there is no valid answer: {error}"
-                    )),
-                ),
-                // Still the last word of the control server.
-                Phase::Refused => return,
-                _ => (
-                    Phase::Connecting,
-                    Some(format!("cannot sign in yet, trying again: {error}")),
-                ),
-            },
+            // Still the last word of the control server.
+            News::Silent | News::Unreachable(_) if view.phase == Phase::Refused => return,
+            News::Silent if view.phase == Phase::Waiting => return,
+            News::Silent => (
+                Phase::Connecting,
+                Some("the control server has not answered yet. It may be off, or unreachable from here".into()),
+            ),
+            News::Unreachable(error) if view.phase == Phase::Waiting => (
+                Phase::Waiting,
+                Some(format!("{WAITS}. Right now there is no valid answer: {error}")),
+            ),
+            News::Unreachable(error) => (
+                Phase::Connecting,
+                Some(format!("cannot sign in yet, trying again: {error}")),
+            ),
             News::Refused(error) => (Phase::Refused, Some(error.to_string())),
             News::Connected(_) => (Phase::Connected, None),
             News::LeaseEnded => (
@@ -744,8 +762,7 @@ impl Attempt<'_> {
         }
     }
 
-    fn learn_names(&self, inside: &mut Inside, snapshot: &Snapshot) {
-        inside.called = Some(snapshot.device.name.to_string());
+    fn learn_name(&self, inside: &mut Inside, snapshot: &Snapshot) {
         let id = lock(&self.target.entry).id();
         if let Some(spaces) = &mut inside.spaces
             && spaces.learn_name(&id, snapshot.network.name.as_str())

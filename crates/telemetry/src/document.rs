@@ -301,6 +301,21 @@ impl Clash {
         self.overlap != Overlap::AroundOurs
     }
 
+    /// For a member of a space, whose addresses are for its admin to choose.
+    pub fn advice_in_a_space(&self) -> &'static str {
+        match self.overlap {
+            Overlap::Same | Overlap::InsideOurs => {
+                "leave that network. If you need it, ask the admin of the space for one with \
+                 other addresses"
+            }
+            Overlap::AroundOurs => {
+                "nothing, if you do not need those computers. Otherwise ask the admin of the \
+                 space for one with other addresses"
+            }
+        }
+    }
+
+    /// For whoever has written the config.
     pub fn advice(&self) -> &'static str {
         match self.overlap {
             Overlap::Same | Overlap::InsideOurs => {

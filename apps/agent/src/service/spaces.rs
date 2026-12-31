@@ -11,6 +11,7 @@ use meshnet_control_domain::{DeviceName, SpaceKey, text};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const FILE: &str = "spaces.json";
+const UNFINISHED: &str = "spaces.json.new";
 /// Another number means that a later program has written it, with another meaning.
 const VERSION: u32 = 1;
 
@@ -101,13 +102,15 @@ impl Spaces {
         }
     }
 
-    /// Goes back to a space of the list.
+    /// Goes back to a space of the list. Whoever names the one in use decides to stay as it is,
+    /// also if it is the same space that is joining, by another way.
     pub(crate) fn use_again(&mut self, id: &str) -> Result<(), Missing> {
-        let found = self.all().find(|entry| entry.id() == id).cloned();
-        let entry = found.ok_or(Missing::Unknown)?;
-        // It is on its way already, with a newer key than the list has.
-        if self.joining.as_ref().is_none_or(|entry| entry.id() != id) {
-            self.join(entry);
+        let is = |place: &Option<Entry>| place.as_ref().is_some_and(|entry| entry.id() == id);
+        if is(&self.in_use) {
+            self.put_joining_aside();
+        } else if !is(&self.joining) {
+            let found = self.others.iter().find(|entry| entry.id() == id).cloned();
+            self.join(found.ok_or(Missing::Unknown)?);
         }
         Ok(())
     }
@@ -189,7 +192,7 @@ impl Spaces {
     /// All or nothing: whoever reads it, also after a crash, finds the old or the new one.
     pub(crate) fn write(&self, folder: &Path) -> Result<(), String> {
         let file = folder.join(FILE);
-        let new = folder.join(format!("{FILE}.new"));
+        let new = folder.join(UNFINISHED);
         self.replace(folder, &file, &new).map_err(|error| {
             let _ = fs::remove_file(&new);
             format!("cannot write {}: {error}", file.display())
@@ -214,6 +217,12 @@ impl Spaces {
         let _ = folder;
         Ok(())
     }
+}
+
+/// What a power cut has left halfway. It has the same secrets as the file, and nobody would ever
+/// look at it again.
+pub(crate) fn forget_unfinished(folder: &Path) {
+    let _ = fs::remove_file(folder.join(UNFINISHED));
 }
 
 /// On Windows, the folder decides who may read it.
@@ -337,6 +346,9 @@ mod tests {
         spaces.join(moved);
         assert_eq!(hosts(&spaces), (Some("a"), Some("b"), vec![]));
         assert_eq!(spaces.all().count(), 1);
+        let mut stayed = spaces.clone();
+        stayed.use_again(&old.id()).unwrap();
+        assert_eq!(hosts(&stayed), (Some("a"), None, vec![]));
         let mut left = spaces.clone();
         left.leave(None).unwrap();
         assert_eq!(left, Spaces::default());

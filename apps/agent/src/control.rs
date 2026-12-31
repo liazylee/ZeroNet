@@ -10,6 +10,7 @@ use std::{
     io::{self, Write},
     path::Path,
     process::ExitCode,
+    rc::Rc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -124,7 +125,7 @@ pub(super) fn join(
             status,
             started,
             say: say.clone(),
-            held: Cell::new(None),
+            held: Rc::default(),
             our_address: &our_address,
         };
         let result = membership.keep(None, stop).await;
@@ -218,7 +219,11 @@ impl<S: Fn(String)> Owner for Foreground<'_, S> {
             News::Unreachable(error) => {
                 self.tell(format!("cannot sign in yet, trying again: {error}"), plainly);
             }
-            News::Approved(device) => self.tell(
+            News::Silent => self.tell(
+                "the control server has not answered yet. Waiting".into(),
+                plainly,
+            ),
+            News::Approved(device, _) => self.tell(
                 format!("device fingerprint: {fingerprint}\n{device} is approved"),
                 plainly,
             ),

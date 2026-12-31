@@ -10,7 +10,8 @@ use std::{
     future::{Future, pending},
     io,
     net::{IpAddr, Ipv4Addr},
-    pin::Pin,
+    pin::{Pin, pin},
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -40,6 +41,8 @@ use tokio::{
 use super::{Client, Error, Grant, PATIENCE, Refused};
 
 pub(crate) const ASK_EVERY: Duration = Duration::from_secs(5);
+/// After this, whoever waits wants to know why nothing happens.
+const SLOW: Duration = Duration::from_secs(5);
 /// The admin may change their mind, but that takes a while.
 const ASK_AFTER_A_REFUSAL: Duration = Duration::from_secs(60);
 
@@ -132,7 +135,10 @@ fn config(snapshot: &Snapshot) -> Result<Config, Error> {
 pub(crate) enum News<'a> {
     /// Waits for the admin.
     Pending(DeviceId),
-    Approved(DeviceId),
+    /// Would be allowed what this snapshot says.
+    Approved(DeviceId, &'a Snapshot),
+    /// The control server has not answered yet, and we go on waiting.
+    Silent,
     /// The control server could not be asked, or gave no valid answer.
     Unreachable(&'a Error),
     /// The admin has rejected or removed this device, or its keys do not fit together.
@@ -180,6 +186,9 @@ pub(crate) enum CardKind {
     Probe,
 }
 
+/// To one question whether this device may join: its number, and what it may do as a member.
+type Answer = Result<(DeviceId, Option<Grant>), Error>;
+
 /// A place in the network, as far as we know.
 pub(crate) struct Member {
     device: DeviceId,
@@ -194,8 +203,9 @@ pub(crate) struct Membership<'a, O, S> {
     pub(crate) status: StatusPlace,
     pub(crate) started: Instant,
     pub(crate) say: S,
-    /// The newest snapshot seen. The server must never go back behind it.
-    pub(crate) held: Cell<Option<Position>>,
+    /// The newest snapshot seen of this network, also by whoever was here before. The server
+    /// must never go back behind it.
+    pub(crate) held: Rc<Cell<Option<Position>>>,
     /// Of the last card that this program has made, for whatever network. It is no obstacle
     /// for the next one.
     pub(crate) our_address: &'a Cell<Option<Ipv4Addr>>,
@@ -230,7 +240,7 @@ impl<O: Owner, S: Fn(String) + Clone + Send + Sync + 'static> Membership<'_, O, 
         mut member: Option<Member>,
         stop: impl Future<Output = ()>,
     ) -> Result<(), Error> {
-        let mut stop = std::pin::pin!(stop);
+        let mut stop = pin!(stop);
         let mut card = None;
         loop {
             let member = match member.take() {
@@ -252,14 +262,15 @@ impl<O: Owner, S: Fn(String) + Clone + Send + Sync + 'static> Membership<'_, O, 
     /// Asks until the control server lets this device in.
     pub(crate) async fn ask_to_join(&self) -> Result<Member, Error> {
         loop {
-            let wait = match self
-                .client
-                .sign_in(&self.owner.wish(), self.held.get())
-                .await
-            {
+            let answer = tokio::select! {
+                answer = self.sign_in() => answer?,
+                // With another key, that question is no longer worth waiting for.
+                () = self.owner.hurry() => continue,
+            };
+            let wait = match answer {
                 Ok((device, Some(grant))) => {
-                    self.held.set(Some(grant.snapshot.position()));
-                    self.owner.hears(News::Approved(device))?;
+                    self.remember(&grant.snapshot);
+                    self.owner.hears(News::Approved(device, &grant.snapshot))?;
                     return Ok(Member { device, grant });
                 }
                 Ok((device, None)) => {
@@ -279,6 +290,28 @@ impl<O: Owner, S: Fn(String) + Clone + Send + Sync + 'static> Membership<'_, O, 
                 () = sleep(wait) => {}
                 () = self.owner.hurry() => {}
             }
+        }
+    }
+
+    /// One question. Whoever waits hears about it before we give up, which takes much longer.
+    async fn sign_in(&self) -> Result<Answer, Error> {
+        let wish = self.owner.wish();
+        let mut asking = pin!(self.client.sign_in(&wish, self.held.get()));
+        tokio::select! {
+            answer = &mut asking => return Ok(answer),
+            () = sleep(SLOW) => self.owner.hears(News::Silent)?,
+        }
+        Ok(asking.await)
+    }
+
+    /// Two may ask at the same time, one in the old way and one in the new. So this never goes
+    /// back.
+    fn remember(&self, snapshot: &Snapshot) {
+        let new = snapshot.position();
+        let is_older =
+            |held: Position| held.generation == new.generation && held.version > new.version;
+        if !self.held.get().is_some_and(is_older) {
+            self.held.set(Some(new));
         }
     }
 
@@ -385,7 +418,7 @@ impl<O: Owner, S: Fn(String) + Clone + Send + Sync + 'static> Membership<'_, O, 
     async fn look_for_obstacles(&self, own: &Device) -> Result<(), Error> {
         let networks = networks_of_others(self.our_address.get())?;
         if let Some(clash) = clashes::find(own.network, &networks).first() {
-            return Err(format!("virtual network conflicts with {clash}").into());
+            return Err(format!("another network is in the way: {clash}").into());
         }
         let servers = timeout(PATIENCE, lookup_host(&self.client.server.address)).await??;
         if servers
@@ -498,9 +531,8 @@ impl<O: Owner, S: Fn(String) + Clone + Send + Sync + 'static> Membership<'_, O, 
     /// Every change in the network gives everybody a new version. If ours says the same as
     /// before, it only renews the lease. Ends with a refusal.
     ///
-    /// `next` holds a snapshot that is not in force yet. Only when it is, its lease counts:
-    /// the old rules must not live on under the new lease. If the engine cannot take it, or
-    /// nobody can read it, the session ends and `next` stays for whoever comes after.
+    /// If the engine cannot take it, or nobody can read it, the session ends and `next` stays
+    /// for whoever comes after.
     async fn follow(
         &self,
         mut current: Config,
@@ -520,13 +552,12 @@ impl<O: Owner, S: Fn(String) + Clone + Send + Sync + 'static> Membership<'_, O, 
                 expires.set(grant.expires);
                 continue;
             }
-            *next.borrow_mut() = Some(grant);
             let new = new.map_err(|error| error.to_string());
-            if reloads.send(new.clone()).await.is_err() || in_force.recv().await.is_none() {
+            let Some(grant) =
+                put_in_force(grant, new.clone(), expires, next, &reloads, in_force).await
+            else {
                 return pending().await; // The session is over, and says why itself.
-            }
-            let grant = next.borrow_mut().take().expect("put there above");
-            expires.set(grant.expires);
+            };
             current = new.expect("the engine has taken it");
             self.describe(&grant.snapshot, &current);
             // Nothing about this can be a reason to end.
@@ -545,7 +576,7 @@ impl<O: Owner, S: Fn(String) + Clone + Send + Sync + 'static> Membership<'_, O, 
                     if failing {
                         (self.say)("the control server answers again".into());
                     }
-                    self.held.set(Some(grant.snapshot.position()));
+                    self.remember(&grant.snapshot);
                     return Ok(grant);
                 }
                 Err(error) if error.is::<Refused>() => return Err(error),
@@ -578,7 +609,7 @@ impl<O: Owner, S: Fn(String) + Clone + Send + Sync + 'static> Membership<'_, O, 
                 for clash in clashes.iter().flatten().filter(|_| news) {
                     (self.say)(format!(
                         "address clash: {clash}. What to do: {}",
-                        clash.advice()
+                        clash.advice_in_a_space()
                     ));
                 }
                 last.clashes = clashes;
@@ -598,6 +629,25 @@ impl<O: Owner, S: Fn(String) + Clone + Send + Sync + 'static> Membership<'_, O, 
             crate::summary(config)
         ));
     }
+}
+
+/// Hands a snapshot to the running engine. Only when its rules are in force, its lease counts:
+/// the old rules must not live on under the new lease. Until then `next` has it, and keeps it
+/// if the session ends in the meantime. That is the answer `None`.
+async fn put_in_force(
+    grant: Grant,
+    new: Result<Config, String>,
+    expires: &Cell<Duration>,
+    next: &RefCell<Option<Grant>>,
+    reloads: &mpsc::Sender<Result<Config, String>>,
+    in_force: &mut mpsc::UnboundedReceiver<()>,
+) -> Option<Grant> {
+    *next.borrow_mut() = Some(grant);
+    reloads.send(new).await.ok()?;
+    in_force.recv().await?;
+    let grant = next.borrow_mut().take()?;
+    expires.set(grant.expires);
+    Some(grant)
 }
 
 /// What a snapshot allows this device, ready to run.
@@ -715,6 +765,42 @@ mod tests {
             snapshot.relay = Some(serde_json::from_value(relay).unwrap());
             assert_eq!(config(&snapshot).is_ok(), accepted);
         }
+    }
+
+    /// Otherwise a right that was taken away would live on for as long as the new lease says,
+    /// if the engine is slow or cannot take the change.
+    #[tokio::test]
+    async fn a_new_lease_counts_only_when_the_new_rules_are_in_force() {
+        let device = client(&Identity::generate());
+        let old = Duration::from_secs(10);
+        let grant = || Grant {
+            snapshot: example(&device),
+            expires: Duration::from_secs(99),
+        };
+        let new = config(&grant().snapshot).unwrap();
+        let (expires, next) = (Cell::new(old), RefCell::new(None));
+        let (reloads, mut engine) = mpsc::channel(1);
+        let (tell, mut in_force) = mpsc::unbounded_channel();
+        {
+            let taken = Ok(new.clone());
+            let putting = put_in_force(grant(), taken, &expires, &next, &reloads, &mut in_force);
+            let mut putting = pin!(putting);
+            let patience = Duration::from_millis(50);
+            assert!(timeout(patience, &mut putting).await.is_err());
+            assert_eq!(engine.try_recv().unwrap(), Ok(new.clone()));
+            assert!(timeout(patience, &mut putting).await.is_err());
+            assert_eq!(expires.get(), old, "the engine has not taken it yet");
+            tell.send(()).unwrap();
+            assert!(putting.await.is_some());
+            assert_eq!(expires.get(), Duration::from_secs(99));
+        }
+        // The engine could not take it. The old lease is all there is, and nothing is lost.
+        expires.set(old);
+        drop(tell);
+        let refused = put_in_force(grant(), Ok(new), &expires, &next, &reloads, &mut in_force);
+        assert!(refused.await.is_none());
+        assert_eq!(expires.get(), old);
+        assert!(next.borrow().is_some());
     }
 
     #[test]

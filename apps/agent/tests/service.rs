@@ -20,7 +20,7 @@ use std::{
 use common::{TestDevice, TestFolder, TestServer, limits};
 use managed::{FakeServer, Line, PREFIX};
 use meshnet_control_domain::{ClientTls, Identity, Join, JoinSecret, SpaceKey, snapshot::Relay};
-use meshnet_engine::Keys;
+use meshnet_engine::{Keys, PrivateKey};
 use meshnet_storage::Settings;
 use meshnet_telemetry::{
     Command, FetchError, Location, Peer, Phase, RefusedKind, Reply, Session, State, Status,
@@ -31,6 +31,8 @@ use serde_json::{Value, json};
 use tokio::{net::TcpListener, time::sleep};
 
 const AGENT: &str = env!("CARGO_BIN_EXE_meshnet-agent");
+/// Set only where a network card changes nothing for anybody else, see `mod card`.
+const REAL_CARD: &str = "MESHNET_TEST_WITH_A_REAL_CARD";
 /// For anything that a slow computer may delay.
 const PATIENCE: Duration = Duration::from_secs(40);
 
@@ -86,8 +88,9 @@ impl Service {
         Program::new(AGENT)
             .arg("service")
             .arg(folder)
-            .args(["--probe", "--socket", &status.to_string()])
+            .args(["--socket", &status.to_string()])
             .args(["--commands", &commands.to_string()])
+            .args(std::env::var_os(REAL_CARD).is_none().then_some("--probe"))
             .stderr(log.try_clone().unwrap())
             .stdout(log)
             .spawn()
@@ -226,6 +229,10 @@ fn with_secret(join: &Join) -> SpaceKey {
         join: join.clone(),
         secret: Some(JoinSecret::generate()),
     }
+}
+
+fn json_changes(changes: Value) -> managed::Changes {
+    std::sync::Arc::new(Mutex::new(changes))
 }
 
 fn real_server(name: &str, settings: &Settings) -> TestServer {
@@ -459,6 +466,7 @@ async fn the_old_space_stays_until_the_new_one_lets_us_in() {
 async fn joining_during_a_pause_does_not_end_it() {
     let old = FakeServer::start(300, Default::default()).await;
     let new = FakeServer::start(300, Default::default()).await;
+    new.say(json!({"network": {"name": "work"}}));
     let service = Service::start("paused").await;
     service.join(&old.join).await;
     service.connected().await;
@@ -468,8 +476,148 @@ async fn joining_during_a_pause_does_not_end_it() {
     assert_eq!(server_of(&state.space), new.join.address);
     assert_eq!(state.phase, Phase::Paused);
     assert_eq!(service.log().matches("using signed snapshot").count(), 1);
+    // `meshnet use work` needs a name, and the server has said it.
+    assert_eq!(state.space.unwrap().name, Some("work".into()));
     service.does(Command::Resume).await;
     service.connected().await;
+}
+
+/// A server that is somebody else's by now, or an old copy of it, could bring back a right that
+/// was taken away. Which way we came from does not matter.
+#[tokio::test]
+async fn an_older_answer_is_refused_whatever_happened_in_between() {
+    let old = FakeServer::start(300, Default::default()).await;
+    let new = FakeServer::start(300, Default::default()).await;
+    new.say(json!({"version": 9}));
+    let service = Service::start("older").await;
+    service.join(&old.join).await;
+    service.connected().await;
+    service.join(&new.join).await;
+    service.until(|state| state.joining.is_none()).await;
+    service.connected().await;
+    let more = json!({"version": 3,
+        "peers": [{"id": 2, "name": "desk", "address": "10.77.0.3",
+            "path_id": Identity::generate().id().to_string(),
+            "tunnel_key": PrivateKey::generate().public_key().to_string()}],
+        "rules": [{"source": 2, "destination": 1, "service": "tcp/22"}]});
+    new.say(more);
+    // Right after the change of space, nobody has asked the new server in vain yet.
+    service.says("version 3, older than the version 9", 1).await;
+
+    let old_one = |state: &State| {
+        let why = state
+            .why
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        why.contains("version 3, older than the version 9")
+    };
+    service.does(Command::Pause).await;
+    service.does(Command::Resume).await;
+    assert_eq!(service.until(old_one).await.phase, Phase::Connecting);
+    let state = service.does(Command::Look).await;
+    let [here, there] = [0, 1].map(|n| state.spaces[n].id.to_string());
+    service.does(Command::Use { space: there }).await;
+    service.until(|state| state.joining.is_none()).await;
+    service.connected().await;
+    service
+        .does(Command::Use {
+            space: here.clone(),
+        })
+        .await;
+    let refused = |state: &State| {
+        let why = state.joining.as_ref().and_then(|new| new.why.as_ref());
+        why.is_some_and(|why| why.to_string().contains("older than the version 9"))
+    };
+    assert_eq!(service.until(refused).await.phase, Phase::Connected);
+    // Not even whoever forgets the space and joins it again.
+    service.does(Command::Leave { space: Some(here) }).await;
+    service.join(&new.join).await;
+    service.until(refused).await;
+    let log = service.log();
+    assert!(!log.contains("peers: 1"), "{log}");
+}
+
+/// Such as a firewall that swallows everything.
+#[tokio::test]
+async fn a_server_that_never_answers_is_a_reason() {
+    let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let join = Join {
+        address: silent.local_addr().unwrap().to_string(),
+        server: Identity::generate().id(),
+        tls: ClientTls::PublicCa,
+    };
+    let service = Service::start("silent").await;
+    service.join(&join).await;
+    let start = Instant::now();
+    let state = service.until(|state| state.why.is_some()).await;
+    // Long before `meshnet join` stops looking, which is after 20 seconds.
+    assert!(
+        start.elapsed() < Duration::from_secs(15),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(state.phase, Phase::Connecting);
+    let why = state.why.unwrap().to_string();
+    assert!(why.contains("has not answered yet"), "{why}");
+    // Whoever brings the right key does not have to wait for this question to end.
+    let server = FakeServer::start(300, Default::default()).await;
+    service.join(&server.join).await;
+    service
+        .does(Command::Leave {
+            space: Some(state.space.unwrap().id.to_string()),
+        })
+        .await;
+    service.connected().await;
+}
+
+/// The space has moved to another address, and somebody decides to stay with the old one.
+#[tokio::test]
+async fn whoever_chooses_the_space_in_use_calls_the_other_one_off() {
+    let server = FakeServer::start(300, Default::default()).await;
+    let line = Line::to(&server.join).await;
+    let other = FakeServer::start(300, json_changes(json!({"state": "pending"}))).await;
+    let service = Service::start("stays").await;
+    service.join(&server.join).await;
+    let (state, _) = service.connected().await;
+    let here = state.space.unwrap().id.to_string();
+
+    line.cut(true);
+    let state = service.join(&line.join).await;
+    let joining = state
+        .joining
+        .expect("the old way stays until the new one works");
+    assert_eq!(joining.space.id.to_string(), here);
+    assert_eq!(joining.space.server.to_string(), line.join.address);
+    let state = service
+        .does(Command::Use {
+            space: here.clone(),
+        })
+        .await;
+    assert_eq!((state.phase, &state.joining), (Phase::Connected, &None));
+    assert_eq!(server_of(&state.space), server.join.address);
+
+    // And another space, which then hears nothing of us any more.
+    service.join(&other.join).await;
+    let waits = |state: &State| {
+        state
+            .joining
+            .as_ref()
+            .is_some_and(|new| new.phase == Phase::Waiting)
+    };
+    service.until(waits).await;
+    let state = service.does(Command::Use { space: here }).await;
+    assert_eq!((state.phase, state.joining), (Phase::Connected, None));
+    let asked = || other.registrations.lock().unwrap().len();
+    // One question may be on its way.
+    sleep(Duration::from_secs(1)).await;
+    let before = asked();
+    other.say(json!({}));
+    sleep(Duration::from_secs(7)).await;
+    assert_eq!(asked(), before, "it goes on asking");
+    let state = service.does(Command::Look).await;
+    assert_eq!(server_of(&state.space), server.join.address);
+    assert_eq!(service.log().matches("using signed snapshot").count(), 1);
 }
 
 #[tokio::test]
@@ -746,17 +894,29 @@ async fn a_damaged_list_is_not_replaced() {
     let good = fs::read_to_string(service.spaces_file()).unwrap();
     let damaged = good.replace("\"in_use\"", "\"in_use");
     fs::write(service.spaces_file(), &damaged).unwrap();
+    // Left behind by a power cut, with the same secrets.
+    let unfinished = service.folder.0.join("spaces.json.new");
+    fs::write(&unfinished, &good[..good.len() - 2]).unwrap();
     service.restart().await;
     let state = service.does(Command::Look).await;
     assert_eq!(state.phase, Phase::Failed);
-    assert!(
-        state
-            .why
-            .unwrap()
-            .to_string()
-            .contains("is damaged at line")
-    );
-    service.refuses(join(&key), RefusedKind::Failed).await;
+    let why = state.why.unwrap().to_string();
+    assert!(why.contains("is damaged at line"), "{why}");
+    assert!(!unfinished.exists());
+    // "In no space" would be a lie.
+    for command in [
+        join(&key),
+        Command::Pause,
+        Command::Resume,
+        Command::Leave { space: None },
+        Command::Use {
+            space: "0123456789abcdef".into(),
+        },
+    ] {
+        let refused = service.tell(command).await.refused.expect("not refused");
+        assert_eq!(refused.kind, RefusedKind::Failed);
+        assert!(refused.text.to_string().contains("is damaged at line"));
+    }
     assert_eq!(fs::read_to_string(service.spaces_file()).unwrap(), damaged);
     // Somebody repairs it, and nobody has to start anything again.
     fs::write(service.spaces_file(), &good).unwrap();
@@ -890,4 +1050,136 @@ async fn a_signal_ends_it_and_its_places_are_gone() {
         assert!(!Path::new(&place.to_string()).exists());
     }
     assert!(service.log().ends_with("stopped\n"), "{}", service.log());
+}
+
+/// What a card does cannot be seen without one. So here the test runs once more, as root and in
+/// a network of its own, where nothing leads outside.
+#[cfg(target_os = "linux")]
+mod card {
+    use super::*;
+
+    fn ip(arguments: &str) -> String {
+        let output = Program::new("ip").args(arguments.split(' ')).output();
+        let output = output.expect("no program `ip`");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// The address of the card, or nothing.
+    fn card() -> String {
+        let found = ip("-o -4 addr show meshnet0");
+        let mut words = found.split_whitespace().skip_while(|word| *word != "inet");
+        words.nth(1).unwrap_or_default().to_owned()
+    }
+
+    #[test]
+    fn it_stays_while_nothing_may_pass() {
+        let may_open = |path| {
+            fs::File::options()
+                .read(true)
+                .write(true)
+                .open(path)
+                .is_ok()
+        };
+        if std::env::var_os(REAL_CARD).is_some() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(story());
+        } else if fs::read("/proc/1/environ").is_err() || !may_open("/dev/net/tun") {
+            eprintln!("NOT TESTED: this needs root and /dev/net/tun");
+        } else {
+            let output = Program::new("unshare")
+                .args([
+                    "--net",
+                    "sh",
+                    "-c",
+                    "ip link set lo up && exec \"$@\"",
+                    "sh",
+                ])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "card::it_stays_while_nothing_may_pass",
+                    "--nocapture",
+                ])
+                .env(REAL_CARD, "1")
+                .output()
+                .unwrap();
+            let said =
+                String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && said.contains("1 passed"),
+                "{said}"
+            );
+        }
+    }
+
+    async fn story() {
+        assert_eq!(card(), "", "this is not a network of our own");
+        let server = FakeServer::start(8, Default::default()).await;
+        let line = Line::to(&server.join).await;
+        let service = Service::start("card").await;
+        // Another network has our addresses. The space has a name all the same.
+        ip("link add st15 type dummy");
+        ip("addr add 10.77.0.200/25 dev st15");
+        ip("link set st15 up");
+        service.join(&line.join).await;
+        let state = service.phase(Phase::Failed).await;
+        let why = state.why.unwrap().to_string();
+        assert!(
+            why.starts_with("another network is in the way: 10.77.0.128/25 on card st15 lies"),
+            "{why}"
+        );
+        assert_eq!(state.space.unwrap().name, Some("home".into()));
+        assert_eq!(card(), "");
+        ip("link del st15");
+        service.connected().await;
+        assert_eq!(card(), "10.77.0.2/24");
+
+        // Without the card, programs would send what is for the space out unencrypted.
+        let swallows = || {
+            let way = ip("route get 10.77.0.50");
+            assert!(way.contains("dev meshnet0"), "{way}\n{}", service.log());
+            let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+            socket.send_to(b"secret", "10.77.0.50:9").unwrap();
+        };
+        line.cut(true);
+        service.phase(Phase::CutOff).await;
+        swallows();
+        line.cut(false);
+        service.connected().await;
+        server.say(json!({"state": "removed"}));
+        service.phase(Phase::Refused).await;
+        swallows();
+        sleep(Duration::from_secs(2)).await;
+        swallows();
+        assert_eq!(card(), "10.77.0.2/24");
+
+        // Let in again, with another address. Two cards at once cannot be.
+        server.say(json!({"version": 2, "device": {"address": "10.77.0.7"}}));
+        service.join(&line.join).await;
+        service.connected().await;
+        assert_eq!(card(), "10.77.0.7/24");
+
+        // Another space with the same addresses. Our own card is not in its way.
+        let twin = FakeServer::start(300, Default::default()).await;
+        service.join(&twin.join).await;
+        service
+            .until(|state| state.joining.is_none() && state.status.is_some())
+            .await;
+        assert_eq!(card(), "10.77.0.2/24");
+
+        let gone = async |when: &str| {
+            let start = Instant::now();
+            while !card().is_empty() {
+                assert!(start.elapsed() < PATIENCE, "the card stays after {when}");
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        service.does(Command::Pause).await;
+        gone("a pause").await;
+        service.does(Command::Resume).await;
+        service.connected().await;
+        assert_eq!(card(), "10.77.0.2/24");
+        service.does(Command::Leave { space: None }).await;
+        gone("leaving").await;
+    }
 }
