@@ -4,6 +4,8 @@
 //! refused what is not allowed, so everything from the virtual network to our own address there
 //! may come in. Windows does not take a packet for that address on another card.
 
+use std::time::Duration;
+
 use meshnet_engine::Device;
 
 use super::run;
@@ -11,6 +13,9 @@ use super::run;
 pub(crate) const RULE: &str = "MeshNet network";
 /// Of an installation from before there was a service.
 pub(crate) const RULE_FROM_BEFORE: &str = "MeshNet ping";
+
+/// For one answer of the firewall. No packet passes meanwhile, and the service does not stop.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 /// Closes when it is dropped.
 pub(crate) struct Door(());
@@ -20,7 +25,7 @@ impl Door {
     pub(crate) fn open(own: &Device, say: impl Fn(String)) -> Option<Self> {
         // One that a killed run has left behind may be for another address.
         remove(RULE);
-        match run("netsh.exe", &rule_for(own)) {
+        match run("netsh.exe", &rule_for(own), PATIENCE) {
             Ok(()) => Some(Self(())),
             Err(why) => {
                 say(format!(
@@ -62,6 +67,7 @@ pub(crate) fn remove(rule: &str) {
     let _ = run(
         "netsh.exe",
         &["advfirewall", "firewall", "delete", "rule", &name],
+        PATIENCE,
     );
 }
 

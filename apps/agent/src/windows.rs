@@ -12,6 +12,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     ptr,
+    thread::sleep,
+    time::{Duration, Instant},
 };
 
 use windows_sys::{
@@ -67,12 +69,29 @@ fn system_program(name: &str) -> PathBuf {
     PathBuf::from(folder).join(name)
 }
 
-fn run(program: &str, arguments: &[impl AsRef<OsStr>]) -> Result<(), String> {
-    let output = Command::new(system_program(program))
+/// Whoever calls this waits, and with it perhaps everything else. So a program that hangs is
+/// ended after a while.
+fn run(program: &str, arguments: &[impl AsRef<OsStr>], patience: Duration) -> Result<(), String> {
+    let failed = |error| format!("cannot run {program}: {error}");
+    let mut child = Command::new(system_program(program))
         .args(arguments)
         .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("cannot run {program}: {error}"))?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(failed)?;
+    let start = Instant::now();
+    // The few lines that it says fit into the pipes. Nobody has to read them meanwhile.
+    while child.try_wait().map_err(failed)?.is_none() {
+        if start.elapsed() >= patience {
+            let _ = child.kill();
+            return Err(format!(
+                "{program} does not end, not even after {patience:?}"
+            ));
+        }
+        sleep(Duration::from_millis(10));
+    }
+    let output = child.wait_with_output().map_err(failed)?;
     match output.status.success() {
         true => Ok(()),
         // Its words are in the language and the letters of this Windows.
@@ -88,4 +107,22 @@ fn run(program: &str, arguments: &[impl AsRef<OsStr>]) -> Result<(), String> {
 /// Whether both lead to the same place. Windows does not look at capitals.
 fn is_same(a: &Path, b: &Path) -> bool {
     a.as_os_str().eq_ignore_ascii_case(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_program_that_hangs_holds_up_nobody() {
+        let start = Instant::now();
+        let hangs = ["-n", "60", "127.0.0.1"];
+        let error = run("ping.exe", &hangs, Duration::from_millis(300)).unwrap_err();
+        assert!(error.contains("does not end"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(10));
+        let quick = ["-n", "1", "127.0.0.1"];
+        run("ping.exe", &quick, Duration::from_secs(20)).unwrap();
+        let error = run("ping.exe", &["-x"], Duration::from_secs(20)).unwrap_err();
+        assert!(error.contains("ends with 1"), "{error}");
+    }
 }

@@ -34,6 +34,8 @@ use crate::{
 /// Of the installation from before.
 const TASK: &str = r"\MeshNet";
 const PATIENCE: Duration = Duration::from_secs(40);
+/// A slow answer must not look like "there is no such task".
+const PATIENCE_WITH_TASKS: Duration = Duration::from_secs(60);
 
 /// What the task was started with.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,7 +217,7 @@ impl ThisComputer {
 }
 
 fn task(arguments: &[&str]) -> Result<(), String> {
-    run("schtasks.exe", arguments)
+    run("schtasks.exe", arguments, PATIENCE_WITH_TASKS)
 }
 
 fn is_a_task() -> bool {
