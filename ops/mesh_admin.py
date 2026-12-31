@@ -140,13 +140,17 @@ def allow_ping(admin, ids):
 
 def relay_pairs(admin):
     """The systemd environment file that tells the relay who may talk through it."""
+    # The rules first: a device that goes in between is left out, and nobody gets in.
+    rules = admin.request("GET", "rules")["rules"]
     ids = {device["id"]: device["path_id"]
            for device in admin.request("GET", "devices?state=approved")["devices"]}
     pairs = set()
-    for rule in admin.request("GET", "rules")["rules"]:
+    for rule in rules:
         destination = rule["destination"]
         if isinstance(destination, dict):
             destination = destination["gateway"]
+        if rule["source"] not in ids or destination not in ids:
+            continue
         pair = ids[rule["source"]], ids[destination]
         if not all(re.fullmatch("[0-9a-f]{64}", path) for path in pair):
             raise ValueError("unexpected path_id in the answer")

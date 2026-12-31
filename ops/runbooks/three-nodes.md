@@ -32,7 +32,9 @@
 cargo build --release --locked -p meshnet-control -p meshnet-relay
 
 useradd --system --user-group --home-dir /var/lib/meshnet --shell /usr/sbin/nologin meshnet
+useradd --system --user-group --home-dir /var/lib/meshnet-relay --shell /usr/sbin/nologin meshnet-relay
 install -d -o meshnet -g meshnet -m 700 /var/lib/meshnet
+install -d -o meshnet-relay -g meshnet-relay -m 700 /var/lib/meshnet-relay
 install -d /opt/meshnet
 install -m 755 target/release/meshnet-control target/release/meshnet-relay /opt/meshnet/
 install -m 644 ops/mesh_admin.py /opt/meshnet/
@@ -43,6 +45,8 @@ systemctl daemon-reload
 meshnet-admin init home 10.214.87.0/24
 ```
 
+中继和控制端各用一个账户：直接面对公网的中继即使被攻破，也读不到管理令牌。
+
 `init` 每个网络只做一次，网段以后不能改。管理令牌存在 `/var/lib/meshnet/control/admin.token`，不要外传。
 
 ### 1.2 告诉设备中继在哪里
@@ -50,7 +54,7 @@ meshnet-admin init home 10.214.87.0/24
 先生成中继证书，再把它的指纹写进控制端设置。`name` 必须是 `meshnet-relay`，与 `meshnet-relay.service` 一致。
 
 ```sh
-tls=$(runuser -u meshnet -- /opt/meshnet/meshnet-relay new-certificate /var/lib/meshnet/relay)
+tls=$(runuser -u meshnet-relay -- /opt/meshnet/meshnet-relay new-certificate /var/lib/meshnet-relay/tls)
 cat >> /var/lib/meshnet/control/control.toml <<END
 stun_server = "VPS_IP:23478"
 relay = { address = "VPS_IP:28080", name = "meshnet-relay", $tls }

@@ -56,6 +56,7 @@ This is the part we got wrong first ([decision 0012](../../records/decisions/001
 |---|---|
 | No connection, a timeout, an error such as 502, an answer that is not valid, a 403 from a proxy | Goes on with what it has, says so once, and asks again every five seconds |
 | Still nothing when the **lease** ends. The admin sets its length, 24 hours if you do not change it | Stops the engine. Nothing passes. **The card stays**, or programs would send packets for the virtual network out unencrypted. It goes on when the server answers |
+| A valid answer that this device cannot use, such as a relay without TLS | Stops the engine, since the old rights are no longer current. The card stays. It says why once, and asks again every five seconds |
 | A refusal: HTTP 403 with the server's own word `not_registered`, `pending`, `rejected` or `removed`, or 409 with `other_tunnel_key` | Ends with exit code 1. The card disappears |
 
 The lease is counted from *before* the question was sent, with a clock that nobody can set and that goes on while the computer sleeps. The agent looks at it before every packet.

@@ -51,6 +51,8 @@ The options in bold.
 
 **A new version is no reason to start again.** Each change raises the version for everybody, so at first each one rebuilt the engine on every device. Now the agent compares its own config before and after.
 
+**An answer that we cannot use is no refusal.** The third version ended when the config parser refused a signed snapshot, and took the card with it. An independent test found a way there: a config file refuses a name in which somebody may have pasted a key, and a device name of 43 letters looks like one. So one approved newcomer could switch off every device it shared a rule with. Now such a name is replaced, and whatever else cannot be used stops the traffic but neither the agent nor the card. What programs send in the meantime is thrown away, so nothing old goes out later.
+
 Two copies of the program with the first change reversed fail the tests: without the look at the lease, `after_the_lease_it_waits_and_goes_on_with_a_new_one`; without the end after a refusal, both tests that remove a device.
 
 ## What this does not solve

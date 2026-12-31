@@ -140,8 +140,13 @@ and needs single quotes around it"
     is_name "$name" ||
         fail "a name has 1 to 63 of a-z, 0-9 and -, and no - at the ends. Give one after the join line"
     # Whoever can write there could replace a program that runs as root.
-    [ -z "$(find -H "$bin" -maxdepth 0 \( ! -uid 0 -o -perm -002 \))" ] ||
-        fail "other users can write to $bin. It must belong to root"
+    [ -z "$(find -H "${bin%/*}" "$bin" -maxdepth 0 \
+        \( ! -uid 0 -o -perm -002 -o -perm -020 ! -gid 0 \))" ] ||
+        fail "other users can write to $bin or the folder above. Both must belong to root alone"
+    for program in meshnet meshnet-agent; do
+        [ -e "$unit" ] || [ ! -e "$bin/$program" ] ||
+            fail "$bin/$program is there already, and not from this installer. Remove it first"
+    done
 
     here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
     trap 'rm -f "$bin/.meshnet.new" "$bin/.meshnet-agent.new"' EXIT
@@ -170,7 +175,8 @@ and needs single quotes around it"
 }
 
 uninstall() {
-    if [ -e "$unit" ]; then systemctl disable --now --quiet "$service"; fi
+    [ -e "$unit" ] || fail "the MeshNet agent is not installed"
+    systemctl disable --now --quiet "$service"
     rm -f "$unit" "$settings" "$bin/meshnet" "$bin/meshnet-agent"
     systemctl daemon-reload
     echo "The MeshNet agent is removed."

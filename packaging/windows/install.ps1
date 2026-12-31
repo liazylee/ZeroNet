@@ -113,6 +113,10 @@ function Get-AgentTask {
     Get-ScheduledTask -TaskPath '\' -TaskName $taskName -ErrorAction SilentlyContinue
 }
 
+function Remove-AgentTask {
+    if (Get-AgentTask) { Unregister-ScheduledTask -TaskPath '\' -TaskName $taskName -Confirm:$false }
+}
+
 function Stop-Agent {
     $task = Get-AgentTask
     # Or it could start again while its files are replaced.
@@ -189,6 +193,8 @@ function Install-Agent([string]$line, [string]$name) {
     Get-RunnerText $line $name | Set-Content -LiteralPath $runner -Encoding ascii
     # So that the log begins with this start.
     if (Test-Path -LiteralPath $log) { Move-Item -LiteralPath $log -Destination $oldLog -Force }
+    # Not just replaced: rights that somebody else may have on an older one must go too.
+    Remove-AgentTask
     [void](Register-ScheduledTask -TaskPath '\' -TaskName $taskName -InputObject (New-AgentTask) -Force)
     Start-ScheduledTask -TaskPath '\' -TaskName $taskName
     Write-Host "The MeshNet agent is installed, with the name $name. It starts with Windows."
@@ -227,9 +233,12 @@ function Show-Progress {
 
 function Uninstall-Agent {
     Stop-Agent
-    if (Get-AgentTask) { Unregister-ScheduledTask -TaskPath '\' -TaskName $taskName -Confirm:$false }
+    Remove-AgentTask
     Remove-PingRule
-    foreach ($path in $programs, $log, $oldLog) {
+    $ours = @($programs)
+    # A folder of somebody else could lead elsewhere.
+    if ((Test-Path -LiteralPath $data) -and (Test-PrivateFolder $data)) { $ours += $log, $oldLog }
+    foreach ($path in $ours) {
         if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path -Recurse -Force }
     }
     Write-Host 'The MeshNet agent is removed.'

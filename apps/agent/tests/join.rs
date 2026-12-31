@@ -209,6 +209,30 @@ async fn a_new_key_of_a_peer_counts_and_an_older_version_does_not() {
     running.says_times("using signed snapshot", 3).await;
 }
 
+/// What cannot be used takes the old permissions away, but not the agent itself.
+#[tokio::test]
+async fn an_answer_that_cannot_be_used_stops_the_traffic_and_not_the_agent() {
+    let laptop = device("agent-stubborn");
+    let changes = Changes::default();
+    let set = |version: u64, tls: &str| {
+        let relay = json!({"address": "127.0.0.1:9", "name": "relay", "tls": tls});
+        *changes.lock().unwrap() = json!({"version": version, "relay": relay});
+    };
+    set(1, "public-ca");
+    let mut running = Running::connect(&laptop.0, &fake_server(300, changes.clone()).await);
+    running.says("using signed snapshot").await;
+    set(2, "none");
+    running
+        .says("so nothing passes: managed connections require a TLS relay")
+        .await;
+    // It asks again, and says so only once.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert_eq!(running.log().matches("nothing passes").count(), 1);
+    assert_eq!(running.child.try_wait().unwrap(), None);
+    set(3, "public-ca");
+    running.says_times("using signed snapshot", 2).await;
+}
+
 /// What the fake server says differently from its usual snapshot.
 type Changes = Arc<Mutex<Value>>;
 

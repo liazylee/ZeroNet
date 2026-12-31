@@ -4,17 +4,19 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
-User=meshnet
-Group=meshnet
+# Not the account of the control server: whoever breaks into the relay finds no admin token.
+User=meshnet-relay
+Group=meshnet-relay
 UMask=0077
-StateDirectory=meshnet
+StateDirectory=meshnet-relay
 StateDirectoryMode=0700
 # MESHNET_PAIRS holds one "--allow A:B" for each pair of devices that share a rule.
 # `meshnet-admin` writes the file. Without it, the relay runs and forwards for nobody.
-EnvironmentFile=-/var/lib/meshnet/relay-pairs.env
-ExecStart=/opt/meshnet/meshnet-relay --tls /var/lib/meshnet/relay --listen 0.0.0.0:28080 --stun 0.0.0.0:23478 --name meshnet-relay $MESHNET_PAIRS
+EnvironmentFile=-/etc/meshnet/relay-pairs.env
+ExecStart=/opt/meshnet/meshnet-relay --tls /var/lib/meshnet-relay/tls --listen 0.0.0.0:28080 --stun 0.0.0.0:23478 --name meshnet-relay $MESHNET_PAIRS
 # It reports traffic every two seconds while devices talk, about 100 MB a day for 40 pairs.
 StandardOutput=null
+StandardError=journal
 Restart=on-failure
 RestartSec=2s
 
