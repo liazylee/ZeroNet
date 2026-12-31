@@ -8,7 +8,7 @@ use std::{
     path::Path,
     process::{Child, Command},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
     },
     time::Duration,
@@ -167,7 +167,7 @@ async fn an_outage_is_survived_and_a_removal_is_not() {
 #[tokio::test]
 async fn after_the_lease_it_waits_and_goes_on_with_a_new_one() {
     let laptop = device("agent-patient");
-    let line = Line::to(&short_leases(6).await).await;
+    let line = Line::to(&fake_server(6, Changes::default()).await).await;
     let mut running = Running::connect(&laptop.0, &line.join);
     // Renewing works, so more time passes than one lease has.
     running.says("using signed snapshot").await;
@@ -180,10 +180,44 @@ async fn after_the_lease_it_waits_and_goes_on_with_a_new_one() {
     running.says_times("using signed snapshot", 2).await;
 }
 
-/// The real server gives no lease below five minutes. This one speaks the same way, and
-/// knows a single device that is always a member.
-async fn short_leases(seconds: u32) -> Join {
-    let folder = TestFolder::new("agent-short-leases");
+/// The rules alone do not say whom they are about. And no signature makes an older version
+/// good again, also not after the engine was built anew.
+#[tokio::test]
+async fn a_new_key_of_a_peer_counts_and_an_older_version_does_not() {
+    let laptop = device("agent-watchful");
+    let desk = Identity::generate().id().to_string();
+    let changes = Changes::default();
+    let set = |version: u64, key: &PrivateKey| {
+        *changes.lock().unwrap() = json!({
+            "version": version,
+            "peers": [{"id": 2, "name": "desk", "address": "10.77.0.3", "path_id": desk,
+                "tunnel_key": key.public_key().to_string()}],
+            "rules": [{"source": 1, "destination": 2, "service": "ping"}]
+        });
+    };
+    let (old, new) = (PrivateKey::generate(), PrivateKey::generate());
+    set(5, &old);
+    let mut running = Running::connect(&laptop.0, &fake_server(300, changes.clone()).await);
+    running.says("using signed snapshot").await;
+    set(6, &new);
+    running.says_times("using signed snapshot", 2).await;
+    set(5, &old);
+    running.says("version 5, older than the version 6").await;
+    assert_eq!(running.log().matches("using signed snapshot").count(), 2);
+    assert_eq!(running.child.try_wait().unwrap(), None);
+    set(7, &old);
+    running.says_times("using signed snapshot", 3).await;
+}
+
+/// What the fake server says differently from its usual snapshot.
+type Changes = Arc<Mutex<Value>>;
+
+/// The real server gives no lease below five minutes and never goes back. This one speaks
+/// the same way, and knows a single device that is always a member.
+async fn fake_server(seconds: u32, changes: Changes) -> Join {
+    static NUMBER: AtomicU32 = AtomicU32::new(0);
+    let number = NUMBER.fetch_add(1, Relaxed);
+    let folder = TestFolder::new(&format!("agent-fake-server-{number}"));
     let certificate = Certificate::make(&folder.0).unwrap();
     let key = Identity::generate();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -198,14 +232,20 @@ async fn short_leases(seconds: u32) -> Join {
             let (tcp, _) = listener.accept().await.unwrap();
             // Whoever cuts the line can end this at any point.
             if let Ok(stream) = acceptor.accept(tcp).await {
-                let _ = answer(stream, &key, seconds).await;
+                let changes = changes.lock().unwrap().clone();
+                let _ = answer(stream, &key, seconds, changes).await;
             }
         }
     });
     join
 }
 
-async fn answer(mut stream: Stream, key: &Identity, lease_seconds: u32) -> io::Result<()> {
+async fn answer(
+    mut stream: Stream,
+    key: &Identity,
+    lease_seconds: u32,
+    changes: Value,
+) -> io::Result<()> {
     let mut asked = Vec::new();
     while !asked.windows(4).any(|end| end == b"\r\n\r\n") {
         if stream.read_buf(&mut asked).await? == 0 {
@@ -216,15 +256,18 @@ async fn answer(mut stream: Stream, key: &Identity, lease_seconds: u32) -> io::R
     let (_, proof) = asked.split_once("MeshNet ").unwrap();
     let proof: Vec<_> = proof.split('.').collect();
     let (signature, document) = if asked.starts_with("GET") {
-        let snapshot: Snapshot = serde_json::from_value(json!({
+        let mut snapshot = json!({
             "format": FORMAT, "generation": "9f3c5a0b7d21e846", "version": 1,
             "request": proof[2], "issued_at": 1, "lease_seconds": lease_seconds,
             "network": {"name": "home", "prefix": PREFIX},
             "device": {"id": 1, "name": "laptop", "path_id": proof[0],
                 "address": "10.77.0.2", "publishes": []},
             "stun_server": null, "relay": null, "peers": [], "rules": []
-        }))
-        .unwrap();
+        });
+        for (field, value) in changes.as_object().into_iter().flatten() {
+            snapshot[field] = value.clone();
+        }
+        let snapshot: Snapshot = serde_json::from_value(snapshot).unwrap();
         let signed = snapshot.sign(key);
         (signed.signature.to_string(), signed.document)
     } else {
