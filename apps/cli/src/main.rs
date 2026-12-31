@@ -28,10 +28,10 @@ const USAGE: &str = "usage:
                        join the space that this key is for. The admin's page shows the key.
                        A space that is in use already stays until the new one lets you in
   meshnet spaces       the spaces that this device remembers
-  meshnet use <space>  go back to one of them, by its name or id
+  meshnet use <space>  go back to one of them, by its name, id or address
   meshnet leave [<space>]
                        forget the space in use, or another one
-  meshnet pause        nothing passes until you resume, or the computer starts again
+  meshnet pause        nothing passes until you resume, or restart the computer
   meshnet resume
 
   meshnet status       what this device is doing
@@ -43,9 +43,14 @@ options:
                        with the others the state of the service
   --socket <place>     where the agent answers, if it was started with the same option
   --commands <place>   where the service takes commands, if it was started with the same option
+  --version, --help
+
+On Linux only root can change something. Put sudo before join, use, leave, pause and resume.
 
 exit code: 0 good, 1 a problem, 2 wrong usage, 3 nobody answers: MeshNet is not running,
            4 it runs, but is not connected, such as while it waits for the admin";
+
+const VERSION: &str = concat!("meshnet ", env!("CARGO_PKG_VERSION"));
 
 /// Scripts rely on these numbers.
 mod exit {
@@ -99,11 +104,16 @@ impl Places {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    if arguments
-        .iter()
-        .any(|word| word == "--help" || word == "-h")
-    {
+    let has = |wanted: [&str; 2]| {
+        arguments
+            .iter()
+            .any(|word| wanted.map(|w| word == w).contains(&true))
+    };
+    if has(["--help", "-h"]) || arguments == ["help"] {
         return print(USAGE, exit::GOOD).into();
+    }
+    if has(["--version", "-V"]) {
+        return print(VERSION, exit::GOOD).into();
     }
     match parse(arguments) {
         Ok(request) => run(&request).await.into(),

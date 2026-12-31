@@ -93,6 +93,13 @@ pub fn finding(state: &State, places: &Places) -> Finding {
                 fingerprint(state)
             ),
         ),
+        // Its own files, then.
+        Phase::Failed if state.space.is_none() => problem(
+            "service",
+            why("something is in the way"),
+            "repair or remove what it names. A removed list of spaces begins empty, and removed \
+             keys mean a new device. The service looks again every few seconds",
+        ),
         Phase::Failed | Phase::Unknown => problem(
             about,
             format!(
@@ -159,7 +166,7 @@ pub fn view(state: &State, places: &Places) -> String {
         String::new(),
     ];
     let mut line = |about: &str, text: &str| lines.push(format!("{about:<9}{text}"));
-    line("space", &finding.seen);
+    line(&finding.about, &finding.seen);
     if let Some(advice) = &finding.advice {
         line("to do", advice);
     }
@@ -174,7 +181,7 @@ pub fn view(state: &State, places: &Places) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use meshnet_telemetry::ThisDevice;
 
     use super::*;
@@ -192,7 +199,7 @@ mod tests {
         Phase::Unknown,
     ];
 
-    fn state(phase: Phase, why: Option<&str>) -> State {
+    pub(crate) fn state(phase: Phase, why: Option<&str>) -> State {
         let space = Space {
             id: "0101010101010101".into(),
             name: Some("home".into()),
@@ -224,6 +231,7 @@ mod tests {
             (Phase::Paused, "meshnet resume"),
             (Phase::Refused, "each minute"),
             (Phase::CutOff, "whether the control server runs"),
+            (Phase::Failed, "remove what is in the way"),
         ] {
             let view = view(&state(phase, None), &places);
             assert!(view.contains(part), "{view}");
@@ -235,6 +243,13 @@ mod tests {
             let has_words = !matches!(phase, Phase::NoSpace | Phase::Connected | Phase::Paused);
             assert_eq!(finding.seen.contains("the words"), has_words, "{phase:?}");
         }
+        let mut damaged = state(Phase::Failed, Some("spaces.json is damaged"));
+        damaged.space = None;
+        let view = view(&damaged, &places);
+        assert!(
+            view.contains("spaces.json is damaged") && view.contains("begins empty"),
+            "{view}"
+        );
         // Not everything that is not there yet is a problem.
         let first = finding(&state(Phase::Connecting, None), &places);
         assert_eq!(first.level, Level::Note);

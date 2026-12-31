@@ -94,8 +94,8 @@ pub fn findings(status: &Status, state: Option<&State>, places: &Places) -> Vec<
     let is_managed = state.is_some();
     let mut all = agent(status);
     all.extend(state.and_then(|state| phase::joining(state, places)));
-    all.extend(addresses(status));
-    all.push(relay(status.relay.as_ref()));
+    all.extend(addresses(status, is_managed));
+    all.push(relay(status.relay.as_ref(), is_managed));
     all.extend(stun(status));
     if status.peers.is_empty() {
         all.push(if is_managed {
@@ -112,7 +112,7 @@ pub fn findings(status: &Status, state: Option<&State>, places: &Places) -> Vec<
     all.extend(status.peers.iter().map(|one| peer(one, status, is_managed)));
     all.extend(status.lans.iter().map(lan));
     all.extend(rules(status, is_managed));
-    all.extend(losses(status));
+    all.extend(losses(status, is_managed));
     all
 }
 
@@ -142,7 +142,7 @@ fn agent(status: &Status) -> Vec<Finding> {
     all
 }
 
-fn addresses(status: &Status) -> Vec<Finding> {
+fn addresses(status: &Status, is_managed: bool) -> Vec<Finding> {
     let about = "addresses";
     let network = &status.device.network;
     match status.clashes.as_deref() {
@@ -156,20 +156,27 @@ fn addresses(status: &Status) -> Vec<Finding> {
             .iter()
             .map(|clash| {
                 let judge = if clash.harms_us() { problem } else { note };
-                judge(about, clash.to_string(), clash.advice())
+                let advice = match is_managed {
+                    true => clash.advice_in_a_space(),
+                    false => clash.advice(),
+                };
+                judge(about, clash.to_string(), advice)
             })
             .collect(),
     }
 }
 
-fn relay(relay: Option<&Relay>) -> Finding {
+fn relay(relay: Option<&Relay>, is_managed: bool) -> Finding {
     let about = "relay";
     let Some(relay) = relay else {
-        return note(
-            about,
-            "none is configured",
-            "nothing, if every peer is reached directly. Otherwise set up a relay",
-        );
+        let advice = match is_managed {
+            true => {
+                "nothing, if every peer is reached directly. Otherwise ask the admin, whose server \
+                 can name one"
+            }
+            false => "nothing, if every peer is reached directly. Otherwise set up a relay",
+        };
+        return note(about, "none is configured", advice);
     };
     let address = &relay.address;
     match &relay.state {
@@ -180,7 +187,10 @@ fn relay(relay: Option<&Relay>) -> Finding {
         RelayState::Unknown => note(
             about,
             "not known whether it is connected, because there are no peers",
-            "add a peer",
+            match is_managed {
+                true => "nothing: this device uses it only for others, and there are none yet",
+                false => "add a peer",
+            },
         ),
         RelayState::NotConnected { for_seconds, .. } if *for_seconds < STARTING => note(
             about,
@@ -194,9 +204,34 @@ fn relay(relay: Option<&Relay>) -> Finding {
             let time = duration(*for_seconds);
             let seen = format!("not connected to {address} for {time}");
             match why {
-                Some(why) => problem(about, format!("{seen}: {}", why.text), advice(why.kind)),
+                Some(why) => {
+                    let advice = match is_managed {
+                        true => advice_in_a_space(why.kind),
+                        false => advice(why.kind),
+                    };
+                    problem(about, format!("{seen}: {}", why.text), advice)
+                }
                 None => problem(about, seen, "the agent's log may say more"),
             }
+        }
+    }
+}
+
+/// Where the relay is and how to recognise it comes from the admin's server.
+fn advice_in_a_space(kind: RelayProblemKind) -> &'static str {
+    match kind {
+        RelayProblemKind::Unreachable | RelayProblemKind::Silent => {
+            "check that this computer has internet, and that its network lets it out to this TCP \
+             port. If others cannot reach the relay either, tell the admin"
+        }
+        RelayProblemKind::NotProven => {
+            "ask the admin whether the relay's certificate has changed. If it has not, somebody on \
+             the way pretends to be the relay, and it is right not to connect"
+        }
+        RelayProblemKind::TlsFailed
+        | RelayProblemKind::NotARelay
+        | RelayProblemKind::LoginRefused => {
+            "tell the admin: what the control server says about the relay does not fit the relay"
         }
     }
 }
@@ -374,8 +409,20 @@ fn rules(status: &Status, is_managed: bool) -> Vec<Finding> {
     all
 }
 
-fn losses(status: &Status) -> Vec<Finding> {
+fn losses(status: &Status, is_managed: bool) -> Vec<Finding> {
     let dropped = &status.packets.dropped;
+    let (not_ours, old_keys) = match is_managed {
+        true => (
+            "nothing: they are thrown away. If there are many, tell the admin",
+            "nothing: a few are normal after a restart or a changed clock, and all are thrown \
+             away. If there are many, somebody sends rubbish",
+        ),
+        false => (
+            "check which address and which networks the configs of the peers give this device",
+            "nothing: a few are normal after a restart or a changed clock, and all are thrown \
+             away. If there are many, a config somewhere has an old key, or somebody sends rubbish",
+        ),
+    };
     let kinds = [
         (
             dropped.no_path,
@@ -405,13 +452,12 @@ fn losses(status: &Status) -> Vec<Finding> {
         (
             dropped.not_for_this_device,
             "arrived, but for an address that this device neither has nor publishes",
-            "check which address and which networks the configs of the peers give this device",
+            not_ours,
         ),
         (
             dropped.not_decryptable,
             "arrived, but could not be decrypted",
-            "nothing: a few are normal after a restart or a changed clock, and all are thrown \
-             away. If there are many, a config somewhere has an old key, or somebody sends rubbish",
+            old_keys,
         ),
         (
             dropped.unreadable,
@@ -730,6 +776,60 @@ mod tests {
             );
         }
         assert_eq!(found.len(), 7);
+    }
+
+    /// They have no config file, and other people's devices are not theirs to change.
+    #[test]
+    fn members_of_a_space_are_not_sent_to_a_config_file() {
+        let clash = |overlap| Clash {
+            network: "10.77.0.0/16".into(),
+            interface: Some("eth7".into()),
+            overlap,
+        };
+        let kinds = [
+            RelayProblemKind::Unreachable,
+            RelayProblemKind::Silent,
+            RelayProblemKind::NotProven,
+            RelayProblemKind::TlsFailed,
+            RelayProblemKind::NotARelay,
+            RelayProblemKind::LoginRefused,
+        ];
+        let not_connected = kinds.map(|kind| RelayState::NotConnected {
+            for_seconds: 60,
+            problem: Some(RelayProblem {
+                kind,
+                text: "words of the agent".into(),
+            }),
+        });
+        let states = [vec![RelayState::Unknown], not_connected.into()].concat();
+        let state = phase::tests::state(meshnet_telemetry::Phase::Connected, None);
+        for with_peers in [true, false] {
+            for relay in &states {
+                let mut status = healthy();
+                status.relay.as_mut().unwrap().state = relay.clone();
+                let overlaps = [Overlap::Same, Overlap::InsideOurs, Overlap::AroundOurs];
+                status.clashes = Some(overlaps.map(clash).into());
+                status.packets.incoming.refused = 1;
+                status.packets.outgoing.refused = 1;
+                status.packets.dropped.not_for_this_device = 1;
+                status.packets.dropped.not_decryptable = 1;
+                status.peers[0].last_answer_seconds = None;
+                status.peers[0].path = None;
+                status.peers.truncate(usize::from(with_peers));
+                let report = report(&findings(&status, Some(&state), &Places::default()));
+                for wrong in [
+                    "config",
+                    "[[peers]]",
+                    "add a",
+                    "--",
+                    "path_id",
+                    "virtual network and",
+                ] {
+                    assert!(!report.contains(wrong), "{wrong}: {report}");
+                }
+                assert!(report.contains("ask the admin"), "{report}");
+            }
+        }
     }
 
     #[test]

@@ -216,6 +216,100 @@ async fn join_waits_until_it_is_clear_how_it_went() {
     assert!(text.contains("another space in the meantime"), "{text}");
 }
 
+/// Another space may wait for its admin all the while. Whoever resumes means the one in use.
+#[tokio::test(flavor = "multi_thread")]
+async fn resume_is_about_the_space_in_use() {
+    let mut connecting = joining(Phase::Waiting, None);
+    connecting.phase = Phase::Connecting;
+    connecting.status = None;
+    // The same space can be both, if its server has moved.
+    let mut moved = connecting.clone();
+    moved.joining.as_mut().unwrap().space.id = HOME.into();
+    for before in [connecting, moved] {
+        let after = State {
+            joining: before.joining.clone(),
+            ..state(Phase::Connected)
+        };
+        let service = Service::start(vec![before.clone(), before, after]);
+        let (code, text, _) = service.meshnet(&["resume"]);
+        assert_eq!(
+            (code, service.heard()),
+            (0, vec![Command::Resume]),
+            "{text}"
+        );
+        assert!(
+            text.starts_with("This device is in the space home"),
+            "{text}"
+        );
+        assert!(!text.contains(FINGERPRINT), "{text}");
+    }
+}
+
+/// Not "remembers no space": they are all still in the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_that_cannot_be_read_is_not_an_empty_one() {
+    let damaged = State {
+        phase: Phase::Failed,
+        why: Some("spaces.json is damaged at line 3, column 9".into()),
+        ..alone()
+    };
+    let refused = Refused {
+        kind: RefusedKind::Failed,
+        text: damaged.why.clone().unwrap(),
+    };
+    let service = Service::start_with(vec![damaged], Some(refused));
+    let (_, status, _) = service.meshnet(&["status"]);
+    let (code, text, _) = service.meshnet(&["spaces"]);
+    assert_eq!((code, &text), (1, &status));
+    for words in [
+        &["pause"][..],
+        &["resume"],
+        &["leave"],
+        &["use", "home"],
+        &["leave", "home"],
+    ] {
+        let (code, _, error) = service.meshnet(words);
+        assert_eq!(code, 1, "{words:?}");
+        assert!(error.contains("is damaged at line 3"), "{words:?}: {error}");
+        assert!(!error.contains("no space"), "{words:?}: {error}");
+    }
+    assert!(status.contains("is damaged at line 3"), "{status}");
+    let (code, text, _) = service.meshnet(&["spaces", "--json"]);
+    let read: State = serde_json::from_str(&text).unwrap();
+    assert_eq!((code, read.phase), (1, Phase::Failed));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_from_a_later_service_is_said_in_its_words() {
+    let refused = Refused {
+        kind: RefusedKind::Unknown,
+        text: "come back tomorrow".into(),
+    };
+    let service = Service::start_with(vec![state(Phase::Connected)], Some(refused));
+    let (code, _, error) = service.meshnet(&["pause"]);
+    assert_eq!((code, error.trim_end()), (1, "error: come back tomorrow"));
+}
+
+#[test]
+fn it_explains_itself_and_says_who_may_change_something() {
+    let run = |word: &str| read(Program::new(PROGRAM).arg(word).output().unwrap());
+    for word in ["--help", "-h", "help"] {
+        let (code, text, _) = run(word);
+        assert_eq!(code, 0, "{word}");
+        assert!(
+            text.contains("meshnet join <key>") && text.contains("sudo"),
+            "{text}"
+        );
+    }
+    for word in ["--version", "-V"] {
+        let (code, text, _) = run(word);
+        assert_eq!(
+            (code, text.trim_end()),
+            (0, concat!("meshnet ", env!("CARGO_PKG_VERSION")))
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn nobody_looks_at_an_empty_terminal_for_ever() {
     let mut unreachable = state(Phase::Connecting);
@@ -269,6 +363,15 @@ async fn a_space_can_be_named_or_given_by_its_id() {
     for (word, id) in [("home", HOME), ("work", WORK), (WORK, WORK)] {
         let (_, text, error) = service.meshnet(&["use", word]);
         assert_eq!(service.heard(), [use_it(id)], "{word}: {text}{error}");
+    }
+    // One that has not let this device in has no name yet. Then its address will do, as in the
+    // key.
+    let mut nameless = state(Phase::Connected);
+    nameless.spaces[1].name = None;
+    let new = Service::start(vec![nameless]);
+    for word in ["work.example.org", "work.example.org:443"] {
+        new.meshnet(&["use", word]);
+        assert_eq!(new.heard(), [use_it(WORK)], "{word}");
     }
     let (code, _, error) = service.meshnet(&["use", "wrok"]);
     assert_eq!((code, service.heard()), (1, vec![]));
@@ -327,6 +430,12 @@ async fn the_spaces_are_listed_for_people_and_for_programs() {
     let (code, text, _) = service.meshnet(&["pause"]);
     assert_eq!((code, service.heard()), (0, vec![Command::Pause]));
     assert!(text.contains("until: meshnet resume --commands "), "{text}");
+    // Windows only puts services to sleep when somebody shuts it down.
+    assert_eq!(
+        text.contains("switching it on again may not"),
+        cfg!(windows),
+        "{text}"
+    );
 }
 
 /// In place of "not running", which would send people to the wrong place.
