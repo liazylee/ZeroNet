@@ -3,12 +3,14 @@
 //! - [`Status`]: the document. The agent fills it in, `meshnet` reads it.
 //! - [`Listener`] and [`serve`]: the agent's side of the local connection.
 //! - [`fetch`]: the other side.
-//! - [`Command`] and [`Reply`]: what the service can be told to do, on a connection of its own.
+//! - [`Command`] and [`Reply`]: what the service can be told to do, on a connection of its own,
+//!   with [`CommandListener`] and [`serve_commands`] at its side and [`command()`] at the other.
 //! - [`Text`]: words from elsewhere that are safe to print.
 //! - [`Lines`]: a log that never makes a program wait for its reader.
 //!
-//! The conversation is as short as possible: whoever connects gets the document, then the
-//! connection closes. The agent never reads, so there is no input that could attack it.
+//! The first conversation is as short as possible: whoever connects gets the document, then the
+//! connection closes. The agent never reads, so there is no input that could attack it. The
+//! second one reads a single short line.
 //! `contracts/local-ipc/README.md` describes the same for programs in other languages.
 
 mod command;
@@ -23,5 +25,8 @@ pub use document::{
     RelayProblem, RelayProblemKind, RelayState, SILENT_AFTER, Session, Status, Traffic, Version,
 };
 pub use lines::Lines;
-pub use local::{BindError, Document, FetchError, Listener, Location, fetch, serve};
+pub use local::{
+    Asked, BindError, CommandListener, Document, FetchError, Listener, Location, command, fetch,
+    serve, serve_commands,
+};
 pub use text::{Text, printable, printable_json};

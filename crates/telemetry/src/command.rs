@@ -123,6 +123,9 @@ pub enum Phase {
     /// Something on this computer is in the way, such as another network with the same
     /// addresses. It tries again by itself.
     Failed,
+    /// One that a later service has and this program does not know. `why` has the words.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,6 +204,13 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<Command>(bad).is_err(), "{bad}");
         }
+    }
+
+    /// A program that is older than the service must still show what is wrong.
+    #[test]
+    fn a_phase_from_later_is_no_reason_to_understand_nothing() {
+        let phase: Phase = serde_json::from_str(r#""asleep""#).unwrap();
+        assert_eq!(phase, Phase::Unknown);
     }
 
     #[test]

@@ -147,7 +147,7 @@ How a program tells the service to join, leave or pause, and asks for its state.
 | macOS | Unix stream socket `/var/run/meshnet/control.sock`, mode 0666 | every local user | root, and whoever sits at the computer: the owner of `/dev/console` |
 | Linux | `/run/meshnet/control.sock`, mode 0666 | every local user | root |
 
-`meshnet-agent service <folder> --socket <place> --commands <place>` moves both. On Windows, connect with "identification" as the highest impersonation level, or whoever answers could act in your name.
+`meshnet-agent service <folder> --socket <place> --commands <place>` moves both. Whoever runs the service may change something too. That is root, except in a test. A line that is too long, or is no command, is answered with `not_understood`; who sends none within the two seconds gets no answer. On Windows, connect with "identification" as the highest impersonation level, or whoever answers could act in your name.
 
 | Line | What happens |
 |---|---|

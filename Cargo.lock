@@ -1232,9 +1232,11 @@ dependencies = [
 name = "meshnet-telemetry"
 version = "0.2.0"
 dependencies = [
+ "rustix",
  "serde",
  "serde_json",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
