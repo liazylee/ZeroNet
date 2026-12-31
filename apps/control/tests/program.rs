@@ -594,7 +594,9 @@ async fn a_reader_that_stops_holds_nobody_up() {
     #[cfg(unix)]
     {
         let id = server.child.id().to_string();
-        let asked = Command::new("kill").args(["-TERM", &id]).status();
+        let asked = std::process::Command::new("kill")
+            .args(["-TERM", &id])
+            .status();
         assert!(asked.unwrap().success());
         let end = Instant::now() + Duration::from_secs(20);
         while server.child.try_wait().unwrap().is_none() {

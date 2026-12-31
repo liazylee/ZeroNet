@@ -653,6 +653,18 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&path).unwrap();
     }
 
+    /// Windows deletes no database that is open, and an answer on its way may need it a little
+    /// longer than the test.
+    pub(crate) async fn remove(folder: &std::path::Path) {
+        for _ in 0..200 {
+            if std::fs::remove_dir_all(folder).is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("somebody still uses {}", folder.display());
+    }
+
     /// A server of a new folder, which devices reach by `entrance`.
     pub(crate) fn server(name: &str, entrance: Entrance) -> (std::path::PathBuf, Shared) {
         let path = std::env::temp_dir().join(format!("ct12-{name}-{}", std::process::id()));
@@ -755,7 +767,7 @@ pub(crate) mod tests {
             }
         }
         drop(server);
-        let _ = std::fs::remove_dir_all(&path);
+        remove(&path).await;
     }
 
     /// Any key that gives protection.
@@ -772,9 +784,9 @@ pub(crate) mod tests {
         let (path, server) = server("unreadable", entrance);
         let (tcp, page) = (listener().await, listener().await);
         let addresses = [tcp.local_addr().unwrap(), page.local_addr().unwrap()];
-        tokio::spawn(server.clone().serve(tcp, Acceptor::plain()));
         let page = Listener::Tcp(page, Acceptor::plain());
-        tokio::spawn(server.clone().serve_page(page));
+        let devices = tokio::spawn(server.clone().serve(tcp, Acceptor::plain()));
+        let page = tokio::spawn(server.clone().serve_page(page));
 
         // Somebody has the database, and does not let go of it.
         let place = server.first().store.clone().lock_owned().await;
@@ -811,7 +823,10 @@ pub(crate) mod tests {
         assert_eq!(ask(addresses[1], &signed).await, None);
         drop(place);
         assert!(ask(addresses[1], &signed).await.is_some());
-        let _ = std::fs::remove_dir_all(&path);
+        devices.abort();
+        page.abort();
+        drop(server);
+        remove(&path).await;
     }
 
     async fn listener() -> TcpListener {
