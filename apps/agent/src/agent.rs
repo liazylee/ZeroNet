@@ -70,6 +70,7 @@ pub struct Parts<C> {
 pub enum Failure {
     Card(io::Error),
     Endpoint,
+    Expired,
 }
 
 impl fmt::Display for Failure {
@@ -77,6 +78,7 @@ impl fmt::Display for Failure {
         match self {
             Self::Card(error) => write!(f, "the virtual card stopped working: {error}"),
             Self::Endpoint => f.write_str("the path finder stopped unexpectedly"),
+            Self::Expired => f.write_str("the control server lease ended"),
         }
     }
 }
@@ -89,6 +91,17 @@ pub async fn run<C: Card>(
     parts: Parts<C>,
     say: impl Fn(String),
     stop: impl Future<Output = ()>,
+) -> (Totals, Result<(), Failure>) {
+    run_while(parts, say, stop, || true).await
+}
+
+/// Check the lease after waking, before handling data. A timer alone may still be
+/// asleep after the computer wakes up, or another ready event may win the race.
+pub async fn run_while<C: Card>(
+    parts: Parts<C>,
+    say: impl Fn(String),
+    stop: impl Future<Output = ()>,
+    valid: impl Fn() -> bool,
 ) -> (Totals, Result<(), Failure>) {
     let Parts {
         card,
@@ -125,7 +138,9 @@ pub async fn run<C: Card>(
     while result.is_ok() {
         tokio::select! {
             () = &mut stop => break,
-            Some(packet) = from_card.recv() => agent.outgoing(&packet),
+            Some(packet) = from_card.recv() => {
+                if valid() { agent.outgoing(&packet) } else { result = Err(Failure::Expired) }
+            },
             // Reading ends only with an error. Not `from_card` closing: that
             // would not say why.
             ended = &mut reader => {
@@ -133,10 +148,13 @@ pub async fn run<C: Card>(
                 result = Err(Failure::Card(error));
             }
             received = agent.endpoint.recv() => match received {
-                Some(received) => agent.incoming(&received),
+                Some(received) if valid() => agent.incoming(&received),
+                Some(_) => result = Err(Failure::Expired),
                 None => result = Err(Failure::Endpoint),
             },
-            _ = clock.tick() => agent.tick(),
+            _ = clock.tick() => {
+                if valid() { agent.tick() } else { result = Err(Failure::Expired) }
+            },
             Some(reload) = reloads.recv() => result = agent.reload(reload).await,
         }
     }

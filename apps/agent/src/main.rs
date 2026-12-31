@@ -28,6 +28,9 @@ const USAGE: &str = "usage:
   meshnet-agent keygen <folder>    create this device's two secret keys
   meshnet-agent join <folder> <join-line> <name>
                                    request approval and preview the signed snapshot
+  meshnet-agent connect <folder> <join-line> <name> [--probe]
+                                   run with the approved rules until Ctrl-C
+                                   --probe sends and answers pings without a system card
   meshnet-agent check <config>     look for mistakes, change nothing
   meshnet-agent run <config>       join the virtual network until Ctrl-C
 
@@ -51,8 +54,18 @@ fn execute() -> Result<ExitCode, String> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     match &arguments[..] {
         [command, folder] if command == "keygen" => keygen(Path::new(folder)),
-        [command, folder, line, name] if command == "join" => {
-            return control::join(Path::new(folder), line, name)
+        [command, folder, line, name, options @ ..]
+            if (command == "join" && options.is_empty())
+                || (command == "connect" && (options.is_empty() || options == ["--probe"])) =>
+        {
+            let mode = if command == "join" {
+                control::Mode::Preview
+            } else if options.is_empty() {
+                control::Mode::Card
+            } else {
+                control::Mode::Probe
+            };
+            return control::join(Path::new(folder), line, name, mode)
                 .map_err(|error| printable(&error.to_string()).into_owned());
         }
         [command, config] if command == "check" => check(Path::new(config)),
@@ -185,6 +198,25 @@ fn run(file: &Path, place: &Location) -> Result<(), String> {
     result
 }
 
+async fn endpoint(config: &Config, identity: meshnet_engine::Identity) -> Result<Endpoint, String> {
+    let connection = config.connection();
+    Endpoint::bind(EndpointConfig {
+        bind: connection.listen,
+        identity,
+        stun_server: connection.stun_server,
+        relay: connection.relay.as_ref().map(|relay| RelayConfig {
+            address: relay.address.clone(),
+            name: relay.name.clone(),
+            tls: relay.tls.clone(),
+        }),
+        path: PathConfig::default(),
+        // A path to a peer that leads through the tunnel would lead nowhere.
+        exclude: vec![lans::range(config.device().network)],
+    })
+    .await
+    .map_err(|error| format!("cannot use udp {}: {error}", connection.listen))
+}
+
 /// Whatever must be put back is put back when this returns, also after an error.
 async fn join(file: &Path, place: &Location, log: Lines) -> Result<(), String> {
     let started = Instant::now();
@@ -197,26 +229,8 @@ async fn join(file: &Path, place: &Location, log: Lines) -> Result<(), String> {
         engine,
         first_peers,
     } = load(file)?;
-    // Before anything is created, so that an early Ctrl-C cleans up as well.
     let stop = stop_signal().map_err(|error| format!("cannot listen for Ctrl-C: {error}"))?;
-
-    // If any step below fails, returning drops what the earlier ones made.
-    let connection = config.connection();
-    let endpoint = Endpoint::bind(EndpointConfig {
-        bind: connection.listen,
-        identity: keys.path,
-        stun_server: connection.stun_server,
-        relay: connection.relay.as_ref().map(|relay| RelayConfig {
-            address: relay.address.clone(),
-            name: relay.name.clone(),
-            tls: relay.tls.clone(),
-        }),
-        path: PathConfig::default(),
-        // A path to a peer that leads through the tunnel would lead nowhere.
-        exclude: vec![lans::range(config.device().network)],
-    })
-    .await
-    .map_err(|error| format!("cannot use udp {}: {error}", connection.listen))?;
+    let endpoint = endpoint(&config, keys.path).await?;
     let listening = endpoint.local_address();
     // We keep it until everything is put back, so that the next agent waits for that.
     let card = Arc::new(card::create(config.device(), &say).await?);

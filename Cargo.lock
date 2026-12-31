@@ -1094,9 +1094,12 @@ dependencies = [
  "meshnet-telemetry",
  "meshnet-tls",
  "route_manager",
+ "rustix",
  "serde_json",
  "tokio",
+ "toml",
  "tun-rs",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

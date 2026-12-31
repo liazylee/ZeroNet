@@ -1,0 +1,243 @@
+//! Device-to-device sessions. Keep the system card while replacing a policy, but
+//! never keep a previous engine alive if its successor cannot be installed.
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    io,
+    net::IpAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use meshnet_agent::{
+    agent::{self, Parts},
+    card, clashes,
+    lans::Found,
+    local_networks::local_networks,
+    probe_card::ProbeCard,
+    status::{Publisher, Sources},
+};
+use meshnet_control_domain::{ClientTls, Destination, Snapshot};
+use meshnet_engine::{Config, Engine, PrivateKey};
+use meshnet_telemetry::Lines;
+use serde_json::json;
+use tokio::{
+    net::lookup_host,
+    sync::{mpsc, watch},
+    time::{sleep, timeout},
+};
+
+use super::{Client, Error, Grant, Mode, PATIENCE};
+
+// These clocks include sleep. A lease is measured from before the request,
+// independently of the wall clock and the answer's issued_at.
+#[cfg(unix)]
+pub(super) fn now() -> Duration {
+    use rustix::time::{ClockId, clock_gettime};
+    #[cfg(target_os = "linux")]
+    let clock = ClockId::Boottime;
+    #[cfg(not(target_os = "linux"))]
+    let clock = ClockId::Monotonic;
+    clock_gettime(clock).try_into().expect("nonnegative uptime")
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub(super) fn now() -> Duration {
+    // SAFETY: this reads the system tick counter and has no pointer arguments.
+    Duration::from_millis(unsafe {
+        windows_sys::Win32::System::SystemInformation::GetTickCount64()
+    })
+}
+
+/// Pass the same checks as a file, with no interpolation of server-controlled strings.
+/// A subnet rule must never turn into permission on the gateway itself.
+fn config(snapshot: &Snapshot) -> Result<Config, Error> {
+    let network = snapshot.network.prefix;
+    if !network.is_private() {
+        return Err("managed networks must use a private IPv4 prefix".into());
+    }
+    let own = &snapshot.device;
+    let mut names = HashMap::from([(own.id, &own.name)]);
+    let peers: Vec<_> = snapshot
+        .peers
+        .iter()
+        .map(|peer| {
+            names.insert(peer.id, &peer.name);
+            json!({"id": peer.id.0, "name": peer.name.as_str(), "address": peer.address,
+               "tunnel_key": peer.tunnel_key.to_string(), "path_id": peer.path_id.to_string()})
+        })
+        .collect();
+    let name = |id| {
+        names
+            .get(&id)
+            .map(|name| name.as_str())
+            .ok_or("unknown device in rule")
+    };
+    let mut rules = Vec::new();
+    for rule in &snapshot.rules {
+        if let Destination::Device(id) = rule.destination {
+            rules.push(
+                json!({"source": name(rule.source)?, "destination": name(id)?,
+                "service": rule.service.to_string()}),
+            );
+        }
+    }
+    let mut connection = json!({});
+    if let Some(relay) = &snapshot.relay {
+        if relay.tls == ClientTls::None {
+            return Err("managed connections require a TLS relay".into());
+        }
+        connection["relay"] = serde_json::to_value(relay)?;
+    }
+    if let Some(stun) = snapshot.stun_server {
+        connection["stun_server"] = json!(stun);
+    }
+    let document = json!({
+        "device": {"id": own.id.0, "name": own.name.as_str(), "address": own.address,
+            "network": network.to_string(), "path_key_file": "path.key", "tunnel_key_file": "tunnel.key"},
+        "connection": connection, "peers": peers, "rules": rules
+    });
+    Ok(toml::to_string(&document)?.parse()?)
+}
+
+pub(super) async fn connect(
+    client: &Client,
+    tunnel: PrivateKey,
+    mut grant: Grant,
+    mode: Mode,
+) -> Result<(), Error> {
+    let started = Instant::now();
+    let log = Lines::new(io::stdout());
+    let say = {
+        let log = log.clone();
+        move |line: String| log.say(crate::log_line(started.elapsed(), &line))
+    };
+    let stop = crate::stop_signal()?;
+    tokio::pin!(stop);
+    let initial = config(&grant.snapshot)?;
+    let own = initial.device();
+    let system = if mode == Mode::Card {
+        let networks = local_networks(card::NAME)?;
+        if let Some(clash) = clashes::find(own.network, &networks).first() {
+            return Err(format!("virtual network conflicts with {clash}").into());
+        }
+        let servers = timeout(PATIENCE, lookup_host(&client.server.address)).await??;
+        if servers
+            .into_iter()
+            .any(|a| matches!(a.ip(), IpAddr::V4(ip) if own.network.contains(ip)))
+        {
+            return Err("control server inside the virtual network".into());
+        }
+        Some(Arc::new(card::create(own, &say).await?))
+    } else {
+        say("probe mode, no system network card".into());
+        None
+    };
+    loop {
+        let config = config(&grant.snapshot)?;
+        if config.device().address != own.address || config.device().network != own.network {
+            return Err("the network or address changed, reconnect".into());
+        }
+        if !grant.snapshot.device.publishes.is_empty()
+            || config.rules().len() != grant.snapshot.rules.len()
+        {
+            say("gateway networks and their rules were left out".into());
+        }
+        let (engine, first_peers) = Engine::new(
+            config.clone(),
+            tunnel.clone(),
+            client.path.id(),
+            Instant::now(),
+        )?;
+        let endpoint = crate::endpoint(&config, client.path.clone()).await?;
+        let (status, _) = Publisher::new(Sources {
+            started,
+            listening: endpoint.local_address(),
+            public_address: endpoint.public_address(),
+            networks: watch::channel(Found::default()).1,
+        });
+        let expires = Cell::new(grant.expires);
+        let valid = || now() < expires.get();
+        if !valid() {
+            return Err("lease ended during setup".into());
+        }
+        let mut next = None;
+        let until_change = async {
+            tokio::select! {
+                _ = &mut stop => {},
+                update = follow(client, &grant.snapshot, &expires) => next = Some(update),
+            }
+        };
+        say(format!(
+            "using signed snapshot {}: {}",
+            grant.snapshot.position(),
+            crate::summary(&config)
+        ));
+        let card = if let Some(card) = &system {
+            ManagedCard::System(card.clone())
+        } else {
+            let peers = config.peers().iter().map(|p| p.address).collect();
+            ManagedCard::Probe(ProbeCard::new(own.address, peers, say.clone()))
+        };
+        let parts = Parts {
+            card: Arc::new(card),
+            engine,
+            first_peers,
+            endpoint,
+            reloads: mpsc::channel(1).1,
+            config_changed: Box::new(|_| {}),
+            status,
+        };
+        let (_, result) = agent::run_while(parts, &say, until_change, valid).await;
+        result?;
+        let Some(update) = next else { break };
+        grant = update?;
+    }
+    drop(system);
+    log.flush();
+    Ok(())
+}
+
+/// Reauthorize every five seconds. Never extend a lease with a delayed answer,
+/// or let a refusal leave the previous permissions running.
+async fn follow(
+    client: &Client,
+    held: &Snapshot,
+    expires: &Cell<Duration>,
+) -> Result<Grant, Error> {
+    loop {
+        sleep(Duration::from_secs(5)).await;
+        let next = client
+            .snapshot(held.device.id, Some(held.position()))
+            .await?;
+        if now() >= expires.get() {
+            return Err("the previous lease expired".into());
+        }
+        if next.snapshot.position() != held.position() {
+            return Ok(next);
+        }
+        expires.set(next.expires);
+    }
+}
+
+enum ManagedCard {
+    System(Arc<card::SystemCard>),
+    Probe(ProbeCard),
+}
+
+impl card::Card for ManagedCard {
+    async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::System(card) => card.recv(buffer).await,
+            Self::Probe(card) => card.recv(buffer).await,
+        }
+    }
+
+    fn try_send(&self, packet: &[u8]) -> io::Result<()> {
+        match self {
+            Self::System(card) => card.try_send(packet),
+            Self::Probe(card) => card.try_send(packet),
+        }
+    }
+}

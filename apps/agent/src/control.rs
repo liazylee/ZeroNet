@@ -1,4 +1,6 @@
-//! A single application for membership. Nothing here starts the tunnel or stores a grant.
+//! Signing in, previewing a grant, and keeping a managed connection current.
+
+mod managed;
 
 use std::{
     ffi::OsStr,
@@ -18,8 +20,8 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use meshnet_agent::keygen::{self, PATH_KEY_FILE, TUNNEL_KEY_FILE};
 use meshnet_control_domain::{
-    ClientTls, DeviceName, DeviceState, ErrorAnswer, Fingerprint, Identity, Join, Nonce,
-    Registration, RegistrationAnswer, SignedSnapshot, Snapshot, SnapshotError,
+    ClientTls, DeviceId, DeviceName, DeviceState, ErrorAnswer, Fingerprint, Identity, Join, Nonce,
+    Position, Registration, RegistrationAnswer, SignedSnapshot, Snapshot, SnapshotError,
     request::{self, Asked},
     snapshot::snapshot_target,
 };
@@ -33,7 +35,19 @@ const PATIENCE: Duration = Duration::from_secs(30);
 const SMALL_ANSWER: usize = 16 * 1024;
 const MAX_SNAPSHOT: usize = 4 * 1024 * 1024;
 
-pub(super) fn join(folder: &Path, line: &OsStr, name: &OsStr) -> Result<ExitCode, Error> {
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Mode {
+    Preview,
+    Card,
+    Probe,
+}
+
+pub(super) fn join(
+    folder: &Path,
+    line: &OsStr,
+    name: &OsStr,
+    mode: Mode,
+) -> Result<ExitCode, Error> {
     let server: Join = line.to_str().ok_or("invalid join line")?.parse()?;
     if server.tls == ClientTls::None {
         return Err("join requires an https:// line from the control server".into());
@@ -52,21 +66,56 @@ pub(super) fn join(folder: &Path, line: &OsStr, name: &OsStr) -> Result<ExitCode
         server,
         path: keys.path,
     };
-    let runtime = runtime::Builder::new_current_thread()
+    let runtime = runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()?;
     let result = runtime.block_on(async {
-        // Includes name lookup, TLS, both bodies and any clock retries.
-        timeout(PATIENCE, client.apply(&wish)).await
+        let registration = timeout(PATIENCE, client.register(&wish)).await
+            .map_err(|_| "the control server took too long")??;
+        let device = registration.device;
+        let state = registration.state;
+        match state {
+            DeviceState::Pending => {
+                writeln!(io::stdout().lock(), "device fingerprint: {fingerprint}\ndevice {device} is pending. Compare the fingerprint with the admin and repeat after approval.")?;
+                return Ok(ExitCode::from(3));
+            }
+            DeviceState::Rejected | DeviceState::Removed => return Err(format!("device {device} is {state}").into()),
+            DeviceState::Approved => {}
+        }
+        let first = client.snapshot(device, None).await?;
+        writeln!(io::stdout().lock(), "device fingerprint: {fingerprint}\ndevice {device} is approved")?;
+        if mode == Mode::Preview {
+            writeln!(io::stdout().lock(), "{}", preview(&first.snapshot))?;
+        } else {
+            managed::connect(&client, keys.tunnel, first, mode).await?;
+        }
+        Ok(ExitCode::SUCCESS)
     });
     // A name lookup may continue long after we have given up.
     runtime.shutdown_background();
-    let (code, message) = result.map_err(|_| "the control server took too long")??;
-    writeln!(
-        io::stdout().lock(),
-        "device fingerprint: {fingerprint}\n{message}"
-    )?;
-    Ok(code)
+    result
+}
+
+fn preview(snapshot: &Snapshot) -> String {
+    format!(
+        "verified snapshot {} (preview only, not applied)\n\
+         {} {} in {} {}, peers: {}, rules: {}, published networks: {}, lease: {} seconds",
+        snapshot.position(),
+        snapshot.device.name,
+        snapshot.device.address,
+        snapshot.network.name,
+        snapshot.network.prefix,
+        snapshot.peers.len(),
+        snapshot.rules.len(),
+        snapshot.device.publishes.len(),
+        snapshot.lease_seconds
+    )
+}
+
+struct Grant {
+    snapshot: Snapshot,
+    expires: Duration,
 }
 
 struct Client {
@@ -75,7 +124,7 @@ struct Client {
 }
 
 impl Client {
-    async fn apply(&self, wish: &Registration) -> Result<(ExitCode, String), Error> {
+    async fn register(&self, wish: &Registration) -> Result<RegistrationAnswer, Error> {
         // Even a member registers again. A snapshot identifies only the path key.
         // Registration also checks that the tunnel key is still the same.
         let (_, answer) = self
@@ -88,56 +137,42 @@ impl Client {
                 SMALL_ANSWER,
             )
             .await?;
-        let RegistrationAnswer { device, state } =
-            serde_json::from_slice(answer.body()).map_err(|_| "invalid registration answer")?;
-        match state {
-            DeviceState::Pending => {
-                return Ok((
-                    ExitCode::from(3),
-                    format!(
-                        "device {device} is pending. Compare the fingerprint with the admin and repeat join after approval."
-                    ),
-                ));
-            }
-            DeviceState::Rejected | DeviceState::Removed => {
-                return Err(format!("device {device} is {state}").into());
-            }
-            DeviceState::Approved => {}
-        }
+        serde_json::from_slice(answer.body()).map_err(|_| "invalid registration answer".into())
+    }
 
-        let (nonce, answer) = self
-            .ask(
+    async fn snapshot(&self, device: DeviceId, held: Option<Position>) -> Result<Grant, Error> {
+        // Count from before the first attempt, also when the server corrects our clock.
+        let started = managed::now();
+        let (nonce, answer) = timeout(
+            PATIENCE,
+            self.ask(
                 Asked {
                     method: "GET",
                     target: &snapshot_target(None),
                     body: &[],
                 },
                 MAX_SNAPSHOT,
-            )
-            .await?;
-        let snapshot = self.verify(nonce, answer)?;
+            ),
+        )
+        .await
+        .map_err(|_| "the control server took too long")??;
+        let snapshot = self.verify(nonce, answer, held)?;
         if snapshot.device.id != device {
             return Err("registration and snapshot disagree about the device number".into());
         }
-        Ok((
-            ExitCode::SUCCESS,
-            format!(
-                "device {device} is approved\nverified snapshot {} (preview only, not applied)\n\
-             {} {} in {} {}, peers: {}, rules: {}, published networks: {}, lease: {} seconds",
-                snapshot.position(),
-                snapshot.device.name,
-                snapshot.device.address,
-                snapshot.network.name,
-                snapshot.network.prefix,
-                snapshot.peers.len(),
-                snapshot.rules.len(),
-                snapshot.device.publishes.len(),
-                snapshot.lease_seconds
-            ),
-        ))
+        let expires = started + Duration::from_secs(snapshot.lease_seconds.into());
+        if managed::now() >= expires {
+            return Err("snapshot lease already ended".into());
+        }
+        Ok(Grant { snapshot, expires })
     }
 
-    fn verify(&self, nonce: Nonce, answer: Response<Vec<u8>>) -> Result<Snapshot, Error> {
+    fn verify(
+        &self,
+        nonce: Nonce,
+        answer: Response<Vec<u8>>,
+        held: Option<Position>,
+    ) -> Result<Snapshot, Error> {
         let (head, document) = answer.into_parts();
         let mut signatures = head.headers.get_all("meshnet-signature").iter();
         let (Some(signature), None) = (signatures.next(), signatures.next()) else {
@@ -147,8 +182,7 @@ impl Client {
             signature: signature.to_str()?.parse()?,
             document,
         };
-        // There is no snapshot in use. The answer must still match this very request.
-        match signed.open_answer(self.server.server, self.path.id(), nonce, None) {
+        match signed.open_answer(self.server.server, self.path.id(), nonce, held) {
             Ok(snapshot) => Ok(snapshot),
             // A parser error can quote arbitrary parts of the document.
             Err(SnapshotError::Malformed(_)) => Err("malformed snapshot".into()),
