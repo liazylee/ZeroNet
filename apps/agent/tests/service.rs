@@ -413,8 +413,9 @@ async fn the_old_space_stays_until_the_new_one_lets_us_in() {
         |phase| move |state: &State| state.joining.as_ref().is_some_and(|new| new.phase == phase);
     still_there(&service.until(joins(Phase::Refused)).await);
     new.say(json!({"state": "pending"}));
-    // Whoever tries again does not have to wait for the minute to end.
-    service.join(&new_key).await;
+    // Whoever tries again does not have to wait for the minute to end, nor hears the old answer.
+    let state = service.join(&new_key).await;
+    assert_eq!(state.joining.unwrap().phase, Phase::Connecting);
     still_there(&service.until(joins(Phase::Waiting)).await);
     new.say(json!({"network": {"prefix": "11.0.0.0/24"}, "device": {"address": "11.0.0.2"}}));
     let state = service.until(joins(Phase::Failed)).await;

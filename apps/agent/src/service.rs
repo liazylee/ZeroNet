@@ -338,21 +338,28 @@ impl Desk {
                 let name: Option<DeviceName> =
                     name.map_err(|e| refused(RefusedKind::BadName, e))?;
                 let default_name = inside.default_name.clone();
+                let mut id = String::new();
                 self.change(inside, |spaces| {
                     let server = key.join.server;
                     let known = spaces.all().find(|entry| entry.key.join.server == server);
                     let name = name
                         .or_else(|| known.map(|entry| entry.name.clone()))
                         .unwrap_or(default_name);
-                    spaces.join(Entry {
+                    let entry = Entry {
                         key,
                         name,
                         space: None,
-                    });
+                    };
+                    id = entry.id();
+                    spaces.join(entry);
                     Ok(())
                 })?;
+                self.hurry(inside, &id);
             }
-            Command::Use { space } => self.change(inside, |spaces| spaces.use_again(&space))?,
+            Command::Use { space } => {
+                self.change(inside, |spaces| spaces.use_again(&space))?;
+                self.hurry(inside, &space);
+            }
             Command::Leave { space } => {
                 let before = in_use(inside).map(Entry::id);
                 self.change(inside, |spaces| spaces.leave(space.as_deref()))?;
@@ -369,6 +376,27 @@ impl Desk {
             }
         }
         Ok(())
+    }
+
+    /// Whoever chooses a space that waits, or was refused, wants to know how it is now.
+    fn hurry(&self, inside: &mut Inside, id: &str) {
+        for (place, view) in [
+            (&self.in_use, &mut inside.here),
+            (&self.joining, &mut inside.next),
+        ] {
+            let asks_later = match view.phase {
+                Phase::Waiting | Phase::Refused => true,
+                Phase::Connecting => view.why.is_some(),
+                _ => false,
+            };
+            if asks_later
+                && let Some(target) = &*place.borrow()
+                && lock(&target.entry).id() == id
+            {
+                *view = View::new(Phase::Connecting);
+                target.hurry.notify_one();
+            }
+        }
     }
 
     fn pause(&self, inside: &mut Inside, paused: bool) {
@@ -525,13 +553,12 @@ fn is_current(place: &watch::Sender<Option<Arc<Target>>>, target: &Arc<Target>) 
 }
 
 /// Returns whether that is a new target. A membership in the same space at the same server goes
-/// on, and does not wait any longer if it waits for something.
+/// on, maybe with another key.
 fn aim(place: &watch::Sender<Option<Arc<Target>>>, entry: &Entry, member: Option<Member>) -> bool {
     if let Some(target) = &*place.borrow()
         && lock(&target.entry).key.join == entry.key.join
     {
         *lock(&target.entry) = entry.clone();
-        target.hurry.notify_one();
         return false;
     }
     place.send_replace(Some(Arc::new(Target {
