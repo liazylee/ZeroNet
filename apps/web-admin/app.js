@@ -3,7 +3,7 @@
 // "space" is a "network" there.
 //
 // Everything that comes from the server goes into the page as text, never as HTML.
-import { changeLanguage, say } from "./words.js";
+import { changeLanguage, refusal, say } from "./words.js";
 
 const ASK_EVERY = 3000;
 // A managed agent asks every 5 seconds, others can take 25.
@@ -20,8 +20,9 @@ const leaveButton = document.getElementById("leave");
 
 // Made from the admin token, which is forgotten after that. See also `kept`.
 let key = null;
-// Whether the browser shall keep the key, once the server has shown that it is the right one.
-let toKeep = false;
+// Whether the browser shall keep the key, for somebody who has just signed in, or `null`. It
+// counts once the server has shown that this is the right one.
+let toKeep = null;
 // Whether it does already.
 let isKept = false;
 // What the server's clock shows more than ours, in milliseconds.
@@ -103,7 +104,9 @@ async function askWith(key, method, target, body, waits) {
     if (answer.status === 204) return null;
     const document = JSON.parse(new TextDecoder().decode(data));
     if (answer.ok) return document.hidden === undefined ? document : uncover(key, nonce, document);
-    if (document.server_time === undefined) throw new Refused(document.message);
+    if (document.server_time === undefined) {
+      throw new Refused(refusal(document.error, document.message));
+    }
     // Our clock is wrong, or the server has just started. Sign again with its time.
     clockDifference = document.server_time - Date.now();
     attempts += 1;
@@ -236,6 +239,28 @@ const form = (work, ...children) => {
   return element;
 };
 
+/// For a name. The browser would only say that it does not match the format, and in its own
+/// words. This says beside the field what is allowed, as soon as something else is there.
+function nameField(input) {
+  Object.assign(input, {
+    required: true, maxLength: 63, pattern: "[a-z0-9]([a-z0-9\\-]*[a-z0-9])?", autocapitalize: "off",
+  });
+  const help = h("small", {}, say("name_help"));
+  const explain = () => {
+    const isWrong = input.value !== "" && !input.validity.valid;
+    help.textContent = isWrong ? say("name_wrong", input.value) : say("name_help");
+    help.className = isWrong ? "bad" : "";
+  };
+  input.oninput = explain;
+  input.oninvalid = (event) => {
+    event.preventDefault();
+    explain();
+    help.className = "bad";
+    input.focus();
+  };
+  return h("label", {}, h("span", {}, say("name")), input, help);
+}
+
 /// On a phone each row becomes a block, so each cell knows what it is about.
 const table = (heads, rows) => {
   const cell = (content, place) => {
@@ -332,7 +357,7 @@ function signIn(problem) {
   leaveButton.hidden = true;
   message.hidden = true;
   trouble.textContent = "";
-  toKeep = false;
+  toKeep = null;
   const input = h("input", { type: "password", required: true, autocomplete: "off" });
   const stay = h("input", { type: "checkbox", checked: isKept });
   const box = h(
@@ -395,12 +420,14 @@ function start() {
       }
       // Meanwhile somebody may have chosen another network, or signed out.
       if (turn !== latest) return;
-      if (toKeep) {
-        toKeep = false;
-        kept.save(key).then(
-          () => (isKept = true),
+      if (toKeep !== null) {
+        const wanted = toKeep;
+        toKeep = null;
+        // Without the check mark, one from before must go. It could be of another token.
+        (wanted ? kept.save(key) : kept.forget()).then(
+          () => (isKept = wanted),
           () => {
-            message.textContent = say("not_kept");
+            message.textContent = say(wanted ? "not_kept" : "not_forgotten");
             message.hidden = false;
           },
         );
@@ -450,12 +477,11 @@ const whatMembersMay = (chosen, isNew) =>
   );
 
 function newNetworkPage(networks) {
-  const name = h("input", {
-    required: true, maxLength: 63, pattern: "[a-z0-9]([a-z0-9\\-]*[a-z0-9])?", autocapitalize: "off",
-  });
+  const name = h("input");
   const [who, admission] = whoMayEnter("key", true);
   const [what, may] = whatMembersMay("ping", true);
-  const prefix = h("input", { required: true, value: freePrefix(networks) });
+  // Not `required`: the browser cannot point at a field that is folded away.
+  const prefix = h("input", { value: freePrefix(networks) });
   const element = form(
     async () => {
       const made = await ask("POST", "networks", {
@@ -467,7 +493,7 @@ function newNetworkPage(networks) {
       location.hash = made.network;
     },
     h("h1", {}, say("new_network")),
-    field(say("name"), name, say("name_help")),
+    nameField(name),
     who,
     what,
     h("details", {}, h("summary", {}, say("advanced")), field(say("prefix"), prefix, say("prefix_help"))),
@@ -493,13 +519,13 @@ function networkPage(network) {
     h("h1", {}, network, " ", h("small", {}, prefix)),
     ahead ? h("p", { className: "bad" }, say("went_back")) : [],
   ]);
-  const [adding, updateAdding, showKey] = addDeviceCard(page);
+  const [adding, updateAdding, replaceKey] = addDeviceCard(page);
   const [waiting, drawWaiting] = part((data) => waitingCard(page, data));
   const [former, drawFormer] = part((data) => formerMembers(page, data));
-  const [members, drawMembers] = part((data) => membersTable(page, data, showKey));
+  const [members, drawMembers] = part((data) => membersTable(page, data, replaceKey));
   const [rules, drawRules] = part((data) => rulesTable(page, data));
   const [ruleMaking, updateForm] = ruleForm(page);
-  const [settings, drawSettings] = part((data) => settingsForm(network, data, showKey));
+  const [settings, drawSettings] = part((data) => settingsForm(network, data, replaceKey));
   const element = h(
     "div",
     {},
@@ -532,7 +558,7 @@ function networkPage(network) {
       });
       drawTitle({ prefix: status.prefix, ahead: status.devices_ahead.length > 0 });
       updateAdding(status, approved.length === 0);
-      drawWaiting(inState("pending"));
+      drawWaiting({ ...inState("pending"), keyLetsIn: status.admission === "key" });
       drawFormer(inState("rejected", "removed"));
       // The number of seconds changes all the time, what we say about it does not.
       drawMembers({
@@ -559,14 +585,26 @@ function contact(seconds) {
 // Survives that the card is drawn again, for example because one more device asks.
 const withoutPing = new Set();
 
-function waitingCard(page, { devices, askAboutPing }) {
+function waitingCard(page, { devices, askAboutPing, keyLetsIn }) {
   if (devices.length === 0) return [];
+  const rejectAll = async () => {
+    if (!(await askFirst(say("reject_all_ask", devices.length), say("reject_all")))) return;
+    for (const { id } of devices) {
+      await ask("POST", page(`devices/${id}/reject`)).catch((error) => {
+        // One of them has come in by the key meanwhile, so it is no longer one of these.
+        if (!(error instanceof Refused)) throw error;
+      });
+    }
+  };
   return h(
     "section",
     { className: "card waiting" },
     h("h2", {}, say("waiting")),
+    // Otherwise somebody would wonder why the key did not let them in.
+    keyLetsIn ? h("p", {}, say("waiting_key")) : null,
     h("p", { className: "help" }, say("waiting_help")),
     candidates(page, devices, askAboutPing),
+    devices.length > 1 ? button(say("reject_all"), rejectAll, "quiet") : null,
   );
 }
 
@@ -615,7 +653,7 @@ function candidates(page, devices, askAboutPing) {
   return devices.map(card);
 }
 
-function membersTable(page, { devices, keyLetsIn }, showKey) {
+function membersTable(page, { devices, keyLetsIn }, replaceKey) {
   if (devices.length === 0) return h("p", {}, say("no_devices"));
   const rename = async (device) => {
     const name = prompt(say("rename_ask", device.name), device.name);
@@ -629,9 +667,8 @@ function membersTable(page, { devices, keyLetsIn }, showKey) {
     const answer = await askFirst(say("remove_ask", device.name), say("remove"), option);
     if (!answer) return;
     // The key first, or the device could use it in between.
-    if (answer.ticked) await ask("POST", page("key"));
+    if (answer.ticked) await replaceKey();
     await ask("DELETE", page(`devices/${device.id}`));
-    if (answer.ticked) await showKey();
   };
   const row = (device) => [
     h("strong", {}, device.name),
@@ -664,6 +701,9 @@ const findDownloads = () =>
 
 /// Stays the same while devices come and go, so it does not close while somebody still reads it.
 /// The key is asked for only when somebody wants to see it.
+///
+/// It can be replaced here, by another browser, or on the server. The status says when, with a
+/// number that changes. Then the old one disappears at once, whether or not we get the new one.
 function addDeviceCard(page) {
   const content = h("div");
   const details = h("details", { className: "card" }, h("summary", {}, say("add_device")), content);
@@ -671,10 +711,20 @@ function addDeviceCard(page) {
   // Of whoever asked last. An earlier answer that comes later could be the key from before.
   let turn = 0;
   let isAsking = false;
+  let isReplacing = false;
+  const about = ({ key_id, join, admission }) => [key_id, join, admission].join();
+  const hide = () => {
+    turn += 1;
+    isAsking = false;
+    drawn = undefined;
+    content.replaceChildren(h("p", { className: "help" }, say("key_loading")));
+  };
   const show = async () => {
-    if (!details.open) return;
+    if (!details.open || isReplacing) return;
     const mine = (turn += 1);
     isAsking = true;
+    // From before the question. If the key is replaced in between, the next status differs.
+    const asked = about(status);
     try {
       const { key, problem } = await ask("GET", page("key")).catch((error) => {
         if (error instanceof Refused) return { problem: error.message };
@@ -682,7 +732,7 @@ function addDeviceCard(page) {
       });
       const found = await findDownloads();
       if (mine !== turn) return;
-      drawn = status.admission;
+      drawn = asked;
       content.replaceChildren(...addDevice(status, key, problem, found).filter(Boolean));
       settle();
     } catch {
@@ -696,9 +746,20 @@ function addDeviceCard(page) {
     const isFirst = status === undefined;
     status = now;
     if (isFirst) details.open = isEmpty;
-    else if (drawn !== status.admission && !isAsking) show();
+    if (drawn !== undefined && drawn !== about(status)) hide();
+    if (!isFirst && drawn === undefined && !isAsking) show();
   };
-  return [details, update, show];
+  /// If no answer comes, nobody knows which key counts. So the old one goes before we ask.
+  const replace = async () => {
+    isReplacing = true;
+    hide();
+    try {
+      await ask("POST", page("key"));
+    } finally {
+      isReplacing = false;
+    }
+  };
+  return [details, update, replace];
 }
 
 function addDevice({ join, admission }, key, problem, found) {
@@ -745,7 +806,7 @@ function addDevice({ join, admission }, key, problem, found) {
 }
 
 /// What a space is like, and its end.
-function settingsForm(network, { admission, may, isFirst, isEmpty }, showKey) {
+function settingsForm(network, { admission, may, isFirst, isEmpty }, replaceKey) {
   const [who, chosenAdmission] = whoMayEnter(admission);
   const [what, chosenMay] = whatMembersMay(may);
   const save = () =>
@@ -754,9 +815,7 @@ function settingsForm(network, { admission, may, isFirst, isEmpty }, showKey) {
       members_may: MEMBERS_MAY[chosenMay()],
     });
   const replace = async () => {
-    if (!(await askFirst(say("replace_ask"), say("replace_key")))) return;
-    await ask("POST", `networks/${network}/key`);
-    await showKey();
+    if (await askFirst(say("replace_ask"), say("replace_key"))) await replaceKey();
   };
   const remove = async () => {
     if (!(await askFirst(say("delete_ask", network), say("delete_space")))) return;

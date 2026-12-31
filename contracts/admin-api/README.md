@@ -92,7 +92,7 @@ An example: with the token and the nonce of the [example above](#is-it-the-right
 
 | Request | Body | Answer |
 |---|---|---|
-| `GET /v1/admin/status` | | The network, its version, how many devices are in which state, how many rules and published networks there are, how many addresses cannot be given out yet, `devices_ahead`, `admission`, `members_may`, and `join`, the [line](../device-sync/README.md#the-join-line) without the secret of the [key](#the-space-key) |
+| `GET /v1/admin/status` | | The network, its version, how many devices are in which state, how many rules and published networks there are, how many addresses cannot be given out yet, `devices_ahead`, `admission`, `members_may`, `join`, the [line](../device-sync/README.md#the-join-line) without the secret of the [key](#the-space-key), and `key_id`: 16 hexadecimal digits that say nothing about the key, and are other ones after it was replaced |
 | `GET /v1/admin/devices` | | `{ "devices": [ ... ] }`. Also `?state=pending`, `approved`, `rejected`, `removed` |
 | `POST /v1/admin/devices/{id}/approve` | `{ "fingerprint": "0bfc-..." }` | The device, now with an address |
 | `POST /v1/admin/devices/{id}/reject` | | The device. Only for one that waits |
@@ -162,7 +162,7 @@ In a rule, `destination` is a number for a device, or an object for machines beh
 
 | Status | `error` |
 |---|---|
-| 400 | `bad_request` |
+| 400 | `bad_request`, `bad_name`, `bad_prefix` (of a new network) |
 | 401 | `not_admin`; for signed requests also `clock`, `repeated` |
 | 404 | `unknown_device`, `unknown_rule`, `unknown_network` (a published one), `no_such_network`, `no_such_page` |
 | 405 | `wrong_method` |

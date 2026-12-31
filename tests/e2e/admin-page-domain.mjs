@@ -37,6 +37,8 @@ const start = async () => {
 /// Like Cloudflare and nginx together. `decide` can answer in place of the server. It notes all
 /// that somebody there could read.
 let decide = () => null;
+/// Whether the server's answer gets lost, after it has done what was asked.
+let lose = () => false;
 const read = [];
 const proxy = () =>
   https.createServer(
@@ -57,6 +59,7 @@ const proxy = () =>
             const all = [];
             answer.on("data", (data) => all.push(data)).on("end", () => {
               read.push(JSON.stringify(answer.headers), Buffer.concat(all).toString());
+              if (lose(request)) return reply.writeHead(502).end("bad gateway");
               reply.writeHead(answer.statusCode, answer.headers).end(Buffer.concat(all));
             });
           },
@@ -139,6 +142,33 @@ join = { address = "mesh.example.org:${PROXY}", tls = "public-ca" }
   if (shots) await page.screenshot({ path: path.join(shots, "10-domain.png"), fullPage: true });
   console.log("ok: only what is there can be downloaded, and the commands have the key");
 
+  // Another admin replaces the key while this page is open.
+  const shown = async () => (await page.locator(".copyable code").allTextContents()).join();
+  const changes = async (from) => until("the page shows another key", async () => {
+    const now = await shown();
+    return now !== "" && !now.includes(from);
+  }, 10);
+  const { hidden } = await ask(PAGE, token, "/v1/admin/networks/home/key", "POST");
+  assert.ok(hidden);
+  await changes(key);
+  // And here. The server does it, but the answer gets lost, and so does the next question.
+  const before = await page.locator(".copyable code").first().textContent();
+  lose = (request) => request.method === "POST" && request.url.endsWith("/key");
+  decide = (request) => (request.method === "GET" && request.url.endsWith("/key") ? 502 : null);
+  await page.click("summary:has-text('Settings of this space')");
+  await page.waitForTimeout(1200);
+  await page.locator("button", { hasText: "Replace the key" }).click();
+  await page.waitForTimeout(1200);
+  await page.locator("dialog button", { hasText: "Replace the key" }).click();
+  await page.waitForSelector("#message:has-text('not clear what was done')");
+  for (const end = Date.now() + 8000; Date.now() < end; await page.waitForTimeout(50)) {
+    assert.ok(!(await shown()).includes(before), "nobody may copy a key that opens nothing any more");
+  }
+  [lose, decide] = [() => false, () => null];
+  await changes(before);
+  await page.click("summary:has-text('Settings of this space')");
+  console.log("ok: a key that was replaced disappears, here and elsewhere, also if the answer gets lost");
+
   // The server starts anew, the proxy has another opinion, or Cloudflare looks for robots.
   for (const status of [502, 503, 403, 429, 200]) {
     decide = (request) => (request.url.startsWith("/v1/") ? status : null);
@@ -173,6 +203,7 @@ join = { address = "mesh.example.org:${PROXY}", tls = "public-ca" }
   }
   // Past the proxy, whose certificate no device would believe.
   const certificate = new X509Certificate(fs.readFileSync(path.join(folder, "tls.crt")));
+  const current = await page.locator(".copyable code").first().textContent();
   const direct = { host: "127.0.0.1", port: CONTROL, pins: [createHash("sha256").update(certificate.raw).digest()] };
   await page.click("summary:has-text('Settings of this space')");
   await page.waitForTimeout(1200);
@@ -180,7 +211,7 @@ join = { address = "mesh.example.org:${PROXY}", tls = "public-ca" }
   await page.locator("button", { hasText: "Save" }).click();
   await until("the key opens", async () => (await api("status")).admission === "key");
   for (const n of [1, 2, 3, 4]) {
-    assert.equal((await enter(key, path.join(dir, `d${n}`), `d${n}`, direct)).state, "approved");
+    assert.equal((await enter(current, path.join(dir, `d${n}`), `d${n}`, direct)).state, "approved");
   }
   await page.waitForSelector("strong:text-is('d4')");
   await page.waitForTimeout(1200);
@@ -196,17 +227,48 @@ join = { address = "mesh.example.org:${PROXY}", tls = "public-ca" }
   decide = () => null;
   console.log(`ok: 12 rules with one click, although the proxy refused ${Math.floor(posts / 4)} of ${posts} requests`);
 
-  // Another token on the server. Whoever types it is in again, and stays.
+  // Somebody has found an old key, and fills the list.
+  const strangers = ["s1", "s2", "s3", "s4", "s5"];
+  for (const name of strangers) {
+    spawnSync(exe("meshnet-agent"), ["keygen", path.join(dir, name)]);
+    assert.equal((await enter(key, path.join(dir, name), name, direct)).state, "pending");
+  }
+  await until("all of them are shown", async () => (await page.locator(".waiting .device").count()) === 5);
+  await page.waitForTimeout(1200);
+  posts = 0;
+  decide = (request) => (request.method === "POST" && (posts += 1) % 3 === 0 ? 429 : null);
+  await page.locator("button", { hasText: "Reject all" }).click();
+  await page.waitForTimeout(1200);
+  assert.equal((await api("devices?state=pending")).devices.length, 5, "first there is a question");
+  await page.locator("dialog button", { hasText: "Reject all" }).click();
+  await until("nobody waits", async () => (await api("devices?state=rejected")).devices.length === 5, 60);
+  await page.waitForSelector(".waiting", { state: "detached" });
+  decide = () => null;
+  console.log("ok: five devices are rejected with one click, although the proxy refused every third request");
+
+  // Another token on the server. Whoever types it is in again, and stays only if they want to.
   const old = token;
   token = spawnSync(exe("meshnet-control"), ["new-admin-token", folder]).stdout.toString().trim();
   await page.waitForSelector("text=was not sent");
   assert.ok(await page.locator("input[type=checkbox]").isChecked(), "as it was chosen before");
-  await signIn();
+  await signIn(false);
+  const stores = () => page.evaluate(async () => {
+    const opening = indexedDB.open("meshnet", 1);
+    await new Promise((r) => (opening.onsuccess = r));
+    const request = opening.result.transaction("keys").objectStore("keys").count();
+    await new Promise((r) => (request.onsuccess = r));
+    opening.result.close();
+    return request.result;
+  });
+  await until("the old key is gone from the store", async () => (await stores()) === 0);
+  await page.reload();
+  await isOut(page);
+  await signIn(true);
   await page.reload();
   await isIn(page);
   await second.reload();
   await isIn(second);
-  console.log("ok: a new token takes the place of the old key");
+  console.log("ok: a new token takes the place of the old key, or only removes it");
 
   await second.click("#leave");
   await isOut(second);
@@ -222,8 +284,10 @@ join = { address = "mesh.example.org:${PROXY}", tls = "public-ca" }
     "the second one": token,
     "the hash of the first": keyOf(old).toString("hex"),
     "the hash of the second": keyOf(token).toString("hex"),
-    "the space's key": key,
+    "the space's first key": key,
     "its secret": key.split("/")[1].slice(44, 65),
+    "the last one": current,
+    "that secret": current.split("/")[1].slice(44, 65),
   };
   for (const [what, secret] of Object.entries(secrets)) {
     assert.ok(!read.join("\n").includes(secret), `the proxy has read ${what}`);

@@ -197,7 +197,7 @@ impl Server {
             .store(|store| store.overview(SystemTime::now()))
             .await?
             .settings;
-        check_prefix(prefix, &settings).map_err(Failure::bad_request)?;
+        check_prefix(prefix, &settings).map_err(Failure::bad_prefix)?;
         // On a task of its own: if the admin hangs up, the network must still not be left
         // half made.
         let server = Arc::clone(self);
@@ -453,6 +453,16 @@ impl Failure {
 
     pub(crate) fn bad_request(problem: impl Display) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "bad_request", problem)
+    }
+
+    /// These two have words of their own, because people meet them, and the page can explain them
+    /// in another language.
+    pub(crate) fn bad_name(problem: impl Display) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "bad_name", problem)
+    }
+
+    pub(crate) fn bad_prefix(problem: impl Display) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "bad_prefix", problem)
     }
 
     /// The cause goes to our own log. It is nobody else's business.

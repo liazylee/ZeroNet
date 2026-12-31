@@ -6,22 +6,26 @@
 
 use std::{
     fs, io,
-    os::unix::fs::{FileTypeExt, PermissionsExt},
-    os::unix::net::UnixStream,
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt, PermissionsExt},
+        net::UnixStream,
+    },
     path::Path,
 };
 
 use tokio::net::UnixListener;
 
-/// Whoever may write into the folder could replace the socket. So nobody else may.
+/// Whoever may write into the folder could replace the socket, and its owner always may. So it
+/// must be ours, or root's, who can do everything anyway.
 pub fn listen(path: &Path) -> Result<UnixListener, String> {
     let describe =
         |error: io::Error| format!("admin_socket: cannot use {}: {error}", path.display());
     let Some(folder) = path.parent() else {
         return Err("admin_socket: this is not the name of a file".into());
     };
-    let mode = fs::metadata(folder).map_err(describe)?.permissions().mode();
-    if mode & 0o022 != 0 {
+    let about = fs::metadata(folder).map_err(describe)?;
+    let is_trusted = [0, rustix::process::geteuid().as_raw()].contains(&about.uid());
+    if !is_trusted || about.mode() & 0o022 != 0 {
         return Err(format!(
             "admin_socket: others may write into {}, so they could answer there while this server\n\
              is off. Take a folder that only its account can change",
@@ -45,6 +49,6 @@ pub fn listen(path: &Path) -> Result<UnixListener, String> {
     }
     let listener = UnixListener::bind(path).map_err(describe)?;
     // The proxy has another account. Whoever opens it still has to sign.
-    fs::set_permissions(path, fs::Permissions::from_mode(0o666)).map_err(describe)?;
+    fs::set_permissions(path, PermissionsExt::from_mode(0o666)).map_err(describe)?;
     Ok(listener)
 }

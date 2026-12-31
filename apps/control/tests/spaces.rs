@@ -122,9 +122,15 @@ async fn whoever_has_the_key_is_in_and_can_reach_the_others() {
         sleep(Duration::from_millis(20)).await;
     }
 
-    // Replaced on the page. Whoever is in notices nothing, whoever is not can only ask.
+    // Replaced on the page. Whoever is in notices nothing, whoever is not can only ask. And
+    // whoever has the old one on the screen can see that it is old.
     let version = news.version;
+    let id = async || server.networks().await["lab"]["key_id"].clone();
+    let before = id().await;
+    assert_eq!(id().await, before);
     let fresh = server.key("POST", "lab").await;
+    assert_ne!(id().await, before);
+    assert_eq!(id().await, fresh.secret.unwrap().id());
     assert_eq!(fresh.join, key.join);
     assert!(fresh.secret != key.secret && server.key("GET", "lab").await == fresh);
     let (_, late) = enter(&key, "late").await;
@@ -237,8 +243,23 @@ async fn the_choices_of_a_space_can_be_changed_and_nothing_else_is_accepted() {
         (&lab["admission"], &lab["members_may"]),
         (&json!("approval"), &json!([]))
     );
-    let bad = json!({"name": "bad", "prefix": "10.79.0.0/24", "members_may": ["tcp"]});
-    assert_eq!(server.ask("POST", NETWORKS, bad).await.0, 400);
+    // What people meet has a word of its own, so that the page can explain it.
+    for (name, prefix, members_may, word) in [
+        ("bad", "10.79.0.0/24", json!(["tcp"]), "bad_request"),
+        ("Bad", "10.79.0.0/24", json!([]), "bad_name"),
+        ("我的家", "10.79.0.0/24", json!([]), "bad_name"),
+        ("bad", "10.79.0.1/24", json!([]), "bad_prefix"),
+        ("bad", "8.8.8.0/24", json!([]), "bad_prefix"),
+        ("bad", "10.79.0.0/32", json!([]), "bad_prefix"),
+    ] {
+        let body = json!({"name": name, "prefix": prefix, "members_may": members_may});
+        let (status, answer) = server.ask("POST", NETWORKS, body).await;
+        assert_eq!(
+            (status, &answer["error"]),
+            (400, &json!(word)),
+            "{name} {prefix}"
+        );
+    }
     assert_eq!(server.networks().await.len(), 2);
 }
 
@@ -563,7 +584,7 @@ fn a_socket_is_refused_where_there_are_none() {
 
 #[cfg(unix)]
 mod socket {
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{PermissionsExt, chown, symlink};
 
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -657,6 +678,12 @@ mod socket {
             fs::set_permissions(&open, fs::Permissions::from_mode(mode)).unwrap();
             let message = refusal("open/page.sock");
             assert!(message.contains("others may write into"), "{message}");
+        }
+        // Closed for all others, but not ours. Only root can give a folder away.
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+        match chown(&open, Some(65534), None) {
+            Ok(()) => assert!(refusal("open/page.sock").contains("others may write into")),
+            Err(error) => println!("not tried with another owner: {error}"),
         }
         assert!(refusal("nowhere/page.sock").contains("No such file"));
         assert!(refusal("/").contains("not the name of a file"));
