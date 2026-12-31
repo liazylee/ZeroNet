@@ -284,6 +284,7 @@ To see that the tests notice something, we removed 20 safeguards from a copy, on
 **Does not work yet:**
 
 - **One space at a time.**
+- **A hostile user of this computer can keep others from giving commands.** 32 programs that connect and say nothing hold all places for two seconds, and can come again. `meshnet` then gives up after five seconds. Traffic is not affected.
 - **Networks behind gateways** are left out in a space, as [before](10-managed-connections.md#5-what-works-what-doesnt-what-is-unproven).
 - **A start without the server** waits for it, also if the last lease would still be good.
 - **Another program can change the address of the card**, and the service does not put it back. `meshnet-agent run` does.
