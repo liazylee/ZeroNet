@@ -34,7 +34,7 @@ Now you open a page in your browser:
 
 You press **approve** beside `laptop`, with the check mark for ping.
 
-1. The page asks the server for a **proof** that it knows your **admin token**. Only then it sends the token, with the fingerprint that it showed you. The server compares both.
+1. The page sends the fingerprint that it showed you, **signed** with your admin token. The server checks the signature and compares the fingerprint.
 2. The server gives the laptop an address, and writes that to the network's own database.
 3. The page adds two rules for each other member: the laptop may ping it, and it may ping the laptop.
 4. The server writes a new list for the relay: `<laptop>:<desk>`. Within a second the relay lets the two meet. Nobody else is interrupted.
@@ -60,11 +60,19 @@ The page needs the admin token, and whoever has that rules every network. So we 
 
 ### What if another website tries something?
 
-You have the page open, and in the next tab a bad website sends requests to `localhost:8071`. With a **cookie** the browser would add your login by itself, and the server would obey. Here nothing is added: only our page knows the token and puts it into each request. It lies in the memory of that one tab, and is gone when you close it.
-
-And if something else than your server answers on that port? The server restarts, or the tunnel drops, and another program takes the port in that moment. The open page asks for news every three seconds, and in our first version it sent the token along each time. An independent test caught it. Now the page draws a random number and asks: "show me that you know the token". The answer is calculated from the token and this number, so whoever does not know the token cannot give it, and one who listens learns nothing. A wrong token is never sent either.
+You have the page open, and in the next tab a bad website sends requests to `localhost:8071`. With a **cookie** the browser would add your login by itself, and the server would obey. Here nothing is added: only our page can sign, and only until you close or reload it.
 
 And a device that calls itself `<script>`? Names can only have lowercase letters, digits and hyphens. If something else came through, the page writes everything as text, and the browser is told to run nothing but the page's own files.
+
+### Why does the page never send the token?
+
+The server restarts, or the tunnel drops, and in that moment another program takes the port. The open page does not notice. It asks for news every three seconds, and in our first version it sent the token along each time. An independent test caught it.
+
+Our first repair was half of one. The page asked "show me that you know the token" before each request, and sent the token if the answer was right. The tester put a program **in between**. It passed the question on to the real server, handed the right answer back, and got the token.
+
+So now the token does not travel at all. Page and server both know it. The page calculates a code from the token and the request: this page, this body, this time, this random number. The server does the same and compares. Its answer carries a code too. Whoever is in between can read what is said, but not ask for anything, change a word, or learn the token. This is the same idea as [the requests of a device](06-control-server.md#why-every-question-is-signed-too), only with one secret that both know in place of two keys.
+
+It has a price: the page keeps the token nowhere, so **after a reload you must type it again**. What a browser stores for an address can be read by whoever has this address the next time.
 
 ## 3. What did we choose, and what did we reject?
 
@@ -72,7 +80,7 @@ And a device that calls itself `<script>`? Names can only have lowercase letters
 |---|---|---|
 | Several networks | A database for each, in one program | One more column in every table: whoever forgets it once, mixes two networks |
 | Reaching the page | An SSH tunnel to a local port | The public domain: one mistake there, and the admin's door is on the internet |
-| Who is it? | The admin token, kept by the tab | A password and a cookie |
+| Who is it? | Requests signed with the admin token, which stays in the page | Sending the token along. A password and a cookie |
 | How the page is built | Four files that the browser takes as they are | A framework with a build step and hundreds of packages |
 | Comparing fingerprints | A button that says what you confirm | A field to type it: people would copy it from the line above |
 
@@ -147,19 +155,20 @@ At the end stop everything with Ctrl-C and delete `/tmp/mn`.
 | Two networks know nothing of each other, also with the same keys, numbers and addresses | Tests over local connections |
 | Nothing is served without the token, and the page is not where devices are, nor the other way round | Tests for every page and both listeners. From outside, the trial got 404 for the admin's pages, and no connection on port 8071 |
 | The server refuses an address for the page that others can reach | Test that starts the program |
-| Another program on the page's port gets no token, neither from an open page nor from somebody who signs in there | A run in Chrome with a false server; a test of the proof |
+| No other program gets the token out of an open page: not one that takes the port, one that stands between page and server, or one that shows its own page when you press F5. An answer that was changed on the way is not believed | A run in Chrome with false servers of five kinds |
+| A recorded, changed or repeated request is refused, and the page's address does not accept the token itself | Test that starts the program |
 | A double click decides about one device | A run in Chrome, with gaps of 60, 200 and 300 ms |
-| A file of a network that is damaged, or a copy that somebody left there, costs only its own network. The server says so and starts | Test that starts the program |
+| A file of a network that is damaged, or a copy that somebody left there, costs only its own network, and the page says so. If a file is only busy, the server does not start, so that the next try can use it | Test that starts the program |
 | Networks survive a restart, and `restored` treats all of them | Test that starts and kills the program |
 | Agents and folders from before go on without a change | Trial: the server was upgraded while the three installed agents ran. None of 180 pings between them was lost |
 | The page recovers when the server was away, in both languages | A run in Chrome |
 
-The runs in Chrome are [two scripts](../../tests/e2e/README.md) with the real programs, on one computer. They are not a part of `cargo test`. Before the page was finished, somebody who had not built it tested it: 7,216 raw requests found no way past the token, and nine other things to repair or to write down.
+The runs in Chrome are [three scripts](../../tests/e2e/README.md) with the real programs, on one computer. They are not a part of `cargo test`. Before the page was finished, somebody who had not built it tested it: 7,216 raw requests found no way past the token, but nine other things to repair or to write down, and a second look seven more.
 
 **What is not safe:**
 
 - **The token opens everything**, in all networks. There are no separate persons and no "read only".
-- **A false page.** A program that takes port 8071 while the server or the tunnel is away can show a page of its own that looks like ours. If you open the address *then* and type the token, it has it. A page that was open before does not fall for it. On the server, the relay is the program that strangers talk to, so systemd cuts it off from `127.0.0.1`: it can neither show a page there nor reach the other programs. We tried that on the server. If other people have accounts there, delete `admin_listen` and use `meshnet-admin`.
+- **A false page.** A program that takes port 8071 while the server or the tunnel is away can show a page of its own that looks like ours. If you open or reload the address *then* and type the token, it has it. A page that was open before does not fall for it. On the server, the relay is the program that strangers talk to, so systemd cuts it off from `127.0.0.1`: it can neither show a page there nor reach the other programs. We tried that on the server. If other people have accounts there, delete `admin_listen` and use `meshnet-admin`.
 - **You can click "same fingerprint" without looking.** Then a stranger who has your join line, and calls itself like your laptop, is in.
 
 **Does not work yet:**
@@ -181,8 +190,8 @@ The runs in Chrome are [two scripts](../../tests/e2e/README.md) with the real pr
 
 In reading order:
 
-1. [`app.js`](../../apps/web-admin/app.js): the page. Start with `isOurServer`, `ask` and `networkPage`.
-2. [`page.rs`](../../apps/control/src/page.rs): how the server hands it out, what the browser is forbidden to do, and the proof.
+1. [`app.js`](../../apps/web-admin/app.js): the page. Start with `askWith` and `networkPage`.
+2. [`seal.rs`](../../apps/control/src/seal.rs): the signatures, from the server's side. [`page.rs`](../../apps/control/src/page.rs): how it hands the page out, and what the browser is forbidden to do.
 3. [`server.rs`](../../apps/control/src/server.rs): **the heart.** `Server` has many `Network`s. Read `add`.
 4. [`device.rs`](../../apps/control/src/device.rs): `find` decides which network a device means.
 5. [`relay_pairs.rs`](../../apps/control/src/relay_pairs.rs) writes the list, and [`relay/src/lib.rs`](../../apps/relay/src/lib.rs) follows it. Read `allow` and `admit`.
@@ -198,5 +207,5 @@ In reading order:
 | **Port** | A number that says which program on a computer is meant |
 | **Cookie** | A note that the browser sends along by itself. The reason why other websites can act in your name, if a server relies on it |
 | **Content security policy** | A list from the server that says what the browser may load and run on this page |
-| **Proof** | Here: an answer that only somebody who knows the token can calculate, and that does not give the token away |
+| **HMAC** | A signature with a secret that both sides know. Whoever sees it learns nothing about the secret, and cannot make another one |
 | **Pair** | Two devices that share a rule. Only pairs may meet at the relay |

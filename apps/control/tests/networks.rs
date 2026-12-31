@@ -11,9 +11,16 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{TestDevice, TestFolder, client::send, value};
-use meshnet_control::folder::{Folder, LockedStore, NOBODY};
-use meshnet_control_domain::{ClientTls, Join};
+use common::{
+    TestDevice, TestFolder, ask_page,
+    client::{now, send},
+    page_time, value,
+};
+use meshnet_control::{
+    folder::{Folder, LockedStore},
+    seal,
+};
+use meshnet_control_domain::{ClientTls, Join, Nonce, request::Asked};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{io::AsyncWriteExt, net::TcpStream, time::sleep};
@@ -26,7 +33,7 @@ struct Running {
     join: Join,
     /// The admin's listener. It has no TLS, and no key of its own.
     page: Join,
-    admin: String,
+    token: String,
 }
 
 impl Drop for Running {
@@ -85,7 +92,7 @@ impl Running {
             child,
             join,
             page,
-            admin: format!("Bearer {token}"),
+            token: token.to_owned(),
         }
     }
 
@@ -95,8 +102,7 @@ impl Running {
         } else {
             body.to_string()
         };
-        let answer = send(&self.page, method, target, &self.admin, &body).await;
-        let answer = answer.unwrap();
+        let answer = ask_page(&self.page, &self.token, method, target, &body).await;
         (answer.status, value(&answer))
     }
 
@@ -205,11 +211,19 @@ async fn made_at_once_or_without_waiting_for_the_answer() {
 
     // The admin hangs up at different moments. Whatever is on the disk is served too, or it
     // would appear with the next start, and until then nobody could use its name.
+    let hash = Sha256::digest(&token).into();
+    let time = page_time(&server.page, &token).await;
     for n in 0..20 {
         let body = new(&format!("n{n}")).to_string();
+        let asked = Asked {
+            method: "POST",
+            target: NETWORKS,
+            body: body.as_bytes(),
+        };
+        let header = seal::sign(&hash, time, Nonce::random(), asked);
         let request = format!(
             "POST {NETWORKS} HTTP/1.1\r\nhost: x\r\nauthorization: {}\r\ncontent-length: {}\r\n\r\n{body}",
-            server.admin,
+            header,
             body.len()
         );
         let mut stream = TcpStream::connect(&server.page.address).await.unwrap();
@@ -366,40 +380,95 @@ async fn networks_without_the_first_one_are_not_taken_over() {
     assert!(message.contains("left from an earlier server"), "{message}");
 }
 
-/// The page asks for this before it sends the token to whoever has the port.
+/// Another program can have the page's address, or stand between the page and the server.
 #[tokio::test]
-async fn the_server_proves_to_the_page_that_it_knows_the_token() {
-    let folder = TestFolder::new("proof");
+async fn the_page_and_the_server_prove_that_they_know_the_token() {
+    let folder = TestFolder::new("sealed");
     let token = init(&folder.0, "lease_minutes = 60");
     let server = Running::start(&folder.0, &token);
-    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    // As the page calculates it.
-    let expected = |token: &str, nonce: &str| {
-        let label = b"MeshNet admin page v1\0";
-        let all = [label, &Sha256::digest(token)[..], nonce.as_bytes()].concat();
-        hex(&Sha256::digest(all))
+    let hash: [u8; 32] = Sha256::digest(&token).into();
+    // The server may tell the time by which it goes.
+    let (_, status) = server.ask("GET", "/v1/admin/status", Value::Null).await;
+    assert_eq!(status["network"], "home");
+    let body = new("lab").to_string();
+    let asked = Asked {
+        method: "POST",
+        target: NETWORKS,
+        body: body.as_bytes(),
     };
-    let ask = async |place: &Join, nonce: &str| {
-        let target = format!("/v1/page/proof?nonce={nonce}");
-        let answer = send(place, "GET", &target, "", "").await.unwrap();
-        (answer.status, value(&answer)["proof"].clone())
+    let post = async |header: &str, body: &str| {
+        let answer = send(&server.page, "POST", NETWORKS, header, body).await;
+        let answer = answer.unwrap();
+        let word = value(&answer)["error"].clone();
+        (answer.status, word, answer.proof)
     };
-    let nonces = ["0".repeat(64), "5a".repeat(32)];
-    for nonce in &nonces {
-        let (status, proof) = ask(&server.page, nonce).await;
-        assert_eq!((status, proof), (200, expected(&token, nonce).into()));
-    }
-    for bad in ["", "0", &"0".repeat(65), &"g".repeat(64)] {
-        assert_eq!(ask(&server.page, bad).await.0, 400, "{bad:?}");
-    }
-    // Whoever has the page's port must not be able to ask the real server.
-    assert_eq!(ask(&server.join, &nonces[0]).await.0, 404);
 
+    // The token itself is not wanted here, or somebody would send it to whoever has the port.
+    for header in [&format!("Bearer {token}"), &token, ""] {
+        let (status, word, proof) = post(header, &body).await;
+        assert_eq!((status, word, proof), (401, "not_admin".into(), None));
+    }
+    // It is for the other way in, and a signature is not.
+    let header = seal::sign(&hash, now(), Nonce::random(), asked);
+    let there = send(&server.join, "POST", NETWORKS, &header, &body).await;
+    assert_eq!(there.unwrap().status, 401);
+
+    // Whoever does not know the token. The refusal has a code, which shows that the key was
+    // wrong and not the server.
+    let nonce = Nonce::random();
+    let wrong = seal::sign(&[0; 32], now(), nonce, asked);
+    let (status, _, proof) = post(&wrong, &body).await;
+    assert!(status == 401 && proof.is_some());
+    // An old request, one with another body, and one that comes twice.
+    let (status, word, _) = post(&seal::sign(&hash, 1, Nonce::random(), asked), &body).await;
+    assert_eq!((status, word), (401, "clock".into()));
+    let time = page_time(&server.page, &token).await;
+    let header = seal::sign(&hash, time, nonce, asked);
+    assert_eq!(post(&header, &new("lab2").to_string()).await.0, 401);
+    assert_eq!(server.networks().await.len(), 1, "nothing was made so far");
+    let (status, _, proof) = post(&header, &body).await;
+    assert!(status == 201 && proof.is_some());
+    let (status, word, again) = post(&header, &body).await;
+    assert_eq!((status, word), (401, "repeated".into()));
+    assert_ne!(
+        proof, again,
+        "a refusal cannot be shown as the answer from before"
+    );
+
+    // A new token counts at once, and the old one is worth nothing.
     let path = folder.0.to_str().unwrap();
-    let new = program(&["new-admin-token", path]).output().unwrap().stdout;
-    let new = String::from_utf8(new).unwrap();
-    let (_, proof) = ask(&server.page, &nonces[0]).await;
-    assert_eq!(proof, expected(new.trim(), &nonces[0]));
+    let fresh = program(&["new-admin-token", path]).output().unwrap().stdout;
+    let fresh = String::from_utf8(fresh).unwrap();
+    let old = seal::sign(&hash, time, Nonce::random(), asked);
+    assert_eq!(post(&old, &body).await.0, 401);
+    let answer = ask_page(&server.page, fresh.trim(), "GET", NETWORKS, "").await;
+    assert_eq!(answer.status, 200);
+}
+
+/// Another program holds the file at the moment when the server starts. That passes, so the
+/// server must not go on without this network: its devices would be cut off for good.
+#[tokio::test]
+async fn a_busy_file_is_not_a_broken_one() {
+    let folder = TestFolder::new("busy");
+    let token = init(&folder.0, "lease_minutes = 60");
+    let server = Running::start(&folder.0, &token);
+    server.add("lab").await;
+    drop(server);
+    let lab = folder.0.join("networks").join("lab.db");
+    let holder = rusqlite::Connection::open(&lab).unwrap();
+    holder
+        .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+        .unwrap();
+    let refused = program(&["run", folder.0.to_str().unwrap()]).output();
+    let refused = refused.unwrap();
+    let message = String::from_utf8(refused.stderr).unwrap();
+    assert!(
+        !refused.status.success() && message.contains("locked"),
+        "{message}"
+    );
+    drop(holder);
+    let server = Running::start(&folder.0, &token);
+    assert_eq!(server.networks().await.len(), 2);
 }
 
 /// Used alone, the file of a further network lets nobody in: no token has this hash. `restored`
@@ -418,15 +487,24 @@ async fn only_the_first_network_knows_the_admin() {
         assert_eq!(server.add(name).await.0, 201);
     }
     drop(server);
+    // Whoever knows a hash can sign with it, so none of them may be known or the same.
+    let all_differ = |hashes: &[[u8; 32]]| {
+        let mut sorted = hashes.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        sorted.len() == 3 && !sorted.contains(&[0; 32])
+    };
     let before = hashes();
-    assert_ne!(before[0], NOBODY);
-    assert_eq!(before[1..], [NOBODY; 2]);
+    assert_eq!(before[0], <[u8; 32]>::from(Sha256::digest(&token)));
+    assert!(all_differ(&before));
 
     let restored = program(&["restored", folder.0.to_str().unwrap()]).output();
-    assert!(restored.unwrap().status.success());
+    let restored = restored.unwrap();
+    assert!(restored.status.success());
+    let fresh = String::from_utf8(restored.stdout).unwrap();
     let after = hashes();
-    assert!(after[0] != before[0] && after[0] != NOBODY);
-    assert_eq!(after[1..], [NOBODY; 2]);
+    assert_eq!(after[0], <[u8; 32]>::from(Sha256::digest(fresh.trim())));
+    assert!(all_differ(&after) && after[0] != before[0]);
 }
 
 /// The same two devices may be neighbours in two networks. The relay knows only the pair, so

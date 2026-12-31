@@ -25,7 +25,7 @@ use serde::Deserialize;
 use tokio::time::{sleep, timeout};
 
 use crate::{
-    guard::{AHEAD, BEHIND, MOST_REQUESTS, Stale},
+    guard::{AHEAD, BEHIND, MOST_REQUESTS},
     server::{Failure, Network, Params, Shared, parse, read_body},
 };
 
@@ -107,23 +107,9 @@ fn find(
 }
 
 fn admit(server: &Shared, proof: &Proof, is_known: bool) -> Result<(), Failure> {
+    // Read only now: while we waited for the guard, others may have made it forget.
     let mut guard = server.guard();
-    guard
-        // Read only now: while we waited for the guard, others may have made it forget.
-        .admit(proof, is_known, std::time::Instant::now())
-        .map_err(|stale| match stale {
-            Stale::Clock { use_time } => Failure::clock(use_time),
-            Stale::Repeated => Failure::new(
-                StatusCode::UNAUTHORIZED,
-                "repeated",
-                "this very request was here before. Each one needs a new nonce",
-            ),
-            Stale::TooMany => Failure::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too_many_requests",
-                "this device asks too often. Wait a minute",
-            ),
-        })
+    Ok(guard.admit(proof, is_known, std::time::Instant::now())?)
 }
 
 async fn register(

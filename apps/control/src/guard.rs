@@ -31,6 +31,8 @@ pub struct Guard {
     started: Instant,
     /// What the clock said then, in milliseconds since 1970.
     started_at: u64,
+    /// How many requests of one device to remember, before it is told to wait.
+    most: usize,
     seen: HashMap<PeerId, HashMap<Nonce, u64>>,
 }
 
@@ -45,9 +47,10 @@ pub enum Stale {
 }
 
 impl Guard {
-    pub fn new(started: Instant, clock: SystemTime) -> Self {
+    pub fn new(started: Instant, clock: SystemTime, most: usize) -> Self {
         Self {
             started,
+            most,
             started_at: milliseconds(clock.duration_since(UNIX_EPOCH).unwrap_or_default()),
             seen: HashMap::new(),
         }
@@ -77,7 +80,7 @@ impl Guard {
         seen.retain(|_, time| *time > too_old);
         if seen.contains_key(&proof.nonce) {
             Err(Stale::Repeated)
-        } else if seen.len() >= MOST_REQUESTS {
+        } else if seen.len() >= self.most {
             Err(Stale::TooMany)
         } else {
             seen.insert(proof.nonce, proof.time);
@@ -100,7 +103,11 @@ mod tests {
     /// what a right clock would show.
     fn started_at(clock: u64) -> (Guard, impl Fn(u64) -> Instant) {
         let started = Instant::now();
-        let guard = Guard::new(started, UNIX_EPOCH + Duration::from_millis(clock));
+        let guard = Guard::new(
+            started,
+            UNIX_EPOCH + Duration::from_millis(clock),
+            MOST_REQUESTS,
+        );
         (guard, move |time| {
             started + Duration::from_millis(time - clock)
         })

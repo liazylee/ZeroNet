@@ -26,7 +26,8 @@ Somebody should create a network in a browser, hand out one line, approve device
 
 | How the page proves who asks | For | Against |
 |---|---|---|
-| **The admin token, typed in, kept by the tab** | The interface stays the same. A browser never sends it by itself, so no other website can act for the admin | Long, and typed again in each new tab |
+| **Requests and answers signed with the admin token** (HMAC, see below) | It never leaves the page, whoever has the port. A browser signs nothing by itself, so no other website can act for the admin | Our own small protocol. Long, and typed again after each reload |
+| The admin token, sent with each request | The interface stays the same | Without TLS, whoever has the port gets it |
 | Password and cookie | What people know | Slow hashes, limits for attempts, protection against forged requests |
 
 | How the relay hears of a change | For | Against |
@@ -38,11 +39,12 @@ Somebody should create a network in a browser, hand out one line, approve device
 ## Decision
 The options in bold. The page is plain JavaScript without a build step or a library, and part of the program. So it always fits to the server that serves it, and whoever learns from it can read all of it.
 
-- **The first network stays where it is**, `control.db`, and keeps the admin's token. Further ones are `networks/<name>.db`. In place of a token they have a hash that fits to none. If such a file is ever used alone, nobody gets in until somebody makes a new token.
+- **The first network stays where it is**, `control.db`, and keeps the admin's token. Further ones are `networks/<name>.db`. In place of its hash they have the one of a token that nobody has seen. If such a file is ever used alone, nobody gets in until somebody makes a new token.
 - **Pages without a network's name mean the first one**, so scripts from before still work.
 - **`admin_listen` accepts only addresses of this computer.** Another one is an error, not a warning.
-- **The server proves first that it knows the token**, with a hash over the token's hash and a random number from the page. Without TLS, nothing else tells the page who has the port. Only the page's own listener gives this proof, so whoever has taken its port cannot fetch it from the real server.
-- **A further network that cannot be read is left out**, with a warning, and the others start. A damaged `control.db` still stops everything, because nobody would know the admin.
+- **The page's address accepts signed requests only**, and the devices' address, which has TLS, the token only. So no other program gets used to sending the token without TLS. A request is accepted once and only within a minute of its time, by the same guard as for devices.
+- **The key is the token's hash**, because the server has nothing else. So whoever can read `control.db` can sign. That person has the server's own key as well.
+- **A further network whose file is damaged is left out**, with a warning, and the others start. If it is only busy, or the disk has a problem, the server does not start, and systemd tries again. A damaged `control.db` still stops everything, because nobody would know the admin.
 - **The relay's list is a file with public keys**, readable for every account on the server. Before, they stood in the list of processes for all to see.
 - **Approving is one click, "same fingerprint".** On the command line the admin must type it. In the page that would lead to copying it from the line above, which checks nothing. The page sends the fingerprint that it showed, so at least the list cannot change in between.
 - **Next to it is a check mark, set in advance: ping between the new device and all members.** A new member who can reach nobody looks like a fault. Everything else still needs a rule made by hand.
@@ -55,7 +57,9 @@ The options in bold. The page is plain JavaScript without a build step or a libr
 - A device is in one network at a time.
 
 ## What was revised
-An independent test on the same day found that an open page gave the token to any program that took its port, and that a double click approved a second device unseen, because the next one had moved under the mouse. The first led to the proof above, which this decision had not thought of: it named only the false page that *asks*. For the second, the page ignores buttons for a second after something has moved. A confirmation for each device was the alternative, but people learn to click that away too.
+An independent test on the same day found that an open page gave the token to any program that took its port. This decision had named only the false page that *asks*. The first repair let the server prove that it knows the token before each request. The second look found that a program in between can pass the proof on: `localhost` is also `[::1]`, where our server does not listen. It also found the token in what the tab stores, readable for the next page at that address. Hence the signatures, and a key that is only in memory.
+
+A double click approved a second device unseen, because the next one had moved under the mouse. Now the page ignores buttons for a second after something has moved, and shows them pale. A confirmation for each device was the alternative, but people learn to click that away too.
 
 It also found that one damaged file kept all networks from starting, although "nothing in one can touch another" is the reason for having several.
 

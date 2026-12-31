@@ -309,33 +309,36 @@ impl LockedFolder {
         databases.iter().map(|file| self.open(file)).collect()
     }
 
-    /// For the running server. A further network that cannot be used is left out, and `say` gets
-    /// a line about it: one broken file must not stop the others.
-    pub fn usable_networks(&self, mut say: impl FnMut(String)) -> Result<Vec<LockedStore>, String> {
+    /// For the running server: the networks, and why others are left out. One broken file must
+    /// not stop them all. But if the file is only busy, or the disk has a problem, this fails:
+    /// at the next try it may be fine, and until then its devices still have their lease.
+    pub fn usable_networks(&self) -> Result<(Vec<LockedStore>, Vec<String>), String> {
+        let mut left_out = Vec::new();
         let mut databases = self.databases()?.into_iter();
         let first = databases.next().expect("it is always listed");
         let mut networks = vec![self.open(&first)?];
         let taken = name_of(&networks[0], &first)?;
         for database in databases {
-            let network = self.open(&database).and_then(|network| {
-                let name = name_of(&network, &database)?;
-                // Otherwise a copy that somebody left there could take the place of the network.
-                if name == taken || database.file_stem() != Some(name.as_str().as_ref()) {
-                    return Err(format!(
-                        "{}: this is a copy of the network {name}, or it was renamed",
-                        database.display()
-                    ));
+            let network = match self.try_open(&database) {
+                Ok(network) => network,
+                Err(error) if error.is_about_the_file() => {
+                    left_out.push(format!("{}: {error}", database.display()));
+                    continue;
                 }
-                Ok(network)
-            });
-            match network {
-                Ok(network) => networks.push(network),
-                Err(why) => say(format!(
-                    "WARNING: one network is left out, and its devices get no answer. {why}"
-                )),
+                Err(error) => return Err(format!("{}: {error}", database.display())),
+            };
+            let name = name_of(&network, &database)?;
+            // Otherwise a copy that somebody left there could take the place of the network.
+            if name == taken || database.file_stem() != Some(name.as_str().as_ref()) {
+                left_out.push(format!(
+                    "{}: this is a copy of the network {name}, or it was renamed",
+                    database.display()
+                ));
+            } else {
+                networks.push(network);
             }
         }
-        Ok(networks)
+        Ok((networks, left_out))
     }
 
     /// Adds a network to those that are served already. Only the first one knows who the
@@ -353,7 +356,7 @@ impl LockedFolder {
             name,
             prefix,
             server_key: &Identity::generate(),
-            admin_token_hash: NOBODY,
+            admin_token_hash: nobody(),
         };
         let describe = |error| format!("{}: {error}", database.display());
         Store::create(&database, network, SystemTime::now()).map_err(describe)?;
@@ -383,10 +386,13 @@ impl LockedFolder {
     }
 
     fn open(&self, database: &Path) -> Result<LockedStore, String> {
-        let store =
-            Store::open(database).map_err(|error| format!("{}: {error}", database.display()))?;
+        self.try_open(database)
+            .map_err(|error| format!("{}: {error}", database.display()))
+    }
+
+    fn try_open(&self, database: &Path) -> Result<LockedStore, storage::Error> {
         Ok(LockedStore {
-            store,
+            store: Store::open(database)?,
             _lock: Arc::clone(&self.lock),
         })
     }
@@ -399,8 +405,11 @@ fn name_of(store: &Store, database: &Path) -> Result<DeviceName, String> {
         .map_err(|error| format!("{}: {error}", database.display()))
 }
 
-/// In place of a token's hash. No token has it.
-pub const NOBODY: [u8; 32] = [0; 32];
+/// For the networks that do not know the admin: the hash of a token that nobody has seen. Not a
+/// fixed value, because whoever knows a hash can [sign](crate::seal) with it.
+pub fn nobody() -> [u8; 32] {
+    AdminToken::generate().hash()
+}
 
 /// Every agent refuses such a network, so nothing is made that could never be used.
 pub fn check_prefix(prefix: Prefix, settings: &Settings) -> Result<(), String> {

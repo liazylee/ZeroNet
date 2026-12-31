@@ -6,11 +6,14 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
 
 const program = path.join(process.argv[2], `meshnet-control${process.platform === "win32" ? ".exe" : ""}`);
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mn-token-"));
 const folder = path.join(dir, "control");
 const token = spawnSync(program, ["init", folder, "home", "10.77.0.0/24"]).stdout.toString().trim();
+// Whoever knows the hash can sign, so it is as good as the token.
+const secrets = [token, createHash("sha256").update(token).digest("hex")];
 const sleep = (ms) => new Promise((wake) => setTimeout(wake, ms));
 
 /// Starts the server, and returns the port of the page. Without a number the system chooses.
@@ -38,20 +41,30 @@ async function stop() {
 /// A program that has the port of the page, or one that looks the same to a browser.
 async function thief(port, host, answer) {
   const thief = http.createServer((request, reply) => {
-    if (JSON.stringify([request.url, request.headers]).includes(token)) thief.hasToken = true;
-    answer(request, reply);
+    let body = "";
+    request.on("data", (data) => (body += data)).on("end", () => {
+      const all = JSON.stringify([request.url, request.headers, body]);
+      if (secrets.some((secret) => all.includes(secret))) thief.hasToken = true;
+      thief.asked = (thief.asked ?? 0) + 1;
+      answer(request, reply, body);
+    });
   });
   await new Promise((resolve, reject) => thief.once("error", reject).listen(port, host, resolve));
   thief.end = () => (thief.closeAllConnections(), new Promise((resolve) => thief.close(resolve)));
   return thief;
 }
-/// Asks the real server for everything, also for the proof.
-const passOn = (port) => async (request, reply) => {
+/// Asks the real server for everything, with every code, and may change the answer.
+const passOn = (port, change = (text) => text) => async (request, reply, body) => {
   const { authorization } = request.headers;
-  const headers = authorization ? { authorization } : {};
-  const real = await fetch(`http://127.0.0.1:${port}${request.url}`, { headers });
-  reply.writeHead(real.status, { "content-type": real.headers.get("content-type") });
-  reply.end(await real.text());
+  const real = await fetch(`http://127.0.0.1:${port}${request.url}`, {
+    method: request.method,
+    headers: authorization ? { authorization } : {},
+    body: body || undefined,
+  });
+  const headers = { "content-type": real.headers.get("content-type") };
+  if (real.headers.has("meshnet-proof")) headers["meshnet-proof"] = real.headers.get("meshnet-proof");
+  reply.writeHead(real.status, headers);
+  reply.end(change(await real.text()));
 };
 
 const ways = {
@@ -69,10 +82,16 @@ const ways = {
   // until it is away.
   "listens at [::1] beside the real server, and passes on what that says": async (page, port) =>
     thief(port, "::1", passOn(port)),
-  // It says "no proof at the moment", so the page keeps the token. Then somebody presses F5.
+  // The page must notice, or somebody approves a stranger under the name of a friend.
+  "changes one word in what the real server says": async (page, port) => {
+    const other = await thief(port, "::1", passOn(port, (text) => text.replace("home", "work")));
+    await page.waitForSelector("text=was not sent", { timeout: 15000 });
+    return other;
+  },
+  // Somebody presses F5 while it is there, and it shows a page of its own.
   "is asked for the page itself": async (page, port) => {
     await stop();
-    const take = "<script>fetch('/?' + sessionStorage.getItem('token'))</script>";
+    const take = "<script>fetch('/?' + JSON.stringify([{...sessionStorage}, {...localStorage}, document.cookie]))</script>";
     const false_ = await thief(port, "127.0.0.1", (request, reply) => {
       reply.writeHead(request.url === "/" ? 200 : 500, { "content-type": "text/html" });
       reply.end(request.url === "/" ? take : "{}");
@@ -95,6 +114,8 @@ try {
     await page.waitForSelector("h1:has-text('home')");
     const other = await take(page, port);
     await sleep(7000); // two rounds of the page's own questions
+    // One that was never asked would show nothing.
+    if (!other.asked && !way.startsWith("sends")) throw new Error(`${way}: nobody asked it`);
     console.log(`${other.hasToken ? "STOLEN" : "ok"}: ${way}`);
     if (other.hasToken) process.exitCode = 1;
     await page.close();

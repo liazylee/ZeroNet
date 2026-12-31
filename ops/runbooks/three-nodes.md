@@ -107,7 +107,7 @@ curl -m 5 https://VPS_IP:8070/
 ssh -L 8071:127.0.0.1:8071 root@VPS_IP
 ```
 
-浏览器打开 `http://localhost:8071`，输入管理令牌。令牌只保存在当前标签页，关闭后要重新输入：
+浏览器打开 `http://localhost:8071`，输入管理令牌。令牌不会离开这个页面，关闭或刷新后要重新输入：
 
 ```sh
 ssh root@VPS_IP cat /var/lib/meshnet/control/admin.token

@@ -8,6 +8,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
+import { ask } from "./ask.mjs";
 const programs = process.argv[2];
 const exe = (name) => path.join(programs, name + (process.platform === "win32" ? ".exe" : ""));
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "mn-findings-"));
@@ -36,18 +37,20 @@ try {
   await until("control runs", () => control.log.includes("admin's page"));
   const line = control.log.match(/devices join with (\S+)/)[1];
   const join = (name) => run(exe("meshnet-agent"), ["connect", path.join(dir, name), line, name, "--probe"]);
-  const api = async (page) => (await fetch(`http://127.0.0.1:19071/v1/admin/${page}`, { headers: { authorization: `Bearer ${token}` } })).json();
-  const states = async () => Object.fromEntries((await api("devices")).devices.map((d) => [d.name, d.state]));
+  const states = async () => {
+    const { devices } = await ask(19071, token, "/v1/admin/devices");
+    return Object.fromEntries(devices.map((d) => [d.name, d.state]));
+  };
 
   browser = await chromium.launch({ channel: "chrome" });
   const page = await (await browser.newContext({ locale: "en-US" })).newPage();
   const sent = [];
-  page.on("request", async (r) => sent.push([r.url(), (await r.allHeaders()).authorization]));
+  page.on("request", async (r) => sent.push(JSON.stringify([r.url(), await r.allHeaders(), r.postData()])));
   await page.goto("http://localhost:19071/#%");
-  await page.fill("input[type=password]", "meshnet-admin-" + "0".repeat(64));
+  const wrong = "meshnet-admin-" + "0".repeat(64);
+  await page.fill("input[type=password]", wrong);
   await page.click("button[type=submit]");
   await page.waitForSelector("text=was not sent");
-  assert.ok(sent.every(([, authorization]) => !authorization), "a wrong token is never sent");
   await page.fill("input[type=password]", token);
   await page.click("button[type=submit]");
   await page.waitForSelector("h1:has-text('home')");
@@ -108,17 +111,19 @@ try {
   await until("it ended", () => control.exitCode !== null || control.signalCode);
   const got = [];
   fake = http.createServer((request, answer) => {
-    got.push([request.url.split("?")[0], request.headers.authorization]);
+    got.push(request.url);
     answer.setHeader("content-type", "application/json");
-    answer.end(JSON.stringify({ proof: "0".repeat(64), networks: [], devices: [], rules: [] }));
+    answer.setHeader("meshnet-proof", "0".repeat(64));
+    answer.end(JSON.stringify({ networks: [], left_out: [] }));
   });
   await new Promise((r) => fake.listen(19071, "127.0.0.1", r));
   await page.waitForSelector("text=was not sent", { timeout: 10000 });
   await page.fill("input[type=password]", token);
   await page.click("button[type=submit]");
   await page.waitForTimeout(1500);
-  assert.ok(got.length >= 2 && got.every(([url, authorization]) => url === "/v1/page/proof" && !authorization), JSON.stringify(got));
-  console.log(`ok: another program on that port was asked ${got.length} times for a proof, and got no token`);
+  assert.ok(got.length >= 2 && (await page.locator("text=was not sent").count()) === 1, String(got));
+  for (const secret of [token, wrong]) assert.ok(!sent.join().includes(secret), "no token ever leaves the page");
+  console.log(`ok: another program on that port was asked ${got.length} times, and not believed. No token left the page`);
 } catch (error) {
   console.log("FAILED", error);
   for (const c of children) console.log("----", c.spawnargs[1], "\n" + c.log.slice(-700));

@@ -39,13 +39,27 @@ curl -K admin.curl https://meshnet/v1/admin/status
 
 **On the server itself there is a second way**, without TLS: the address `admin_listen` in `control.toml`, `127.0.0.1:8071` in a new folder. It serves the [web page](../../docs/features/11-admin-page.md) and everything below, and nothing for devices. The server refuses to start if other computers could reach that address. From elsewhere, use an SSH tunnel.
 
-There, nothing tells you who has the port. So before you send the token, ask for a proof, with a new random nonce of 64 hexadecimal digits:
+**It does not accept the token**, because nothing there tells you who has the port. Both sides show that they know it instead. All codes are HMAC-SHA256 in 64 lowercase hexadecimal digits, and the key is the SHA-256 of the token, 32 bytes.
 
 ```text
-GET /v1/page/proof?nonce=<nonce>      ->   { "proof": "<64 hexadecimal digits>" }
+authorization: MeshNetPage <time>.<nonce>.<code>        in the request
+meshnet-proof: <code>                                   in the answer
 ```
 
-Send the token only if the proof is the SHA-256 of these bytes, one after the other: the text `MeshNet admin page v1` and a zero byte, the 32 bytes of the SHA-256 of the token, the 64 letters of the nonce. This page exists only on that second address.
+The time is in milliseconds since 1970, the nonce 32 lowercase hexadecimal digits, new for each request. The codes are about these lines, with a line feed between them and none at the end:
+
+| Request | Answer |
+|---|---|
+| `MeshNet admin request v1` | `MeshNet admin answer v1` |
+| time | nonce of the request |
+| nonce | status, such as `200` |
+| method, such as `GET` | SHA-256 of the body, in hexadecimal digits |
+| path and query exactly as sent | |
+| SHA-256 of the body, in hexadecimal digits, also if it is empty | |
+
+Believe no answer without the right code, not even a refusal. Only an answer to a request without a readable header has none. If the refusal is `clock`, sign again with its `server_time` and a new nonce, as [devices do](../device-sync/README.md#every-request-is-signed).
+
+An example: token `meshnet-admin-example`, time `1798628400000`, nonce `000102030405060708090a0b0c0d0e0f`, `POST /v1/admin/rules?x=1` with the body `{}`. The code of the request begins with `d7f2ef66`, and that of the answer `200` with the body `{}` with `f9562cc9`.
 
 ## Networks
 
@@ -53,10 +67,10 @@ One server can have up to 32 networks. They know nothing of each other: the same
 
 | Request | Body | Answer |
 |---|---|---|
-| `GET /v1/admin/networks` | | `{ "networks": [ ... ] }`: the status of each, the first network first |
+| `GET /v1/admin/networks` | | `{ "networks": [ ... ], "left_out": [ ... ] }`: the status of each, the first network first, and a sentence for each file that the server cannot use |
 | `POST /v1/admin/networks` | `{ "name": "lab", "prefix": "10.78.0.0/24" }` | 201 and its status. It has the settings of `control.toml`, and is served at once |
 
-**All pages below exist for each network**, as `/v1/admin/networks/{name}/...`, for example `GET /v1/admin/networks/lab/devices`. As they stand here, without a name, they mean the first network, the one that `init` made. A network cannot be renamed, changed or deleted. If the server cannot use the file of one when it starts, it says so in its log, and that network is missing here.
+**All pages below exist for each network**, as `/v1/admin/networks/{name}/...`, for example `GET /v1/admin/networks/lab/devices`. As they stand here, without a name, they mean the first network, the one that `init` made. A network cannot be renamed, changed or deleted. If the file of one is damaged when the server starts, that network is in `left_out`.
 
 ## Pages
 
@@ -133,7 +147,7 @@ In a rule, `destination` is a number for a device, or an object for machines beh
 | Status | `error` |
 |---|---|
 | 400 | `bad_request` |
-| 401 | `not_admin` |
+| 401 | `not_admin`; for signed requests also `clock`, `repeated` |
 | 404 | `unknown_device`, `unknown_rule`, `unknown_network` (a published one), `no_such_network`, `no_such_page` |
 | 405 | `wrong_method` |
 | 408 | `too_slow`: the body did not come within 5 seconds |

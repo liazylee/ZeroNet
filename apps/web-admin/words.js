@@ -2,12 +2,17 @@
 const WORDS = {
   language: ["中文", "English"],
   leave: ["Sign out", "退出"],
+  unclear: [
+    "The server did not answer, so it is not clear what was done. See below, and do the rest again.",
+    "服务器没有响应，不确定刚才的操作完成了多少。请查看下面的结果，没完成的再做一次。",
+  ],
+  left_out: ["A network is missing. {0}", "有网络没有启用。{0}"],
   offline: ["The server does not answer. Trying again.", "服务器没有响应，正在重试。"],
 
   token_title: ["Admin token", "管理令牌"],
   token_help: [
-    "It is in the file admin.token on the server, and stays in this browser tab only.",
-    "令牌在服务器的 admin.token 文件里，只保存在当前浏览器标签页中。",
+    "It is in the file admin.token on the server. It never leaves this page, which forgets it when you close or reload it.",
+    "令牌在服务器的 admin.token 文件里。它不会离开本页面，关闭或刷新页面后需要重新输入。",
   ],
   token_wrong: [
     "Whoever answers at this address does not know this token. It is wrong or was replaced, or this is not your server. The token was not sent.",
@@ -112,14 +117,18 @@ const WORDS = {
 
 const LANGUAGES = ["en", "zh"];
 let language = LANGUAGES.indexOf(localStorage.getItem("language"));
-if (language < 0) language = navigator.language.startsWith("zh") ? 1 : 0;
-document.documentElement.lang = LANGUAGES[language];
+use(language >= 0 ? language : navigator.language.startsWith("zh") ? 1 : 0);
+
+function use(choice) {
+  language = choice;
+  document.documentElement.lang = LANGUAGES[language];
+}
 
 export function say(word, ...parts) {
   return WORDS[word][language].replace(/\{(\d)\}/g, (_, n) => parts[n]);
 }
 
 export function changeLanguage() {
-  localStorage.setItem("language", LANGUAGES[1 - language]);
-  location.reload();
+  use(1 - language);
+  localStorage.setItem("language", LANGUAGES[language]);
 }

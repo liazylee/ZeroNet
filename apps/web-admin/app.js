@@ -15,57 +15,73 @@ const trouble = document.getElementById("trouble");
 const message = document.getElementById("message");
 const leaveButton = document.getElementById("leave");
 
-// Only this tab knows it, and forgets it when it is closed.
-let token = sessionStorage.getItem("token");
+// Made from the admin token, which is forgotten after that. It is only in the memory of this
+// page: what a tab stores can be read by whoever has this address the next time.
+let key = null;
+// What the server's clock shows more than ours, in milliseconds.
+let clockDifference = 0;
 let refresh = async () => {};
 // Counts the refreshes, so that a slow one does not overwrite a later one.
 let latest = 0;
-let drawnAt = -SETTLE;
 
 // ---------------------------------------------------------------- asking the server
 
 class Refused extends Error {}
-class SignedOut extends Error {}
+/// Whoever answered does not know the token that was typed here.
+class NotOurs extends Error {}
 /// Somebody signed out, or in again, while this was on its way.
 class Outdated extends Error {}
 
-const hex = (bytes) =>
-  Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
-const sha256 = (...parts) => new Blob(parts).arrayBuffer().then((all) => crypto.subtle.digest("SHA-256", all));
+const bytes = (text) => new TextEncoder().encode(text);
+const hex = (data) =>
+  Array.from(new Uint8Array(data), (byte) => byte.toString(16).padStart(2, "0")).join("");
+const fromHex = (text) => Uint8Array.from(text.match(/../g) ?? [], (pair) => parseInt(pair, 16));
+const sha256 = (data) => crypto.subtle.digest("SHA-256", data);
 
-/// Whether the other end knows the token too. Another program can have taken the port, and
-/// this page may have been open since before that.
-async function isOurServer(token) {
-  const nonce = hex(crypto.getRandomValues(new Uint8Array(32)));
-  const expected = hex(await sha256("MeshNet admin page v1\0", await sha256(token), nonce));
-  const answer = await fetch(`/v1/page/proof?nonce=${nonce}`, { cache: "no-store" });
-  if (!answer.ok) throw new Error("no proof at the moment");
-  return (await answer.json()).proof === expected;
-}
+/// Not even this page can get it out again, only use it.
+const makeKey = async (token) =>
+  crypto.subtle.importKey("raw", await sha256(bytes(token)), { name: "HMAC", hash: "SHA-256" },
+    false, ["sign", "verify"]);
 
 async function ask(method, page, body) {
-  const used = token;
+  const used = key;
   try {
-    if (!(await isOurServer(used))) throw new SignedOut();
-    return await send(used, method, page, body);
+    return await askWith(used, method, `/v1/admin/${page}`, body ? JSON.stringify(body) : "");
   } finally {
     // In place of whatever came out of it.
-    if (used !== token) throw new Outdated();
+    if (used !== key) throw new Outdated();
   }
 }
 
-async function send(token, method, page, body) {
-  const answer = await fetch(`/v1/admin/${page}`, {
-    method,
-    headers: { authorization: `Bearer ${token}` },
-    body: body && JSON.stringify(body),
-    cache: "no-store",
-  });
-  if (answer.status === 204) return null;
-  const document = await answer.json();
-  if (answer.status === 401) throw new SignedOut(document.message);
-  if (!answer.ok) throw new Refused(document.message);
-  return document;
+/// There is no TLS here, and another program can have this address, now or in a moment. So
+/// the token is never sent. The request has a code that only somebody who knows the token can
+/// calculate, and so must the answer.
+async function askWith(key, method, target, body) {
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const time = Date.now() + clockDifference;
+    const nonce = hex(crypto.getRandomValues(new Uint8Array(16)));
+    const request = ["MeshNet admin request v1", time, nonce, method, target,
+      hex(await sha256(bytes(body)))].join("\n");
+    const code = hex(await crypto.subtle.sign("HMAC", key, bytes(request)));
+    const answer = await fetch(target, {
+      method,
+      headers: { authorization: `MeshNetPage ${time}.${nonce}.${code}` },
+      body: body || undefined,
+      cache: "no-store",
+      redirect: "error",
+    });
+    const data = await answer.arrayBuffer();
+    const said = ["MeshNet admin answer v1", nonce, answer.status, hex(await sha256(data))].join("\n");
+    const proof = fromHex(answer.headers.get("meshnet-proof") ?? "");
+    if (!(await crypto.subtle.verify("HMAC", key, proof, bytes(said)))) throw new NotOurs();
+    if (answer.status === 204) return null;
+    const document = JSON.parse(new TextDecoder().decode(data));
+    if (answer.ok) return document;
+    if (document.server_time === undefined) throw new Refused(document.message);
+    // Our clock is wrong, or the server has just started. Sign again with its time.
+    clockDifference = document.server_time - Date.now();
+  }
+  throw new Error("the server keeps refusing our time");
 }
 
 /// Runs what a button does. The button waits for it, and a refusal is shown.
@@ -76,8 +92,8 @@ async function act(button, work) {
     await work();
   } catch (error) {
     if (error instanceof Outdated) return;
-    if (error instanceof SignedOut) return signIn(say("token_wrong"));
-    message.textContent = error instanceof Refused ? error.message : say("offline");
+    if (error instanceof NotOurs) return signIn(say("token_wrong"));
+    message.textContent = error instanceof Refused ? error.message : say("unclear");
     message.hidden = false;
   }
   await refresh();
@@ -86,10 +102,17 @@ async function act(button, work) {
 
 // Things move when a part is drawn again, for example when the first of several devices is
 // approved. A click that was meant for what was there before must not press the next button.
+// They look pale for that time, or somebody would wonder why nothing happens.
+let settling;
+function settle() {
+  main.classList.add("settling");
+  clearTimeout(settling);
+  settling = setTimeout(() => main.classList.remove("settling"), SETTLE);
+}
 main.addEventListener(
   "click",
   (event) => {
-    if (event.target.closest("button") && performance.now() - drawnAt < SETTLE) {
+    if (event.target.closest("button") && main.classList.contains("settling")) {
       event.preventDefault();
       event.stopPropagation();
     }
@@ -145,7 +168,7 @@ function part(draw) {
     (data) => {
       const text = JSON.stringify(data);
       if (text === drawn) return;
-      if (drawn !== undefined) drawnAt = performance.now();
+      if (drawn !== undefined) settle();
       element.replaceChildren(...[draw(data)].flat(Infinity));
       drawn = text;
     },
@@ -170,8 +193,7 @@ function copyable(text) {
 // ---------------------------------------------------------------- signing in
 
 function signIn(problem) {
-  token = null;
-  sessionStorage.removeItem("token");
+  key = null;
   refresh = async () => {};
   leaveButton.hidden = true;
   message.hidden = true;
@@ -185,11 +207,10 @@ function signIn(problem) {
     problem && h("p", { className: "bad" }, problem),
     h("button", { type: "submit" }, say("sign_in")),
   );
-  box.onsubmit = (event) => {
+  box.onsubmit = async (event) => {
     event.preventDefault();
-    // Whatever was copied with it. A header could not carry other characters either.
-    token = input.value.replace(/[^\x21-\x7e]/g, "");
-    sessionStorage.setItem("token", token);
+    // Without the spaces that are often copied with it.
+    key = await makeKey(input.value.trim());
     start();
   };
   main.replaceChildren(box);
@@ -217,7 +238,7 @@ function start() {
   refresh = async () => {
     const turn = ++latest;
     try {
-      const { networks } = await ask("GET", "networks");
+      const { networks, left_out } = await ask("GET", "networks");
       const names = networks.map((network) => network.network);
       const current = chosen() === "+" || names.includes(chosen()) ? chosen() : names[0];
       let data;
@@ -231,7 +252,7 @@ function start() {
       }
       // Meanwhile somebody may have chosen another network, or signed out.
       if (turn !== latest) return;
-      trouble.textContent = "";
+      trouble.textContent = left_out.length > 0 ? say("left_out", left_out.join(" ")) : "";
       drawTabs({ names, current });
       if (shown !== current) {
         shown = current;
@@ -242,7 +263,7 @@ function start() {
       update(data);
     } catch (error) {
       if (turn !== latest || error instanceof Outdated) return;
-      if (error instanceof SignedOut) signIn(say("token_wrong"));
+      if (error instanceof NotOurs) signIn(say("token_wrong"));
       else trouble.textContent = say("offline");
     }
   };
@@ -551,17 +572,25 @@ function logCard(page) {
 // ---------------------------------------------------------------- beginning
 
 const languageButton = document.getElementById("language");
-languageButton.textContent = say("language");
-languageButton.onclick = changeLanguage;
-leaveButton.textContent = say("leave");
+function drawHeader() {
+  languageButton.textContent = say("language");
+  leaveButton.textContent = say("leave");
+}
+languageButton.onclick = () => {
+  changeLanguage();
+  drawHeader();
+  // Loading the page anew would forget the key.
+  if (key) start();
+  else signIn();
+};
 leaveButton.onclick = () => signIn();
 window.onhashchange = () => {
   message.hidden = true;
   refresh();
 };
 
-if (token) start();
-else signIn();
+drawHeader();
+signIn();
 
 (async () => {
   for (;;) {

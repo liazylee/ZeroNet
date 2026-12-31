@@ -1,21 +1,33 @@
 //! What the admin may do. The contract is `contracts/admin-api/README.md`.
 
-use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc, time::SystemTime};
+use std::{
+    collections::BTreeMap,
+    net::Ipv4Addr,
+    sync::Arc,
+    time::{Instant, SystemTime},
+};
 
 use axum::{
     Json, Router,
+    body::to_bytes,
     extract::{Request, State},
     http::{StatusCode, header::AUTHORIZATION},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
 };
-use meshnet_control_domain::{Destination, DeviceId, DeviceState, Prefix, snapshot::Relay, text};
+use meshnet_control_domain::{
+    Destination, DeviceId, DeviceState, PeerId, Prefix, Proof, request::Asked, snapshot::Relay,
+    text,
+};
 use meshnet_storage::{AuditEntry, Device, Published, Rule};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::server::{Body, Failure, Id, Network, Params, Shared, Within};
+use crate::{
+    seal,
+    server::{Body, Failure, Id, Network, Params, Shared, Within, read_body},
+};
 
 /// Makes a leaked token easy to recognise, for people and for programs that look for them.
 const TOKEN_PREFIX: &str = "meshnet-admin-";
@@ -48,18 +60,20 @@ fn hash(token: &str) -> [u8; 32] {
     Sha256::digest(token).into()
 }
 
-/// Shows somebody who knows the token that we know it too, without saying anything that helps
-/// others. Only whoever knows the token's hash can calculate it, and only for this nonce.
-pub(crate) fn proof(token_hash: [u8; 32], nonce: &str) -> String {
-    let proof = Sha256::new()
-        .chain_update(b"MeshNet admin page v1\0")
-        .chain_update(token_hash)
-        .chain_update(nonce)
-        .finalize();
-    proof.iter().map(|byte| format!("{byte:02x}")).collect()
+/// For whoever comes through TLS and sends the token.
+pub(crate) fn for_token(server: &Shared) -> Router<Shared> {
+    // Around all routes, so that a new one cannot forget it.
+    routes().route_layer(middleware::from_fn_with_state(server.clone(), only_token))
 }
 
-pub(crate) fn routes(server: &Shared) -> Router<Shared> {
+/// For the web page, which has no TLS. The token itself is not accepted there, so that nobody
+/// gets used to sending it.
+pub(crate) fn for_page(server: &Shared) -> Router<Shared> {
+    routes().route_layer(middleware::from_fn_with_state(server.clone(), only_signed))
+}
+
+/// Nobody may use this alone: it asks nobody who they are.
+fn routes() -> Router<Shared> {
     let of_a_network = Router::new()
         .route("/status", get(status))
         .route("/devices", get(devices))
@@ -76,33 +90,88 @@ pub(crate) fn routes(server: &Shared) -> Router<Shared> {
         .nest("/v1/admin/networks/{network}", of_a_network.clone())
         // Without a name: the first one.
         .nest("/v1/admin", of_a_network)
-        // Around all routes above, so that a new one cannot forget it.
-        .route_layer(middleware::from_fn_with_state(server.clone(), only_admin))
 }
 
-async fn only_admin(
+/// Read each time: a command on the server can replace the token while we run.
+async fn token_hash(server: &Shared) -> Result<[u8; 32], Failure> {
+    let first = server.first();
+    first.store(|store| store.admin_token_hash()).await
+}
+
+fn authorization(request: &Request) -> Option<&str> {
+    request.headers().get(AUTHORIZATION)?.to_str().ok()
+}
+
+fn not_admin(how: &str) -> Failure {
+    Failure::new(StatusCode::UNAUTHORIZED, "not_admin", how)
+}
+
+async fn only_token(
     State(server): State<Shared>,
     request: Request,
     next: Next,
 ) -> Result<Response, Failure> {
-    let presented = request
-        .headers()
-        .get(AUTHORIZATION)
-        .and_then(|header| header.to_str().ok()?.strip_prefix("Bearer "))
+    let presented = authorization(&request)
+        .and_then(|header| header.strip_prefix("Bearer "))
         .map(hash);
-    // Read each time: a command on the server can replace it while we run.
-    let first = server.first();
-    let expected = first.store(|store| store.admin_token_hash()).await?;
+    let expected = token_hash(&server).await?;
     // An ordinary comparison is good enough. How long it takes says something about a hash,
     // and from a hash nobody gets back to the token.
     if presented != Some(expected) {
-        return Err(Failure::new(
-            StatusCode::UNAUTHORIZED,
-            "not_admin",
+        return Err(not_admin(
             "send the admin token as: authorization: Bearer meshnet-admin-...",
         ));
     }
     Ok(next.run(request).await)
+}
+
+/// Checks the code of the request, and gives the answer one too, also if it is a refusal.
+async fn only_signed(
+    State(server): State<Shared>,
+    request: Request,
+    next: Next,
+) -> Result<Response, Failure> {
+    let hash = token_hash(&server).await?;
+    let header = authorization(&request).unwrap_or_default().to_owned();
+    let answer = open_sealed(&server, &hash, &header, request, next).await;
+    let Some(nonce) = seal::nonce(&header) else {
+        return Ok(answer.into_response());
+    };
+    let (mut parts, body) = answer.into_response().into_parts();
+    let body = to_bytes(body, usize::MAX)
+        .await
+        .map_err(|error| Failure::internal(&error))?;
+    let proof = seal::proof(&hash, nonce, parts.status.as_u16(), &body);
+    let proof = proof.parse().expect("hexadecimal digits");
+    parts.headers.insert(seal::PROOF, proof);
+    Ok(Response::from_parts(parts, body.into()))
+}
+
+async fn open_sealed(
+    server: &Shared,
+    hash: &[u8; 32],
+    header: &str,
+    request: Request,
+    next: Next,
+) -> Result<Response, Failure> {
+    let (parts, body) = request.into_parts();
+    let body = read_body(Request::from_parts(parts.clone(), body), server).await?;
+    let asked = Asked {
+        method: parts.method.as_str(),
+        target: parts.uri.path_and_query().map_or("/", |all| all.as_str()),
+        body: &body,
+    };
+    let (time, nonce) = seal::verify(hash, header, asked).ok_or_else(|| {
+        not_admin("this page wants signed requests, and never the token itself. See the contract")
+    })?;
+    let proof = Proof {
+        // There is one admin, who is no device.
+        device: PeerId([0; PeerId::LEN]),
+        time,
+        nonce,
+    };
+    server.admin_guard().admit(&proof, true, Instant::now())?;
+    Ok(next.run(Request::from_parts(parts, body.into())).await)
 }
 
 #[derive(Serialize)]
@@ -163,6 +232,8 @@ async fn describe(server: &Shared, network: &Arc<Network>) -> Result<StatusAnswe
 #[derive(Serialize)]
 struct Networks {
     networks: Vec<StatusAnswer>,
+    /// Why others are missing, in words for the admin.
+    left_out: Vec<String>,
 }
 
 async fn networks(State(server): State<Shared>) -> Result<Json<Networks>, Failure> {
@@ -170,7 +241,8 @@ async fn networks(State(server): State<Shared>) -> Result<Json<Networks>, Failur
     for network in server.networks() {
         networks.push(describe(&server, &network).await?);
     }
-    Ok(Json(Networks { networks }))
+    let left_out = server.left_out.clone();
+    Ok(Json(Networks { networks, left_out }))
 }
 
 #[derive(Deserialize)]

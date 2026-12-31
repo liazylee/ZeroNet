@@ -16,7 +16,7 @@ use std::{
 };
 
 use common::{
-    TestDevice, TestFolder,
+    TestDevice, TestFolder, ask_page,
     client::{News, send},
     value,
 };
@@ -459,7 +459,8 @@ async fn the_page_makes_a_network_that_stays() {
         ("/words.js", "", 200),
         ("/style.css", "", 200),
         ("/v1/admin/networks", "", 401),
-        ("/v1/admin/networks", admin.as_str(), 200),
+        // Not even with the token: this page wants requests that are signed with it.
+        ("/v1/admin/networks", admin.as_str(), 401),
         ("/v1/device/snapshot", "", 404),
         ("/../control.toml", "", 404),
     ] {
@@ -472,8 +473,7 @@ async fn the_page_makes_a_network_that_stays() {
 
     until("").await;
     let body = r#"{"name": "lab", "prefix": "10.78.0.0/24"}"#;
-    let made = send(&page, "POST", "/v1/admin/networks", &admin, body).await;
-    let made = value(&made.unwrap());
+    let made = value(&ask_page(&page, &token, "POST", "/v1/admin/networks", body).await);
     let line: Join = made["join"].as_str().unwrap().parse().unwrap();
     assert_eq!(line.address, "mesh.example.org:443");
     assert_eq!(line.tls, ClientTls::PublicCa);

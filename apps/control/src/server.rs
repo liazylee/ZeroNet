@@ -33,7 +33,7 @@ use crate::{
     connections::{self, Limits},
     device,
     folder::{Entrance, LockedFolder, LockedStore, check_prefix},
-    guard::Guard,
+    guard::{Guard, MOST_REQUESTS, Stale},
     page,
 };
 
@@ -46,17 +46,24 @@ const MOST_NETWORKS: usize = 32;
 /// The admin's page is for one or two people.
 const ADMIN_CONNECTIONS: usize = 64;
 
+/// In about a minute. One click can make a rule for each pair of devices.
+const MOST_ADMIN_REQUESTS: usize = 10_000;
+
 pub type Shared = Arc<Server>;
 
 pub struct Server {
     folder: LockedFolder,
     /// The first one is always there, and knows who the admin is. None is ever taken away.
     networks: RwLock<Vec<Arc<Network>>>,
+    /// Why others are missing.
+    pub(crate) left_out: Vec<String>,
     /// Held while a network is made.
     adding: AsyncMutex<()>,
     /// Says that any network has changed, or that there is a new one.
     pub(crate) changes: watch::Sender<()>,
     pub(crate) guard: Mutex<Guard>,
+    /// The same for the requests that the admin's page has signed.
+    admin_guard: Mutex<Guard>,
     pub(crate) limits: Limits,
     /// Asked each time, because a certificate can be replaced while we run.
     entrance: Box<dyn Fn() -> Entrance + Send + Sync>,
@@ -84,6 +91,7 @@ impl Server {
     pub fn new(
         folder: LockedFolder,
         stores: Vec<LockedStore>,
+        left_out: Vec<String>,
         limits: Limits,
         entrance: impl Fn() -> Entrance + Send + Sync + 'static,
     ) -> Result<Shared, storage::Error> {
@@ -92,12 +100,15 @@ impl Server {
             .into_iter()
             .map(|store| Network::new(store, changes.clone()))
             .collect::<Result<_, _>>()?;
+        let (started, clock) = (Instant::now(), SystemTime::now());
         Ok(Arc::new(Self {
             folder,
             networks: RwLock::new(networks),
+            left_out,
             adding: AsyncMutex::default(),
             changes,
-            guard: Mutex::new(Guard::new(Instant::now(), SystemTime::now())),
+            guard: Mutex::new(Guard::new(started, clock, MOST_REQUESTS)),
+            admin_guard: Mutex::new(Guard::new(started, clock, MOST_ADMIN_REQUESTS)),
             limits,
             entrance: Box::new(entrance),
         }))
@@ -106,7 +117,7 @@ impl Server {
     /// Answers requests until the program ends.
     pub async fn serve(self: Shared, listener: TcpListener, acceptor: Acceptor) -> ! {
         let limits = self.limits;
-        let router = admin::routes(&self).merge(device::routes());
+        let router = admin::for_token(&self).merge(device::routes());
         connections::serve(listener, acceptor, finish(router, self), limits).await
     }
 
@@ -117,7 +128,7 @@ impl Server {
             connections: ADMIN_CONNECTIONS,
             ..self.limits
         };
-        let router = admin::routes(&self).merge(page::routes());
+        let router = admin::for_page(&self).merge(page::routes());
         connections::serve(listener, Acceptor::plain(), finish(router, self), limits).await
     }
 
@@ -206,6 +217,11 @@ impl Server {
     pub(crate) fn guard(&self) -> std::sync::MutexGuard<'_, Guard> {
         // Every update is a single map operation, so the memory is always intact.
         self.guard.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn admin_guard(&self) -> std::sync::MutexGuard<'_, Guard> {
+        let guard = self.admin_guard.lock();
+        guard.unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -335,7 +351,7 @@ impl Failure {
         }
     }
 
-    pub(crate) fn clock(use_time: u64) -> Self {
+    fn clock(use_time: u64) -> Self {
         let mut failure = Self::new(
             StatusCode::UNAUTHORIZED,
             "clock",
@@ -350,7 +366,7 @@ impl Failure {
     }
 
     /// The cause goes to our own log. It is nobody else's business.
-    fn internal(cause: &dyn Display) -> Self {
+    pub(crate) fn internal(cause: &dyn Display) -> Self {
         COMPLAINTS.say(format!("internal error: {cause}"));
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -389,6 +405,24 @@ impl From<storage::Error> for Failure {
             | Refusal::LeaseOutOfRange => (StatusCode::BAD_REQUEST, "bad_request"),
         };
         Self::new(status, word, refusal)
+    }
+}
+
+impl From<Stale> for Failure {
+    fn from(stale: Stale) -> Self {
+        match stale {
+            Stale::Clock { use_time } => Self::clock(use_time),
+            Stale::Repeated => Self::new(
+                StatusCode::UNAUTHORIZED,
+                "repeated",
+                "this very request was here before. Each one needs a new nonce",
+            ),
+            Stale::TooMany => Self::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_requests",
+                "this device asks too often. Wait a minute",
+            ),
+        }
     }
 }
 
@@ -503,7 +537,8 @@ mod tests {
         let locked = folder.lock_all().unwrap();
         let networks = locked.networks().unwrap();
         let entrance = || Entrance::direct("127.0.0.1:1".parse().unwrap(), ClientTls::None);
-        let server = Server::new(locked, networks, Limits::default(), entrance).unwrap();
+        let server =
+            Server::new(locked, networks, Vec::new(), Limits::default(), entrance).unwrap();
         let (has_begun, begun) = mpsc::channel();
         let (finish, may_finish) = mpsc::channel::<()>();
         let runtime = tokio::runtime::Runtime::new().unwrap();

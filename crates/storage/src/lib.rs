@@ -93,6 +93,24 @@ pub enum Error {
     OtherProgram,
 }
 
+impl Error {
+    /// Whether it is the file that is no good, so that trying again changes nothing.
+    pub fn is_about_the_file(&self) -> bool {
+        match self {
+            Self::NoNetwork | Self::Damaged(_) | Self::NewerProgram => true,
+            Self::Database(error) => is_damage(error),
+            _ => false,
+        }
+    }
+}
+
+fn is_damage(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
+    )
+}
+
 /// Every reason to say no, in words for the admin.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum Refusal {
@@ -266,14 +284,7 @@ impl Store {
         // and deletes them there.
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         look_for_damage(&db).map_err(|error| match error {
-            Error::Database(error)
-                if matches!(
-                    error.sqlite_error_code(),
-                    Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
-                ) =>
-            {
-                Error::Damaged(error.to_string())
-            }
+            Error::Database(error) if is_damage(&error) => Error::Damaged(error.to_string()),
             other => other,
         })
     }

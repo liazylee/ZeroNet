@@ -11,7 +11,7 @@ use std::{
 use meshnet_control::{
     admin::AdminToken,
     connections::Limits,
-    folder::{Entrance, Folder, NOBODY, check_prefix, is_private},
+    folder::{Entrance, Folder, check_prefix, is_private, nobody},
     relay_pairs,
     server::{COMPLAINTS, Server},
 };
@@ -125,7 +125,12 @@ fn run(path: &Path, without_encryption: bool) -> Result<(), String> {
 async fn serve(path: &Path, without_encryption: bool, log: &Lines) -> Result<(), String> {
     let folder = Folder::new(path);
     let locked = folder.lock_all()?;
-    let mut stores = locked.usable_networks(|warning| COMPLAINTS.say(warning))?;
+    let (mut stores, left_out) = locked.usable_networks()?;
+    for why in &left_out {
+        COMPLAINTS.say(format!(
+            "WARNING: one network is left out, and its devices get no answer. {why}"
+        ));
+    }
     let mut networks: Vec<(DeviceName, Prefix, PeerId)> = Vec::new();
     for store in &stores {
         let overview = store
@@ -183,7 +188,7 @@ async fn serve(path: &Path, without_encryption: bool, log: &Lines) -> Result<(),
         }
     };
     let public = file.join.clone();
-    let server = Server::new(locked, stores, Limits::default(), entrance)
+    let server = Server::new(locked, stores, left_out, Limits::default(), entrance)
         .map_err(|error| error.to_string())?;
     let scheme = if certificate.is_some() {
         "https"
@@ -298,7 +303,7 @@ fn restored(path: &Path) -> Result<(), String> {
     for (n, store) in stores.iter_mut().enumerate().rev() {
         // Only the first network knows the admin. It comes last: if we do not get that far,
         // the old token still works, and all of this can be repeated.
-        let token = if n == 0 { token.hash() } else { NOBODY };
+        let token = if n == 0 { token.hash() } else { nobody() };
         describe_restored(store).map_err(|error| error.to_string())?;
         store
             .declare_restored(token, SystemTime::now())
