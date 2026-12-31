@@ -39,6 +39,14 @@ curl -K admin.curl https://meshnet/v1/admin/status
 
 **On the server itself there is a second way**, without TLS: the address `admin_listen` in `control.toml`, `127.0.0.1:8071` in a new folder. It serves the [web page](../../docs/features/11-admin-page.md) and everything below, and nothing for devices. The server refuses to start if other computers could reach that address. From elsewhere, use an SSH tunnel.
 
+There, nothing tells you who has the port. So before you send the token, ask for a proof, with a new random nonce of 64 hexadecimal digits:
+
+```text
+GET /v1/page/proof?nonce=<nonce>      ->   { "proof": "<64 hexadecimal digits>" }
+```
+
+Send the token only if the proof is the SHA-256 of these bytes, one after the other: the text `MeshNet admin page v1` and a zero byte, the 32 bytes of the SHA-256 of the token, the 64 letters of the nonce. This page exists only on that second address.
+
 ## Networks
 
 One server can have up to 32 networks. They know nothing of each other: the same keys, names and addresses can exist in two of them.
@@ -48,7 +56,7 @@ One server can have up to 32 networks. They know nothing of each other: the same
 | `GET /v1/admin/networks` | | `{ "networks": [ ... ] }`: the status of each, the first network first |
 | `POST /v1/admin/networks` | `{ "name": "lab", "prefix": "10.78.0.0/24" }` | 201 and its status. It has the settings of `control.toml`, and is served at once |
 
-**All pages below exist for each network**, as `/v1/admin/networks/{name}/...`, for example `GET /v1/admin/networks/lab/devices`. As they stand here, without a name, they mean the first network, the one that `init` made. A network cannot be renamed, changed or deleted.
+**All pages below exist for each network**, as `/v1/admin/networks/{name}/...`, for example `GET /v1/admin/networks/lab/devices`. As they stand here, without a name, they mean the first network, the one that `init` made. A network cannot be renamed, changed or deleted. If the server cannot use the file of one when it starts, it says so in its log, and that network is missing here.
 
 ## Pages
 
@@ -110,7 +118,7 @@ In a rule, `destination` is a number for a device, or an object for machines beh
 
 ## What to rely on
 
-- When an answer says that something was changed, it is on the disk, together with its audit entry. If no answer comes, simply ask again: a repeated request changes nothing and returns what there is. (A rule or a published network that is already deleted gives 404.)
+- When an answer says that something was changed, it is on the disk, together with its audit entry. If no answer comes, simply ask again: a repeated request changes nothing and returns what there is. (Two exceptions: a rule or a published network that is already deleted gives 404, and a network that exists already gives 409 `name_taken`.)
 - **Approving needs the fingerprint**, as the device itself shows it. The server compares, so nobody can approve another device by mistake or because the list changed in the meantime.
 - Approving works from every state. A device that was removed comes back with a new address and without its old rules.
 - A rule allows `source` to use `service` on `destination`. Everything else is forbidden. Both must be members; `destination` can also be [machines behind one](#machines-behind-a-gateway).

@@ -125,16 +125,13 @@ fn run(path: &Path, without_encryption: bool) -> Result<(), String> {
 async fn serve(path: &Path, without_encryption: bool, log: &Lines) -> Result<(), String> {
     let folder = Folder::new(path);
     let locked = folder.lock_all()?;
-    let mut stores = locked.networks()?;
+    let mut stores = locked.usable_networks(|warning| COMPLAINTS.say(warning))?;
     let mut networks: Vec<(DeviceName, Prefix, PeerId)> = Vec::new();
     for store in &stores {
         let overview = store
             .overview(SystemTime::now())
             .map_err(|error| error.to_string())?;
         let key = store.server_key().map_err(|error| error.to_string())?;
-        if networks.iter().any(|(name, ..)| *name == overview.name) {
-            return Err(format!("two networks are called {}", overview.name));
-        }
         networks.push((overview.name, overview.prefix, key.id()));
     }
     let file = folder.read_settings(networks[0].1)?;
@@ -148,7 +145,7 @@ async fn serve(path: &Path, without_encryption: bool, log: &Lines) -> Result<(),
         Some(folder.certificate().map_err(|error| error.to_string())?)
     };
     let mut is_changed = false;
-    for store in &mut stores {
+    for (store, (name, ..)) in stores.iter_mut().zip(&networks) {
         is_changed |= store
             .apply_settings(&file.settings, SystemTime::now())
             .map_err(|error| error.to_string())?;
@@ -158,7 +155,7 @@ async fn serve(path: &Path, without_encryption: bool, log: &Lines) -> Result<(),
             .map_err(|error| error.to_string())?;
         for (rule, server) in hiding {
             log.say(format!(
-                "warning: rule {} is about addresses that include {server}, which control.toml names. Devices\n\
+                "warning: rule {} in the network {name} is about addresses that include {server}, which control.toml names. Devices\n\
                  need that address to build the tunnel, so they leave this rule out",
                 rule.id
             ));

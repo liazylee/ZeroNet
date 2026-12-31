@@ -9,7 +9,10 @@ const WORDS = {
     "It is in the file admin.token on the server, and stays in this browser tab only.",
     "令牌在服务器的 admin.token 文件里，只保存在当前浏览器标签页中。",
   ],
-  token_wrong: ["This is not the admin token.", "令牌不正确。"],
+  token_wrong: [
+    "Whoever answers at this address does not know this token. It is wrong or was replaced, or this is not your server. The token was not sent.",
+    "这个地址上应答的程序不认识这个令牌：令牌不正确或已更换，或者对方不是您的服务器。令牌没有发出。",
+  ],
   sign_in: ["Sign in", "登录"],
 
   networks: ["Networks", "网络"],
@@ -32,6 +35,12 @@ const WORDS = {
   approve: ["Same fingerprint, approve", "指纹一致，批准"],
   reject: ["Reject", "拒绝"],
   with_ping: ["Also allow ping between it and all members", "同时允许它与所有成员互相 ping"],
+
+  former: ["Rejected and removed", "已拒绝和已移除"],
+  former_help: [
+    "Approve one to let it in again. It gets a new address and none of its old rules. If its agent has ended, start that again.",
+    "批准后可以重新加入，会得到新的虚拟地址，原来的规则不会恢复。如果设备上的 Agent 已退出，需要重新启动。",
+  ],
 
   add_device: ["Add a device", "添加设备"],
   add_help: [

@@ -234,6 +234,8 @@ sudo ./meshnet-agent connect node '加入行' linux
 | `HTTP 409 Conflict (other_tunnel_key)` | `node` 里的两个密钥不是原来的一对。恢复原文件，或换新目录重新申请 |
 | 批准时出现 `HTTP 409 (name_taken)` | 已有同名成员。先移除旧设备，或让新设备换一个密钥目录和名称重新申请 |
 | `relay: still not connected` | 检查 `VPS_IP`、TCP 28080 和 `control.toml` 里的证书指纹。中继只接受名单里的设备，名单在 `/run/meshnet-pairs/pairs` |
+| 管理页面说“不认识这个令牌” | 令牌填错了或已更换。也可能是控制端停着，别的程序占用了 8071 端口。令牌没有发出 |
+| 日志里有 `one network is left out` | `networks` 目录里有损坏或多余的文件，只影响那一个网络。日志里写明是哪个文件 |
 | 管理页面打不开 | SSH 隧道断了，或 `control.toml` 里没有 `admin_listen` |
 | 有会话但访问不了 | 缺规则，方向反了，或对方系统防火墙拦截 |
 | Windows 能 ping 别人，别人 ping 不到 Windows | 多半是 Windows 防火墙拦截。安装脚本会添加规则 `MeshNet ping`，有了它就能 ping 通；前台运行时没有这条规则 |

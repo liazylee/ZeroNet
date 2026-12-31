@@ -503,6 +503,9 @@ async fn the_page_makes_a_network_that_stays() {
     ids.sort();
     let pair = format!("{}:{}\n", ids[0], ids[1]);
     until(&pair).await;
+    // Somebody deletes it, and no rule changes for a long time.
+    fs::remove_file(&pairs).unwrap();
+    until(&pair).await;
 
     server.kill();
     fs::remove_file(&pairs).unwrap();

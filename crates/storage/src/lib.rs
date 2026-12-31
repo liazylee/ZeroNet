@@ -243,7 +243,18 @@ impl Store {
         for helper in HELPERS {
             remove(file, helper)?;
         }
-        fs::rename(&unfinished, file).map_err(Error::Create)
+        fs::rename(&unfinished, file).map_err(Error::Create)?;
+        // The name is in the folder, which goes to the disk by itself only later. Windows does
+        // not let us ask for that.
+        #[cfg(unix)]
+        if let Some(folder) = file
+            .parent()
+            .filter(|folder| !folder.as_os_str().is_empty())
+        {
+            let folder = fs::File::open(folder).map_err(Error::Create)?;
+            folder.sync_all().map_err(Error::Create)?;
+        }
+        Ok(())
     }
 
     /// Reads a whole database that nobody is using, to see whether it is sound and the state

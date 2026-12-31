@@ -101,11 +101,14 @@ cargo test -p meshnet-agent --test join
 ```text
 test neither_plain_http_nor_the_wrong_certificate_can_register_a_device ... ok
 test rejection_and_a_different_tunnel_key_are_reported ... ok
+test an_answer_that_took_longer_than_its_lease_is_worth_nothing ... ok
 test the_same_keys_go_from_waiting_to_a_verified_preview_to_removal ... ok
 test an_outage_is_survived_and_a_removal_is_not ... ok
+test an_answer_that_cannot_be_used_stops_the_traffic_and_not_the_agent ... ok
+test a_new_key_of_a_peer_counts_and_an_older_version_does_not ... ok
 test after_the_lease_it_waits_and_goes_on_with_a_new_one ... ok
 
-test result: ok. 5 passed; 0 failed
+test result: ok. 8 passed; 0 failed
 ```
 
 It takes about 20 seconds, because it waits for real leases and real five-second questions. It starts the actual agent against the actual server, takes rules away, cuts the line and removes the device. Only the test of the lease has a stand-in for the server, because the real one gives no lease under five minutes.

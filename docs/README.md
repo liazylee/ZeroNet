@@ -50,6 +50,7 @@ Smaller things, each explained on its page:
 | An `unreachable` or `blackhole` route in the table `default` keeps the way to a published network closed, though the kernel would ask it last | [07](features/07-subnet-gateway.md) |
 | If the clocks of two devices were both set back, an attacker with recordings can keep them apart | [04](features/04-engine.md) |
 | A refusal of the control server is not signed. Whoever controls the proxy in front of it can end managed agents | [10](features/10-managed-connections.md) |
+| An old backup of the control server is not noticed by the server, because our agent does not name the version it has. The agents notice and refuse it | [11](features/11-admin-page.md) |
 | `meshnet status` says "not running" while a managed agent waits for its approval, or after its lease has ended | [10](features/10-managed-connections.md) |
 | The automatic tests ran on Windows again on 2026-12-31, with two failures (below) | |
 | The admin's page cannot delete a network, and there is one token for everybody and everything | [11](features/11-admin-page.md) |

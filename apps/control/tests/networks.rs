@@ -15,6 +15,7 @@ use common::{TestDevice, TestFolder, client::send, value};
 use meshnet_control::folder::{Folder, LockedStore, NOBODY};
 use meshnet_control_domain::{ClientTls, Join};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{io::AsyncWriteExt, net::TcpStream, time::sleep};
 
 const NETWORKS: &str = "/v1/admin/networks";
@@ -58,8 +59,13 @@ fn set(folder: &Path, more: &str) {
 
 impl Running {
     fn start(folder: &Path, token: &str) -> Self {
+        Self::start_with(folder, token, Stdio::inherit())
+    }
+
+    fn start_with(folder: &Path, token: &str, complaints: impl Into<Stdio>) -> Self {
         let mut child = program(&["run", folder.to_str().unwrap()])
             .stdout(Stdio::piped())
+            .stderr(complaints)
             .spawn()
             .unwrap();
         let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
@@ -305,23 +311,95 @@ async fn control_toml_is_for_all_networks() {
     // Its devices hear of it.
     assert!(networks["lab"]["version"].as_u64() > lab["version"].as_u64());
     drop(server);
+}
 
-    // Two with one name could not be told apart.
-    let file = |name| folder.0.join("networks").join(name);
-    fs::copy(file("lab.db"), file("copy.db")).unwrap();
-    let mut refused = program(&["run", folder.0.to_str().unwrap()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let end = Instant::now() + Duration::from_secs(10);
-    while refused.try_wait().unwrap().is_none() && Instant::now() < end {
-        sleep(Duration::from_millis(20)).await;
+/// A disk makes a mistake, or somebody leaves a copy there. The other networks go on, and the
+/// copy never takes the place of the real one.
+#[tokio::test]
+async fn a_file_that_is_no_good_costs_only_its_own_network() {
+    let folder = TestFolder::new("left-out");
+    let token = init(&folder.0, "lease_minutes = 60");
+    let server = Running::start(&folder.0, &token);
+    for name in ["bad", "lab"] {
+        assert_eq!(server.add(name).await.0, 201);
     }
-    // If it runs all the same.
-    let _ = refused.kill();
-    let message = String::from_utf8(refused.wait_with_output().unwrap().stderr).unwrap();
-    assert!(message.contains("two networks are called lab"), "{message}");
+    let lab = server.networks().await["lab"]["server_key"].clone();
+    drop(server);
+    let file = |name| folder.0.join("networks").join(name);
+    // The copy comes first in the alphabet, and is not the newest one.
+    fs::copy(file("lab.db"), file("lab - copy.db")).unwrap();
+    fs::copy(folder.0.join("control.db"), file("home.db")).unwrap();
+    fs::write(file("bad.db"), "no database at all").unwrap();
+    fs::write(file("._lab.db"), "").unwrap();
+
+    let complaints = folder.0.join("complaints");
+    let server = Running::start_with(&folder.0, &token, fs::File::create(&complaints).unwrap());
+    let networks = server.networks().await;
+    assert_eq!(networks.keys().collect::<Vec<_>>(), ["home", "lab"]);
+    assert_eq!(networks["lab"]["server_key"], lab);
+    // Its file is still there, and nobody writes over it.
+    assert_eq!(server.add("bad").await.0, 500);
+    assert_eq!(fs::read(file("bad.db")).unwrap(), b"no database at all");
+    drop(server);
+    let complaints = fs::read_to_string(complaints).unwrap();
+    assert_eq!(complaints.matches("is left out").count(), 4, "{complaints}");
+
+    // Whoever restores a backup must hear of it before anything is changed.
+    let restored = program(&["restored", folder.0.to_str().unwrap()]).output();
+    assert!(!restored.unwrap().status.success());
+}
+
+/// After the first network is lost, the others must not get a new admin by accident.
+#[tokio::test]
+async fn networks_without_the_first_one_are_not_taken_over() {
+    let folder = TestFolder::new("orphans");
+    let token = init(&folder.0, "lease_minutes = 60");
+    let server = Running::start(&folder.0, &token);
+    server.add("lab").await;
+    drop(server);
+    fs::remove_file(folder.0.join("control.db")).unwrap();
+    let path = folder.0.to_str().unwrap();
+    let again = program(&["init", path, "home", "10.77.0.0/24"]).output();
+    let again = again.unwrap();
+    assert!(!again.status.success());
+    let message = String::from_utf8(again.stderr).unwrap();
+    assert!(message.contains("left from an earlier server"), "{message}");
+}
+
+/// The page asks for this before it sends the token to whoever has the port.
+#[tokio::test]
+async fn the_server_proves_to_the_page_that_it_knows_the_token() {
+    let folder = TestFolder::new("proof");
+    let token = init(&folder.0, "lease_minutes = 60");
+    let server = Running::start(&folder.0, &token);
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    // As the page calculates it.
+    let expected = |token: &str, nonce: &str| {
+        let label = b"MeshNet admin page v1\0";
+        let all = [label, &Sha256::digest(token)[..], nonce.as_bytes()].concat();
+        hex(&Sha256::digest(all))
+    };
+    let ask = async |place: &Join, nonce: &str| {
+        let target = format!("/v1/page/proof?nonce={nonce}");
+        let answer = send(place, "GET", &target, "", "").await.unwrap();
+        (answer.status, value(&answer)["proof"].clone())
+    };
+    let nonces = ["0".repeat(64), "5a".repeat(32)];
+    for nonce in &nonces {
+        let (status, proof) = ask(&server.page, nonce).await;
+        assert_eq!((status, proof), (200, expected(&token, nonce).into()));
+    }
+    for bad in ["", "0", &"0".repeat(65), &"g".repeat(64)] {
+        assert_eq!(ask(&server.page, bad).await.0, 400, "{bad:?}");
+    }
+    // Whoever has the page's port must not be able to ask the real server.
+    assert_eq!(ask(&server.join, &nonces[0]).await.0, 404);
+
+    let path = folder.0.to_str().unwrap();
+    let new = program(&["new-admin-token", path]).output().unwrap().stdout;
+    let new = String::from_utf8(new).unwrap();
+    let (_, proof) = ask(&server.page, &nonces[0]).await;
+    assert_eq!(proof, expected(new.trim(), &nonces[0]));
 }
 
 /// Used alone, the file of a further network lets nobody in: no token has this hash. `restored`

@@ -41,6 +41,8 @@ The options in bold. The page is plain JavaScript without a build step or a libr
 - **The first network stays where it is**, `control.db`, and keeps the admin's token. Further ones are `networks/<name>.db`. In place of a token they have a hash that fits to none. If such a file is ever used alone, nobody gets in until somebody makes a new token.
 - **Pages without a network's name mean the first one**, so scripts from before still work.
 - **`admin_listen` accepts only addresses of this computer.** Another one is an error, not a warning.
+- **The server proves first that it knows the token**, with a hash over the token's hash and a random number from the page. Without TLS, nothing else tells the page who has the port. Only the page's own listener gives this proof, so whoever has taken its port cannot fetch it from the real server.
+- **A further network that cannot be read is left out**, with a warning, and the others start. A damaged `control.db` still stops everything, because nobody would know the admin.
 - **The relay's list is a file with public keys**, readable for every account on the server. Before, they stood in the list of processes for all to see.
 - **Approving is one click, "same fingerprint".** On the command line the admin must type it. In the page that would lead to copying it from the line above, which checks nothing. The page sends the fingerprint that it showed, so at least the list cannot change in between.
 - **Next to it is a check mark, set in advance: ping between the new device and all members.** A new member who can reach nobody looks like a fault. Everything else still needs a rule made by hand.
@@ -49,8 +51,13 @@ The options in bold. The page is plain JavaScript without a build step or a libr
 - A person can click without comparing.
 - One token rules all networks. There are no separate persons.
 - The page cannot delete a network.
-- Another account on the server can take the page's port while the server is off, and ask for the token. Whoever has such accounts should not use `admin_listen`.
+- Another account on the server can take the page's port while the server is off, and show a false page to whoever opens it then. The relay's account cannot: systemd lets it use its two ports only.
 - A device is in one network at a time.
+
+## What was revised
+An independent test on the same day found that an open page gave the token to any program that took its port, and that a double click approved a second device unseen, because the next one had moved under the mouse. The first led to the proof above, which this decision had not thought of: it named only the false page that *asks*. For the second, the page ignores buttons for a second after something has moved. A confirmation for each device was the alternative, but people learn to click that away too.
+
+It also found that one damaged file kept all networks from starting, although "nothing in one can touch another" is the reason for having several.
 
 ## Revisit if
 The relay moves to another computer: then it must ask the server. Several people administer: then persons, sessions and a log with names. The page shall be on the internet: then a login of its own, and not this token.

@@ -19,6 +19,12 @@ StandardError=journal
 Restart=on-failure
 RestartSec=2s
 
+# Nothing but its own ports. Otherwise, whoever breaks into the relay could take the port of the
+# admin's page while the control server restarts, and ask for the token there.
+SocketBindDeny=any
+SocketBindAllow=tcp:28080
+SocketBindAllow=udp:23478
+
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true

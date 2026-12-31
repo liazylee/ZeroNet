@@ -48,6 +48,17 @@ fn hash(token: &str) -> [u8; 32] {
     Sha256::digest(token).into()
 }
 
+/// Shows somebody who knows the token that we know it too, without saying anything that helps
+/// others. Only whoever knows the token's hash can calculate it, and only for this nonce.
+pub(crate) fn proof(token_hash: [u8; 32], nonce: &str) -> String {
+    let proof = Sha256::new()
+        .chain_update(b"MeshNet admin page v1\0")
+        .chain_update(token_hash)
+        .chain_update(nonce)
+        .finalize();
+    proof.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
 pub(crate) fn routes(server: &Shared) -> Router<Shared> {
     let of_a_network = Router::new()
         .route("/status", get(status))

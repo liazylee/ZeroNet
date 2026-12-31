@@ -7,43 +7,36 @@ use std::{
     time::Duration,
 };
 
-use tokio::time::sleep;
+use tokio::time::timeout;
 
 use crate::server::{COMPLAINTS, Shared};
 
-const TRY_AGAIN: Duration = Duration::from_secs(5);
+/// How often to look whether the file still says what it should. Somebody may have deleted it,
+/// or it could not be written the last time.
+const LOOK_AGAIN: Duration = Duration::from_secs(5);
 
 /// Writes the file now and after each change in any network. Never ends.
 pub async fn keep(server: Shared, file: PathBuf) {
     let mut changes = server.changes.subscribe();
-    let mut written = None;
     let mut failing = false;
     loop {
         // Before looking, so that a change in the meantime is not missed.
         changes.borrow_and_update();
         let result = match list(&server).await {
-            Some(list) if written.as_ref() == Some(&list) => Ok(()),
-            Some(list) => write(&file, &list).map(|()| written = Some(list)),
+            Some(list) if fs::read_to_string(&file).is_ok_and(|there| there == list) => Ok(()),
+            Some(list) => write(&file, &list),
             None => Err(io::Error::other("the database has a problem")),
         };
-        match result {
-            Ok(()) => {
-                failing = false;
-                // The server has the other end, and lives as long as this.
-                let _ = changes.changed().await;
-            }
-            Err(error) => {
-                if !failing {
-                    COMPLAINTS.say(format!(
-                        "cannot write {}, trying again: {error}. Until then the relay goes on with \
-                         its old list",
-                        file.display()
-                    ));
-                }
-                failing = true;
-                sleep(TRY_AGAIN).await;
-            }
+        if let Err(error) = &result
+            && !failing
+        {
+            COMPLAINTS.say(format!(
+                "cannot write {}, trying again: {error}. Until then the relay goes on with its old list",
+                file.display()
+            ));
         }
+        failing = result.is_err();
+        let _ = timeout(LOOK_AGAIN, changes.changed()).await;
     }
 }
 

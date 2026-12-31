@@ -34,7 +34,7 @@ Now you open a page in your browser:
 
 You press **approve** beside `laptop`, with the check mark for ping.
 
-1. The browser sends the fingerprint that it showed you, and the **admin token** you typed when you signed in. The server compares both.
+1. The page asks the server for a **proof** that it knows your **admin token**. Only then it sends the token, with the fingerprint that it showed you. The server compares both.
 2. The server gives the laptop an address, and writes that to the network's own database.
 3. The page adds two rules for each other member: the laptop may ping it, and it may ping the laptop.
 4. The server writes a new list for the relay: `<laptop>:<desk>`. Within a second the relay lets the two meet. Nobody else is interrupted.
@@ -62,6 +62,8 @@ The page needs the admin token, and whoever has that rules every network. So we 
 
 You have the page open, and in the next tab a bad website sends requests to `localhost:8071`. With a **cookie** the browser would add your login by itself, and the server would obey. Here nothing is added: only our page knows the token and puts it into each request. It lies in the memory of that one tab, and is gone when you close it.
 
+And if something else than your server answers on that port? The server restarts, or the tunnel drops, and another program takes the port in that moment. The open page asks for news every three seconds, and in our first version it sent the token along each time. An independent test caught it. Now the page draws a random number and asks: "show me that you know the token". The answer is calculated from the token and this number, so whoever does not know the token cannot give it, and one who listens learns nothing. A wrong token is never sent either.
+
 And a device that calls itself `<script>`? Names can only have lowercase letters, digits and hyphens. If something else came through, the page writes everything as text, and the browser is told to run nothing but the page's own files.
 
 ## 3. What did we choose, and what did we reject?
@@ -75,6 +77,12 @@ And a device that calls itself `<script>`? Names can only have lowercase letters
 | Comparing fingerprints | A button that says what you confirm | A field to type it: people would copy it from the line above |
 
 [Decision 0013](../../records/decisions/0013-admin-page-and-networks.md) has the reasons.
+
+### A trap we fell into
+
+Three devices wait. You approve the first one, its card disappears, and **the second one moves up under your mouse**. Whoever clicks twice, out of habit, approves two devices and has looked at one. No test of ours had clicked twice. A tester who had not written the page did, and got a stranger's laptop into the network with the second click.
+
+Now the page ignores buttons for one second after something on it has moved.
 
 ## 4. Try it yourself
 
@@ -139,15 +147,19 @@ At the end stop everything with Ctrl-C and delete `/tmp/mn`.
 | Two networks know nothing of each other, also with the same keys, numbers and addresses | Tests over local connections |
 | Nothing is served without the token, and the page is not where devices are, nor the other way round | Tests for every page and both listeners. From outside, the trial got 404 for the admin's pages, and no connection on port 8071 |
 | The server refuses an address for the page that others can reach | Test that starts the program |
+| Another program on the page's port gets no token, neither from an open page nor from somebody who signs in there | A run in Chrome with a false server; a test of the proof |
+| A double click decides about one device | A run in Chrome, with gaps of 60, 200 and 300 ms |
+| A file of a network that is damaged, or a copy that somebody left there, costs only its own network. The server says so and starts | Test that starts the program |
 | Networks survive a restart, and `restored` treats all of them | Test that starts and kills the program |
 | Agents and folders from before go on without a change | Trial: the server was upgraded while the three installed agents ran. None of 180 pings between them was lost |
-| The page recovers when the server was away, in both languages | A run in Chrome on one computer. It is not one of the automatic tests |
+| The page recovers when the server was away, in both languages | A run in Chrome |
+
+The runs in Chrome are [two scripts](../../tests/e2e/README.md) with the real programs, on one computer. They are not a part of `cargo test`. Before the page was finished, somebody who had not built it tested it: 7,216 raw requests found no way past the token, and nine other things to repair or to write down.
 
 **What is not safe:**
 
 - **The token opens everything**, in all networks. There are no separate persons and no "read only".
-- **On your own computer**, another program or user could open the same tunnel door while it is open. They still need the token.
-- **Another account on the server** could take port 8071 while the control server is off, and show a false page that asks for the token. Our server has no such accounts. If yours has, delete `admin_listen` and use `meshnet-admin`.
+- **A false page.** A program that takes port 8071 while the server or the tunnel is away can show a page of its own that looks like ours. If you open the address *then* and type the token, it has it. A page that was open before does not fall for it. On the server, the relay is the program that strangers talk to, so its account may not open any port but its own. If other people have accounts there, delete `admin_listen` and use `meshnet-admin`.
 - **You can click "same fingerprint" without looking.** Then a stranger who has your join line, and calls itself like your laptop, is in.
 
 **Does not work yet:**
@@ -156,6 +168,7 @@ At the end stop everything with Ctrl-C and delete `/tmp/mn`.
 - **A device is in one network at a time.** To move it, run its installer again with the other line.
 - **The page does not know whether two devices reach each other**, or how. "Online" means that the device asks the server. For the rest, ask on the device: `meshnet peers`.
 - **Networks behind [gateways](07-subnet-gateway.md)** are shown in rules, but cannot be published here.
+- **An old backup is not noticed.** The page has a warning for it, but it appears only for devices that name the version they have, and our agent does not. The agents themselves notice, refuse the old state, and say so in their logs.
 - **Refusals are in English**, also on the Chinese page.
 - **At most 32 networks**, because a stranger's request is compared with each of them.
 
@@ -168,8 +181,8 @@ At the end stop everything with Ctrl-C and delete `/tmp/mn`.
 
 In reading order:
 
-1. [`app.js`](../../apps/web-admin/app.js): the page. Start with `ask` and `networkPage`.
-2. [`page.rs`](../../apps/control/src/page.rs): how the server hands it out, and what the browser is forbidden to do.
+1. [`app.js`](../../apps/web-admin/app.js): the page. Start with `isOurServer`, `ask` and `networkPage`.
+2. [`page.rs`](../../apps/control/src/page.rs): how the server hands it out, what the browser is forbidden to do, and the proof.
 3. [`server.rs`](../../apps/control/src/server.rs): **the heart.** `Server` has many `Network`s. Read `add`.
 4. [`device.rs`](../../apps/control/src/device.rs): `find` decides which network a device means.
 5. [`relay_pairs.rs`](../../apps/control/src/relay_pairs.rs) writes the list, and [`relay/src/lib.rs`](../../apps/relay/src/lib.rs) follows it. Read `allow` and `admit`.
@@ -185,4 +198,5 @@ In reading order:
 | **Port** | A number that says which program on a computer is meant |
 | **Cookie** | A note that the browser sends along by itself. The reason why other websites can act in your name, if a server relies on it |
 | **Content security policy** | A list from the server that says what the browser may load and run on this page |
+| **Proof** | Here: an answer that only somebody who knows the token can calculate, and that does not give the token away |
 | **Pair** | Two devices that share a rule. Only pairs may meet at the relay |

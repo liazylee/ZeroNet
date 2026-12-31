@@ -168,6 +168,15 @@ impl Folder {
                 database.display()
             ));
         }
+        // They belong to a network that lost its database, and to its admin.
+        let further = self.networks_folder();
+        if is_there(&further)? {
+            return Err(format!(
+                "{} is left from an earlier server; nothing was changed. Move it away, or put its\n\
+                 control.db back beside it",
+                further.display()
+            ));
+        }
         // The settings first and the database last, each complete or not there at all. So
         // whenever we are interrupted: either there is a network, or `init` can be repeated.
         let settings = self.settings_file();
@@ -300,6 +309,35 @@ impl LockedFolder {
         databases.iter().map(|file| self.open(file)).collect()
     }
 
+    /// For the running server. A further network that cannot be used is left out, and `say` gets
+    /// a line about it: one broken file must not stop the others.
+    pub fn usable_networks(&self, mut say: impl FnMut(String)) -> Result<Vec<LockedStore>, String> {
+        let mut databases = self.databases()?.into_iter();
+        let first = databases.next().expect("it is always listed");
+        let mut networks = vec![self.open(&first)?];
+        let taken = name_of(&networks[0], &first)?;
+        for database in databases {
+            let network = self.open(&database).and_then(|network| {
+                let name = name_of(&network, &database)?;
+                // Otherwise a copy that somebody left there could take the place of the network.
+                if name == taken || database.file_stem() != Some(name.as_str().as_ref()) {
+                    return Err(format!(
+                        "{}: this is a copy of the network {name}, or it was renamed",
+                        database.display()
+                    ));
+                }
+                Ok(network)
+            });
+            match network {
+                Ok(network) => networks.push(network),
+                Err(why) => say(format!(
+                    "WARNING: one network is left out, and its devices get no answer. {why}"
+                )),
+            }
+        }
+        Ok(networks)
+    }
+
     /// Adds a network to those that are served already. Only the first one knows who the
     /// admin is, so no token fits to this one.
     pub fn add(
@@ -352,6 +390,13 @@ impl LockedFolder {
             _lock: Arc::clone(&self.lock),
         })
     }
+}
+
+fn name_of(store: &Store, database: &Path) -> Result<DeviceName, String> {
+    let overview = store.overview(SystemTime::now());
+    overview
+        .map(|overview| overview.name)
+        .map_err(|error| format!("{}: {error}", database.display()))
 }
 
 /// In place of a token's hash. No token has it.

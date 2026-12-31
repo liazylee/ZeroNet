@@ -7,6 +7,8 @@ import { changeLanguage, say } from "./words.js";
 const ASK_EVERY = 3000;
 // A managed agent asks every 5 seconds, others can take 25.
 const ONLINE_SECONDS = 30;
+// After a part of the page was drawn again, for the second half of a double click.
+const SETTLE = 1000;
 
 const main = document.getElementById("main");
 const trouble = document.getElementById("trouble");
@@ -16,13 +18,43 @@ const leaveButton = document.getElementById("leave");
 // Only this tab knows it, and forgets it when it is closed.
 let token = sessionStorage.getItem("token");
 let refresh = async () => {};
+// Counts the refreshes, so that a slow one does not overwrite a later one.
+let latest = 0;
+let drawnAt = -SETTLE;
 
 // ---------------------------------------------------------------- asking the server
 
 class Refused extends Error {}
 class SignedOut extends Error {}
+/// Somebody signed out, or in again, while this was on its way.
+class Outdated extends Error {}
+
+const hex = (bytes) =>
+  Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
+const sha256 = (...parts) => new Blob(parts).arrayBuffer().then((all) => crypto.subtle.digest("SHA-256", all));
+
+/// Whether the other end knows the token too. Another program can have taken the port, and
+/// this page may have been open since before that.
+async function isOurServer(token) {
+  const nonce = hex(crypto.getRandomValues(new Uint8Array(32)));
+  const expected = hex(await sha256("MeshNet admin page v1\0", await sha256(token), nonce));
+  const answer = await fetch(`/v1/page/proof?nonce=${nonce}`, { cache: "no-store" });
+  if (!answer.ok) throw new Error("no proof at the moment");
+  return (await answer.json()).proof === expected;
+}
 
 async function ask(method, page, body) {
+  const used = token;
+  try {
+    if (!(await isOurServer(used))) throw new SignedOut();
+    return await send(used, method, page, body);
+  } finally {
+    // In place of whatever came out of it.
+    if (used !== token) throw new Outdated();
+  }
+}
+
+async function send(token, method, page, body) {
   const answer = await fetch(`/v1/admin/${page}`, {
     method,
     headers: { authorization: `Bearer ${token}` },
@@ -43,14 +75,27 @@ async function act(button, work) {
   try {
     await work();
   } catch (error) {
+    if (error instanceof Outdated) return;
     if (error instanceof SignedOut) return signIn(say("token_wrong"));
     message.textContent = error instanceof Refused ? error.message : say("offline");
     message.hidden = false;
-  } finally {
-    button.disabled = false;
   }
   await refresh();
+  button.disabled = false;
 }
+
+// Things move when a part is drawn again, for example when the first of several devices is
+// approved. A click that was meant for what was there before must not press the next button.
+main.addEventListener(
+  "click",
+  (event) => {
+    if (event.target.closest("button") && performance.now() - drawnAt < SETTLE) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  },
+  true,
+);
 
 // ---------------------------------------------------------------- making elements
 
@@ -99,7 +144,9 @@ function part(draw) {
     element,
     (data) => {
       const text = JSON.stringify(data);
-      if (text !== drawn) element.replaceChildren(...[draw(data)].flat(Infinity));
+      if (text === drawn) return;
+      if (drawn !== undefined) drawnAt = performance.now();
+      element.replaceChildren(...[draw(data)].flat(Infinity));
       drawn = text;
     },
   ];
@@ -127,6 +174,8 @@ function signIn(problem) {
   sessionStorage.removeItem("token");
   refresh = async () => {};
   leaveButton.hidden = true;
+  message.hidden = true;
+  trouble.textContent = "";
   const input = h("input", { type: "password", required: true, autocomplete: "off" });
   const box = h(
     "form",
@@ -149,7 +198,8 @@ function signIn(problem) {
 
 // ---------------------------------------------------------------- the page
 
-const chosen = () => decodeURIComponent(location.hash.slice(1));
+// "+" is no name, so it stands for the page that makes a new one.
+const chosen = () => location.hash.slice(1);
 
 function start() {
   leaveButton.hidden = false;
@@ -164,7 +214,6 @@ function start() {
 
   let shown; // which network's page is in `body`
   let update;
-  let latest = 0;
   refresh = async () => {
     const turn = ++latest;
     try {
@@ -181,7 +230,7 @@ function start() {
         data = { status, devices, rules };
       }
       // Meanwhile somebody may have chosen another network, or signed out.
-      if (turn !== latest || !token) return;
+      if (turn !== latest) return;
       trouble.textContent = "";
       drawTabs({ names, current });
       if (shown !== current) {
@@ -192,7 +241,7 @@ function start() {
       }
       update(data);
     } catch (error) {
-      if (turn !== latest) return;
+      if (turn !== latest || error instanceof Outdated) return;
       if (error instanceof SignedOut) signIn(say("token_wrong"));
       else trouble.textContent = say("offline");
     }
@@ -236,16 +285,17 @@ function networkPage(network) {
     ahead && h("p", { className: "bad" }, say("went_back")),
   ].filter(Boolean));
   const [waiting, drawWaiting] = part((devices) => waitingCard(page, devices));
+  const [former, drawFormer] = part((devices) => formerMembers(page, devices));
   const [members, drawMembers] = part((devices) => membersTable(page, devices));
   const [rules, drawRules] = part((data) => rulesTable(page, data));
-  const [adding, drawAdding] = part((devices) => ruleForm(page, devices));
+  const [adding, updateForm] = ruleForm(page);
   const [joining, drawJoining] = part(addDevice);
   const element = h(
     "div",
     {},
     title,
     waiting,
-    h("section", { className: "card" }, h("h2", {}, say("devices")), members, joining),
+    h("section", { className: "card" }, h("h2", {}, say("devices")), members, joining, former),
     h(
       "section",
       { className: "card" },
@@ -261,17 +311,20 @@ function networkPage(network) {
     update({ status, devices, rules }) {
       const approved = devices.filter((device) => device.state === "approved");
       const names = approved.map(({ id, name }) => ({ id, name }));
+      const inState = (...states) =>
+        devices
+          .filter((device) => states.includes(device.state))
+          .map(({ id, name, fingerprint, state }) => ({ id, name, fingerprint, state }));
       drawTitle({ prefix: status.prefix, ahead: status.devices_ahead.length > 0 });
-      drawWaiting(devices.filter((device) => device.state === "pending").map(
-        ({ id, name, fingerprint }) => ({ id, name, fingerprint }),
-      ));
+      drawWaiting(inState("pending"));
+      drawFormer(inState("rejected", "removed"));
       // The number of seconds changes all the time, what we say about it does not.
       drawMembers(approved.map(({ id, name, address, fingerprint, seconds_since_asked }) => ({
         id, name, address, fingerprint, contact: contact(seconds_since_asked),
       })));
       drawJoining({ line: status.join, open: approved.length === 0 });
       drawRules({ rules, names });
-      drawAdding(names);
+      updateForm(names);
     },
   };
 }
@@ -289,6 +342,28 @@ const withoutPing = new Set();
 
 function waitingCard(page, devices) {
   if (devices.length === 0) return [];
+  return h(
+    "section",
+    { className: "card waiting" },
+    h("h2", {}, say("waiting")),
+    h("p", { className: "help" }, say("waiting_help")),
+    candidates(page, devices),
+  );
+}
+
+/// The admin can change their mind.
+function formerMembers(page, devices) {
+  if (devices.length === 0) return [];
+  return h(
+    "details",
+    {},
+    h("summary", {}, say("former")),
+    h("p", { className: "help" }, say("former_help")),
+    candidates(page, devices),
+  );
+}
+
+function candidates(page, devices) {
   const key = (device) => page(device.fingerprint);
   const card = (device) => {
     const box = h("input", { type: "checkbox", checked: !withoutPing.has(key(device)) });
@@ -311,17 +386,13 @@ function waitingCard(page, devices) {
         "div",
         { className: "buttons" },
         button(say("approve"), approve),
-        button(say("reject"), () => ask("POST", page(`devices/${device.id}/reject`)), "quiet"),
+        device.state === "pending"
+          ? button(say("reject"), () => ask("POST", page(`devices/${device.id}/reject`)), "quiet")
+          : null,
       ),
     );
   };
-  return h(
-    "section",
-    { className: "card waiting" },
-    h("h2", {}, say("waiting")),
-    h("p", { className: "help" }, say("waiting_help")),
-    devices.map(card),
-  );
+  return devices.map(card);
 }
 
 function membersTable(page, devices) {
@@ -401,17 +472,10 @@ function rulesTable(page, { rules, names }) {
 
 const EVERY = "all";
 
-function ruleForm(page, names) {
-  if (names.length < 2) return h("p", { className: "help" }, say("too_few"));
-  const devices = () =>
-    h(
-      "select",
-      {},
-      names.map((device) => h("option", { value: device.id }, device.name)),
-      h("option", { value: EVERY }, say("all")),
-    );
-  const [from, to] = [devices(), devices()];
-  to.selectedIndex = 1;
+/// It stays the same while devices come and go, or it would forget what is chosen already.
+function ruleForm(page) {
+  let names = [];
+  const [from, to] = [h("select", { required: true }), h("select", { required: true })];
   const kind = h("select", {}, ["ping", "tcp", "udp"].map((word) => h("option", {}, word)));
   const port = h("input", { pattern: "[0-9]+(-[0-9]+)?", size: 12, disabled: true });
   kind.onchange = () => (port.disabled = kind.value === "ping");
@@ -423,19 +487,34 @@ function ruleForm(page, names) {
     const service = port.disabled || !port.value ? kind.value : `${kind.value}/${port.value}`;
     await allow(page, ids(from), ids(to), service, both.checked);
   };
-  return form(
-    work,
-    h(
-      "div",
-      { className: "row" },
-      field(say("from"), from),
-      field(say("to"), to),
-      field(say("service"), kind),
-      field(say("port"), port, say("port_help")),
-      h("label", { className: "check" }, both, say("both_ways")),
-      h("button", { type: "submit" }, say("allow")),
-    ),
+  const row = h(
+    "div",
+    { className: "row" },
+    field(say("from"), from),
+    field(say("to"), to),
+    field(say("service"), kind),
+    field(say("port"), port, say("port_help")),
+    h("label", { className: "check" }, both, say("both_ways")),
+    h("button", { type: "submit" }, say("allow")),
   );
+  const tooFew = h("p", { className: "help" }, say("too_few"));
+  const update = (devices) => {
+    if (JSON.stringify(devices) === JSON.stringify(names) && from.length > 0) return;
+    names = devices;
+    row.hidden = names.length < 2;
+    tooFew.hidden = !row.hidden;
+    for (const select of [from, to]) {
+      const before = select.value;
+      select.replaceChildren(
+        h("option", { value: "" }, "–"),
+        ...names.map((device) => h("option", { value: device.id }, device.name)),
+        h("option", { value: EVERY }, say("all")),
+      );
+      // Empty if that device is gone. Then somebody must choose again.
+      select.value = [...select.options].some((o) => o.value === before) ? before : "";
+    }
+  };
+  return [h("div", {}, tooFew, form(work, row)), update];
 }
 
 /// One rule for each pair and direction. Those that exist already stay as they are.
@@ -476,7 +555,10 @@ languageButton.textContent = say("language");
 languageButton.onclick = changeLanguage;
 leaveButton.textContent = say("leave");
 leaveButton.onclick = () => signIn();
-window.onhashchange = () => refresh();
+window.onhashchange = () => {
+  message.hidden = true;
+  refresh();
+};
 
 if (token) start();
 else signIn();
