@@ -32,7 +32,7 @@ start_service() {
     chown root:wheel "$plist" || return 1
     load_service || return 1
     seconds=0
-    until answer=$(./meshnet spaces 2>&1); do
+    until answers; do
         [ "$seconds" -lt 20 ] || {
             echo "MeshNet: the service does not answer: $answer" >&2
             return 1
@@ -44,6 +44,13 @@ start_service() {
         echo "MeshNet: the service does not know the space from before" >&2
         return 1
     }
+}
+
+# Whatever it answers: 4 is "not connected", such as without a space.
+answers() {
+    code=0
+    answer=$(./meshnet status 2>&1) || code=$?
+    [ "$code" = 0 ] || [ "$code" = 4 ]
 }
 
 knows_its_space() {

@@ -80,7 +80,8 @@ function Invoke-Program([string]$program, [string[]]$words) {
 function Invoke-Meshnet { Invoke-Program "$folder\meshnet.exe" $args }
 function Get-State {
     $answer = Invoke-Meshnet spaces --json
-    if ($answer.Code -ne 0) { throw $answer.Said }
+    # 1 is a list that nobody can read. It still says how things are.
+    if ($answer.Code -notin 0, 1) { throw $answer.Said }
     $answer.Said | ConvertFrom-Json
 }
 function Test-Phase([string]$phase) {
@@ -340,6 +341,18 @@ try {
         # Whatever was found: the next parts begin with a folder in order.
         [void](& icacls.exe $data /remove trial /T)
         Start-Service MeshNet
+    }
+
+    Start-Part 'an upgrade while nobody can read the list of spaces' {
+        $list = "$data\spaces.json"
+        $good = [IO.File]::ReadAllBytes($list)
+        [IO.File]::WriteAllText($list, 'no list')
+        Assert-Same 'the installer' (Invoke-Setup $Setup 'damaged-list') 0
+        Assert-That 'the service says what is wrong' { Test-Phase 'failed' } 10
+        Assert-Same 'nobody has thrown the list away' ([IO.File]::ReadAllText($list)) 'no list'
+        [IO.File]::WriteAllBytes($list, $good)
+        Assert-Connected 'with the good list again' $before.Device.address
+        Assert-SameDevice 'after it'
     }
 
     Start-Part 'an upgrade of the service that fails' {

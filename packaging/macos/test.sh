@@ -72,6 +72,9 @@ END
 # version $1
 echo look >>$fake/steps
 [ '$problem' != silent ] || exit 3
+# "Not connected" is an answer, too.
+[ "\$1" != status ] || exit 4
+[ '$problem' != damaged ] || exit 1
 [ '$problem' != forgetful ] || { echo '{"space":null}'; exit 0; }
 echo '{"space":{"id":"0101010101010101"}}'
 END
@@ -178,6 +181,13 @@ played sleep 'exit 0'
 is "the space" "$(cat "$data/spaces.json")" "my spaces"
 is "the programs" "$(version meshnet-agent) $(version meshnet)" "new new"
 [ -e "$fake/loaded" ] || is "the service" stopped running
+
+begin "a list of spaces that nobody can read is no reason to go back"
+install_version new
+echo "damaged" >"$data/spaces.json"
+install_version newer damaged
+is "the program" "$(version meshnet-agent)" newer
+is "the list" "$(cat "$data/spaces.json")" damaged
 
 begin "programs that do not start: the old one is never stopped"
 old_daemon

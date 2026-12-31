@@ -66,7 +66,7 @@ says() { # <code> <words for meshnet>
     [ "$is" = "$code" ] || { echo "code $is"; return 1; }
 }
 state() { meshnet spaces --json | jq -r "$1"; }
-phase() { local is; is=$(state .phase) && echo "$is" && [ "$is" = "$1" ]; }
+phase() { local is; is=$(state .phase); echo "$is"; [ "$is" = "$1" ]; }
 # launchd's own answer, not that of a list of processes.
 agent() { sudo launchctl print system/net.meshnet.agent 2>/dev/null | sed -n 's/^[[:space:]]pid = //p'; }
 agents() { sudo pgrep -f "^$data/meshnet-agent" | tr '\n' ' ' | sed 's/ $//'; }
@@ -217,6 +217,16 @@ part 'the same installer once more'
 that 'the installer' 0 installs "$package"
 connected 'after it' "$address"
 runs 'after it'
+same_device 'after it'
+
+part 'an upgrade while nobody can read the list of spaces'
+sudo cp -p "$data/spaces.json" "$data/spaces.good"
+echo 'no list' | sudo tee "$data/spaces.json" >/dev/null
+that 'the installer' 0 installs "$package"
+that 'the service says what is wrong' 10 phase failed
+same 'nobody has thrown the list away' "$(sudo cat "$data/spaces.json")" 'no list'
+sudo mv "$data/spaces.good" "$data/spaces.json"
+connected 'with the good list again' "$address"
 same_device 'after it'
 
 part 'an upgrade of the service that fails'
