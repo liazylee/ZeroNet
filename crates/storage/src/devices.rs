@@ -183,7 +183,7 @@ impl Store {
             let device = by_id(tx, id)?;
             let address = match (device.state, device.address) {
                 (DeviceState::Approved, Some(address)) => address,
-                (DeviceState::Removed, _) => return Ok((device, None)),
+                (DeviceState::Removed, _) => return Ok((device, Vec::new())),
                 (state, _) => {
                     return Err(Refusal::WrongState {
                         device: id,
@@ -193,9 +193,8 @@ impl Store {
                     .into());
                 }
             };
+            let mut changes = published::delete_all_of(tx, id)?;
             let rules = tx.execute("DELETE FROM rule WHERE ?1 IN (source, destination)", [id.0])?;
-            let published = published::of(tx, id)?;
-            tx.execute("DELETE FROM published WHERE gateway = ?1", [id.0])?;
             tx.execute(
                 "UPDATE device SET state = 'removed', address = NULL WHERE id = ?1",
                 [id.0],
@@ -206,17 +205,13 @@ impl Store {
                  SELECT ?1, 1 + max(?2 + lease_seconds, older_leases_end) FROM network",
                 params![address.to_string(), seconds(now)],
             )?;
-            let mut detail = format!("{}, address {address}, rules: {rules}", device.label());
-            for prefix in published {
-                detail += &format!(", network withdrawn: {prefix}");
-            }
-            let change = Change {
+            changes.push(Change {
                 actor: Actor::Admin,
                 action: "device removed",
-                detail,
+                detail: format!("{}, address {address}, rules: {rules}", device.label()),
                 for_devices: true,
-            };
-            Ok((by_id(tx, id)?, Some(change)))
+            });
+            Ok((by_id(tx, id)?, changes))
         })
     }
 

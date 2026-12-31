@@ -94,6 +94,7 @@ Traps we found:
 - The clock in WSL can jump. We measured 12.5 seconds ahead for a tenth of a second, every five seconds. Measure time with `/proc/uptime`, not the time of day, and suspect the clock when a test fails once in fifty runs.
 - Network namespaces do not separate processes: `pkill` in one also hits programs in the others.
 - Two fixed durations that should overlap will one day not, on a busy computer. Let one end the other.
+- The demos are about time. `control` and `control stress` each failed once while two full test runs and four compilers worked beside them, and passed four times since, also with the compilers alone. If a demo fails on a busy computer, run it again by itself first.
 
 ## Running the tests
 

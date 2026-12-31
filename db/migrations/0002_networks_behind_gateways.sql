@@ -12,6 +12,12 @@ CREATE TABLE published (
     prefix  TEXT    NOT NULL AS (format('%d.%d.%d.%d/%d',
                 first >> 24, (first >> 16) & 255, (first >> 8) & 255, first & 255, length)),
     CHECK (first & ((1 << (32 - length)) - 1) = 0),
+    -- Only private addresses: 10.0.0.0/8, 172.16.0.0/12 and 192.168.0.0/16. Whoever controls
+    -- the server could otherwise lead traffic for the internet through a gateway.
+    -- The first 8, 12 and 16 bits of all their addresses are the same.
+    CHECK ((first >> 24 = 10)
+        OR (first >> 20 = (172 << 4) + 1 AND last >> 20 = (172 << 4) + 1)
+        OR (first >> 16 = (192 << 8) + 168 AND last >> 16 = (192 << 8) + 168)),
     UNIQUE (id, gateway) -- for the rules
 ) STRICT;
 
@@ -100,6 +106,18 @@ BEGIN SELECT RAISE(ABORT, 'a rule can only name machines in the published networ
 CREATE TRIGGER a_rule_is_never_changed
 BEFORE UPDATE ON rule
 BEGIN SELECT RAISE(ABORT, 'remove this rule and add another one'); END;
+
+CREATE TRIGGER a_rule_is_never_replaced
+BEFORE INSERT ON rule
+WHEN NEW.id IN (SELECT id FROM rule)
+BEGIN SELECT RAISE(ABORT, 'remove this rule and add another one'); END;
+
+-- Nor may a replaced row end or begin a membership past the other triggers.
+CREATE TRIGGER a_device_begins_by_waiting
+BEFORE INSERT ON device
+WHEN NEW.state <> 'pending'
+     OR EXISTS (SELECT 1 FROM device WHERE id = NEW.id OR path_id = NEW.path_id)
+BEGIN SELECT RAISE(ABORT, 'a device is registered once, and then waits'); END;
 
 -- Without this, a device that was removed and comes back would find its old rights.
 CREATE TRIGGER a_member_with_rules_stays

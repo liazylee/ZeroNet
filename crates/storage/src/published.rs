@@ -99,24 +99,7 @@ impl Store {
             let published = every
                 .find(|published| published.id == id)
                 .ok_or(Refusal::UnknownPublished(id))?;
-            let rules = rules::about(tx, published.id)?;
-            let mut detail = format!(
-                "{} behind {}, rules: {}",
-                published.prefix,
-                devices::by_id(tx, published.gateway)?.label(),
-                rules.len()
-            );
-            for rule in &rules {
-                detail += &format!("; {}", rules::label(tx, rule)?);
-            }
-            tx.execute("DELETE FROM rule WHERE published = ?1", [published.id])?;
-            tx.execute("DELETE FROM published WHERE id = ?1", [published.id])?;
-            let change = Change {
-                actor: Actor::Admin,
-                action: "network withdrawn",
-                detail,
-                for_devices: true,
-            };
+            let (rules, change) = delete(tx, &published)?;
             Ok(((published, rules), Some(change)))
         })
     }
@@ -132,6 +115,37 @@ impl Store {
         };
         Ok(self.rules()?.into_iter().filter_map(hides).collect())
     }
+}
+
+/// Withdraws everything behind a gateway that leaves.
+pub(crate) fn delete_all_of(db: &Connection, gateway: DeviceId) -> Result<Vec<Change>, Error> {
+    let mut all = all(db)?;
+    all.retain(|published| published.gateway == gateway);
+    let delete = |published| delete(db, published).map(|(_, change)| change);
+    all.iter().map(delete).collect()
+}
+
+/// With the rules about it. The log keeps all that is needed to add them again.
+fn delete(db: &Connection, published: &Published) -> Result<(Vec<Rule>, Change), Error> {
+    let rules = rules::about(db, published.id)?;
+    let gateway = devices::by_id(db, published.gateway)?.label();
+    let mut detail = format!(
+        "{} behind {gateway}, rules: {}",
+        published.prefix,
+        rules.len()
+    );
+    for rule in &rules {
+        detail += &format!("; {}", rules::label(db, rule)?);
+    }
+    db.execute("DELETE FROM rule WHERE published = ?1", [published.id])?;
+    db.execute("DELETE FROM published WHERE id = ?1", [published.id])?;
+    let change = Change {
+        actor: Actor::Admin,
+        action: "network withdrawn",
+        detail,
+        for_devices: true,
+    };
+    Ok((rules, change))
 }
 
 /// The STUN server or the relay, if its address is in `prefix`. A relay can also have a name.

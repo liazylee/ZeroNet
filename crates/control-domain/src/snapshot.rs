@@ -177,7 +177,8 @@ pub enum SnapshotError {
 
 impl Snapshot {
     /// The machines behind `gateway` that this device may use something on. So also what it
-    /// sends there. Blocks inside others are left out, and the rest never overlaps.
+    /// sends there. Blocks inside others are left out, and the rest never overlaps. A rule
+    /// that this device cannot accept must go before: here it would hide smaller ones.
     pub fn networks_behind(&self, gateway: DeviceId) -> Vec<Prefix> {
         let mut all: Vec<_> = self
             .rules

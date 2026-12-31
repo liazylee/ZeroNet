@@ -864,9 +864,9 @@ fn a_network_is_published_used_and_withdrawn() {
     // Enough to do it all again by hand.
     for part in [
         "192.168.10.0/24 behind factory (device 2), rules: 3",
-        "laptop -> 192.168.10.50/32 behind factory tcp/443",
-        "laptop -> 192.168.10.48/29 behind factory tcp/631",
-        "laptop -> 192.168.10.9/32 behind factory tcp/445",
+        "laptop (device 1) -> 192.168.10.50/32 behind factory (device 2) tcp/443",
+        "laptop (device 1) -> 192.168.10.48/29 behind factory (device 2) tcp/631",
+        "laptop (device 1) -> 192.168.10.9/32 behind factory (device 2) tcp/445",
     ] {
         assert!(log.detail.contains(part), "{}", log.detail);
     }
@@ -895,11 +895,15 @@ fn a_gateway_that_is_removed_takes_its_networks_along() {
         (store.published().unwrap(), store.rules().unwrap()),
         (vec![], vec![])
     );
-    let log = &store.audit(None, 1).unwrap()[0].detail;
-    assert!(
-        log.contains("rules: 1, network withdrawn: 192.168.10.0/24"),
-        "{log}"
+    // One step for the devices. The log keeps the rules, for whoever sets up another gateway.
+    let log = store.audit(None, 2).unwrap();
+    assert_eq!(log[0].version, log[1].version);
+    assert_eq!(
+        (log[0].action.as_str(), log[1].action.as_str()),
+        ("device removed", "network withdrawn")
     );
+    let rule = "laptop (device 1) -> 192.168.10.50/32 behind factory (device 2) ping";
+    assert!(log[1].detail.contains(rule), "{}", log[1].detail);
     // Somebody else can take over, and the old one comes back with nothing.
     store.publish(spare.id, lan, at(2)).unwrap();
     store
@@ -1093,7 +1097,14 @@ fn the_schema_itself_keeps_networks_and_their_rules_apart() {
         network(c, "192.168.10.255", 32),
         // An address inside a block, and more than the largest private block.
         network(c, "192.168.30.5", 24),
-        network(c, "200.0.0.0", 7),
+        network(c, "10.0.0.0", 7),
+        // Not private, or not to the end.
+        network(c, "8.8.8.0", 24),
+        network(c, "172.0.0.0", 8),
+        network(c, "172.32.0.0", 16),
+        network(c, "192.169.0.0", 16),
+        network(c, "192.160.0.0", 12),
+        network(c, "11.0.0.0", 8),
         network(waiting, "192.168.30.0", 24),
         network(99, "192.168.30.0", 24),
         // Under a rule that was checked against something else.
@@ -1130,6 +1141,24 @@ fn the_schema_itself_keeps_networks_and_their_rules_apart() {
         rule(format!("{a}, {b}, 'ping', NULL, {camera}, 32")),
         "UPDATE rule SET published = NULL, first = NULL, length = NULL".into(),
         "UPDATE rule SET service = 'udp'".into(),
+        // A camera would become the gateway itself.
+        format!(
+            "INSERT OR REPLACE INTO rule (id, source, destination, service) VALUES (2, {a}, {b}, 'udp')"
+        ),
+        // A member would go or come without its rules, networks and address being looked at.
+        format!(
+            "INSERT OR REPLACE INTO device SELECT id, name, path_id, tunnel_key, 'removed', NULL, 0 FROM device WHERE id = {b}"
+        ),
+        format!(
+            "INSERT OR REPLACE INTO device SELECT id, name, path_id, tunnel_key, 'pending', NULL, 0 FROM device WHERE id = {b}"
+        ),
+        format!(
+            "INSERT OR REPLACE INTO device SELECT NULL, 'new', path_id, tunnel_key, 'pending', NULL, 0 FROM device WHERE id = {waiting}"
+        ),
+        format!(
+            "INSERT INTO device SELECT NULL, 'new', '{:064}', '{:044}', 'approved', '10.77.0.99', 0",
+            5, 5
+        ),
     ] {
         assert!(db.execute_batch(&wrong).is_err(), "{wrong}");
     }
@@ -1137,4 +1166,48 @@ fn the_schema_itself_keeps_networks_and_their_rules_apart() {
     // Right next to each other is not an overlap.
     db.execute_batch(&network(c, "192.168.11.0", 24)).unwrap();
     db.execute_batch(&network(b, "192.168.9.255", 32)).unwrap();
+}
+
+/// Later changes that come into a backup can bring the log without the rest, or the rest
+/// without the log.
+#[test]
+fn a_network_that_the_log_does_not_know_is_damage() {
+    let folder = Folder::new("network-log");
+    let mut store = folder.create("10.77.0.0/24");
+    let [laptop, factory] = ["laptop", "factory"].map(|name| join(&mut store, name));
+    let lans = ["192.168.10.0/24", "192.168.20.0/24", "192.168.30.0/24"].map(prefix);
+    let [first, ..] = lans.map(|lan| store.publish(factory.id, lan, at(0)).unwrap().0);
+    store.withdraw(first.id, at(0)).unwrap();
+    Store::check(&folder.file()).unwrap();
+    let break_it = |sql: &str| {
+        let db = folder.raw();
+        db.execute_batch(&format!("BEGIN; {sql}")).unwrap();
+        db.execute_batch("COMMIT").unwrap();
+        match Store::check(&folder.file()) {
+            Err(Error::Damaged(why)) => why,
+            other => panic!("{other:?}"),
+        }
+    };
+    let withdrawn = format!(
+        "INSERT INTO published (gateway, first, length) VALUES ({}, {}, 24)",
+        factory.id.0,
+        u32::from(Ipv4Addr::new(192, 168, 10, 0))
+    );
+    assert!(break_it(&withdrawn).contains("3 published networks, but 2"));
+    let why = break_it("DELETE FROM published WHERE length = 24");
+    assert!(why.contains("0 published networks, but 2"));
+    // The removal of a gateway counts too.
+    folder.raw().execute_batch(&withdrawn).unwrap();
+    folder
+        .raw()
+        .execute_batch(
+            &withdrawn
+                .replace(" 24)", " 25)")
+                .replace("3232238080", "3232240640"),
+        )
+        .unwrap();
+    Store::check(&folder.file()).unwrap();
+    store.remove(factory.id, at(1)).unwrap();
+    store.remove(laptop.id, at(1)).unwrap();
+    Store::check(&folder.file()).unwrap();
 }

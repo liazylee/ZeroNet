@@ -138,10 +138,11 @@ impl Store {
     }
 }
 
-/// For the audit log: `rule 3: laptop -> 192.168.10.50/32 behind factory tcp/443`.
+/// For the audit log: `rule 3: laptop (device 1) -> 192.168.10.50/32 behind factory (device 2)
+/// tcp/443`. With the numbers, because names can change.
 pub(crate) fn label(db: &Connection, rule: &Rule) -> Result<String, Error> {
-    let source = devices::by_id(db, rule.source)?.name;
-    let receiver = devices::by_id(db, rule.destination.device())?.name;
+    let source = devices::by_id(db, rule.source)?.label();
+    let receiver = devices::by_id(db, rule.destination.device())?.label();
     let machines = match rule.destination {
         Destination::Device(_) => String::new(),
         Destination::Subnet { prefix, .. } => format!("{prefix} behind "),

@@ -90,7 +90,7 @@ The laptop does not hear that there are 255 more addresses. It has no use for th
 
 **The rule does not open the desk itself.** That sounds obvious, but this is where a small mistake would do the most harm. Imagine the rule said "device 2", with a note beside it: "only the machine .50". A program that overlooks the note reads: "the laptop may use device 2". So we write the two in different ways. A device is a number, `2`. Machines behind it are something else, `{"gateway": 2, "prefix": "192.168.10.50/32"}`. Whoever does not know that cannot misread it, only fail.
 
-**If you withdraw the network, its rules go too.** They could also wait until the network comes back. But perhaps somebody else publishes the same addresses next year, in another building. Then old rights would open a stranger's machine. The server's answer and its log show you every rule that went, so you can add them again.
+**If you withdraw the network, its rules go too.** They could also wait until the network comes back. But perhaps somebody else publishes the same addresses next year, in another building. Then old rights would open a stranger's machine. The server's answer and its log show you every rule that went, so you can add them again. The log also does if you remove the gateway itself.
 
 **The server alone must not decide this.** Whoever got hold of it could turn your laptop into a door to your home. So the contract says that somebody must allow it on the gateway itself as well. Keeping to that is the device's job, and the agent will learn it in the next step.
 
@@ -151,27 +151,27 @@ It runs the real server, uses `curl` as the admin, and a [small example program]
 
 ```text
 --- 1. A new network
-the admin token: meshnet-admin-d0da326e... (78 characters, shown once)
+the admin token: meshnet-admin-779a4d67... (78 characters, shown once)
 settings changed: every device will be told
 ready: network home with 10.77.0.0/24, version 2, on https://127.0.0.1:8070
-devices join with https://127.0.0.1:8070#61a747a7a59a1ea0d0e63b591db3883295c2c646bc9b3fcd6a002c6b67060e92,sha256:4781be257adc2d0c783d49a7e39e41215deadef85bd7630155bd0997aa911f28
+devices join with https://127.0.0.1:8070#b4f275539ac3bdd33c7da763287f02c1611d4af1b88a1b3648f85129df7239d3,sha256:9452a2723339a2b455fbb78b5545b9b4e7f9415155b1534f47a2797a601ee246
 --- 2. Two devices ask to join
 device 1 is pending
-  laptop shows on its own screen: 1031-0817-fc72-93e4-c71e
+  laptop shows on its own screen: b088-b4c4-a8a3-bee9-8ba2
   laptop heard: refused, pending: this device is pending, not approved
 device 2 is pending
-  desk shows on its own screen: 87d1-00a3-d790-c91f-1894
+  desk shows on its own screen: 5925-2809-1b63-0fc4-9b79
   desk heard: refused, pending: this device is pending, not approved
 the admin sees:
-  1  laptop  pending  1031-0817-fc72-93e4-c71e
-  2  desk    pending  87d1-00a3-d790-c91f-1894
+  1  laptop  pending  b088-b4c4-a8a3-bee9-8ba2
+  2  desk    pending  5925-2809-1b63-0fc4-9b79
 --- 3. The admin compares the fingerprints and approves
 a wrong fingerprint: 409 wrong_fingerprint
 laptop: 200, address 10.77.0.2
 desk: 200, address 10.77.0.3
 --- 4. One rule. Both devices are already waiting for news
 the admin gets: {"id":1,"source":1,"destination":2,"service":"tcp/443"}
-both know after 760 ms:
+both know after 540 ms:
   laptop heard: version 6: I am laptop 10.77.0.2; peers: [desk 10.77.0.3]; rules: [laptop -> desk tcp/443]
   desk heard: version 6: I am desk 10.77.0.3; peers: [laptop 10.77.0.2]; rules: [laptop -> desk tcp/443]
   guest heard: version 6: I am guest 10.77.0.4; peers: []; rules: []
@@ -188,8 +188,8 @@ the admin's page, wrong token:  401 not_admin
   one digit of 443 changed: Signature Verification Failure
 --- 7. kill -9 in the middle of many changes, three times
   round 1: 150 rules confirmed, 0 of them lost; 1 written but not confirmed in time; file check: ok
-  round 2: 303 rules confirmed, 0 of them lost; 2 written but not confirmed in time; file check: ok
-  round 3: 451 rules confirmed, 0 of them lost; 3 written but not confirmed in time; file check: ok
+  round 2: 300 rules confirmed, 0 of them lost; 2 written but not confirmed in time; file check: ok
+  round 3: 452 rules confirmed, 0 of them lost; 2 written but not confirmed in time; file check: ok
   both devices found the server again and have version 460
 --- 8. The laptop is stolen. The admin removes it while both devices wait for news
 both know after 540 ms:
@@ -213,22 +213,22 @@ a request is recorded on the way:             200 a snapshot
 the clock is 300 s ahead, the same again:     401 repeated
 somebody sets it back, the same again:        401 repeated
 --- 11. The log
-   465  admin     network withdrawn: 192.168.10.0/24 behind desk (device 2), rules: 1; rule 456: guest -> 192.168.10.50/32 behind desk tcp/443
-   464  admin     rule added: rule 456: guest -> 192.168.10.50/32 behind desk tcp/443
+   465  admin     network withdrawn: 192.168.10.0/24 behind desk (device 2), rules: 1; rule 456: guest (device 3) -> 192.168.10.50/32 behind desk (device 2) tcp/443
+   464  admin     rule added: rule 456: guest (device 3) -> 192.168.10.50/32 behind desk (device 2) tcp/443
    463  admin     network published: 192.168.10.0/24 behind desk (device 2)
-   462  admin     device approved: new-laptop (device 4), fingerprint d372-96d3-dd46-4284-e49d, address 10.77.0.5
+   462  admin     device approved: new-laptop (device 4), fingerprint cc8f-1cd1-4c76-36cf-57b4, address 10.77.0.5
   ...
      1  console   network created: home with 10.77.0.0/24
      2  console   settings changed: lease 86400 s, STUN 203.0.113.1:3478, relay 203.0.113.1:8080
-     2  device 1  asked to join: laptop (device 1), fingerprint 1031-0817-fc72-93e4-c71e
-     2  device 2  asked to join: desk (device 2), fingerprint 87d1-00a3-d790-c91f-1894
-     3  admin     device approved: laptop (device 1), fingerprint 1031-0817-fc72-93e4-c71e, address 10.77.0.2
-     4  admin     device approved: desk (device 2), fingerprint 87d1-00a3-d790-c91f-1894, address 10.77.0.3
-     4  device 3  asked to join: guest (device 3), fingerprint cfed-5a3e-e0b2-1f78-53a7
+     2  device 1  asked to join: laptop (device 1), fingerprint b088-b4c4-a8a3-bee9-8ba2
+     2  device 2  asked to join: desk (device 2), fingerprint 5925-2809-1b63-0fc4-9b79
+     3  admin     device approved: laptop (device 1), fingerprint b088-b4c4-a8a3-bee9-8ba2, address 10.77.0.2
+     4  admin     device approved: desk (device 2), fingerprint 5925-2809-1b63-0fc4-9b79, address 10.77.0.3
+     4  device 3  asked to join: guest (device 3), fingerprint 8afa-06e7-7462-8f88-1f54
   DELETE FROM audit: the audit log is append-only
   UPDATE audit SET actor = 'nobody': the audit log is append-only
 --- 12. What could somebody on the way read?
-  with-tls,    2508505 bytes: the admin token 0 times, virtual addresses 0 times, secret keys 0 times
+  with-tls,    2295148 bytes: the admin token 0 times, virtual addresses 0 times, secret keys 0 times
   without-tls,  19932 bytes: the admin token 1 times, virtual addresses 5 times, secret keys 0 times
 --- 13. Somebody on the way plays the server
 The certificate says "meshnet", and an authority that the admin's computer trusts signed it.
@@ -283,18 +283,18 @@ tests/network-lab/run.sh control stress
   ok  the file is sound
 --- A thousand strangers connect and say nothing
   ok  with all places taken, a member is sent away
-  ok  after 5.0 s the strangers are gone, and it gets in
+  ok  after 5.1 s the strangers are gone, and it gets in
   ok  the server can still write to its database
 --- Four admins, twelve devices, and kill -9 now and then, for half a minute
-  the admins got: {200: 2095, 409: 408, 201: 686, 204: 262, 400: 34, 404: 3, 'no answer': 212}
+  the admins got: {200: 1936, 409: 397, 201: 648, 204: 240, 400: 31, 404: 2, 'no answer': 218}
   ok  the server never failed
   ok  complaints of the devices: []
   ok  10 members, all inside the network
-  ok  none of the 26 resting addresses is in use
-  ok  1 published networks, none overlaps another, and 1 rules about machines in them
-  ok  gateways were given such rules 128 times, always with their network
-  ok  1197 log entries, no version missing
-  ok  of 26 addresses given back, 0 were given out again before the lease ended
+  ok  none of the 20 resting addresses is in use
+  ok  2 published networks, none overlaps another, and 5 rules about machines in them
+  ok  gateways were given such rules 164 times, always with their network
+  ok  1109 log entries, no version missing
+  ok  of 20 addresses given back, 0 were given out again before the lease ended
   ok  the file is sound
 RESULT: PASS
 ```
@@ -476,7 +476,7 @@ Everything the admin and the devices can ask is described in [the admin contract
 
 Whoever you removed since the backup **is a member again**. The devices notice that the version went back and refuse it, until you run `restored`. That command does five things:
 
-- It reads the whole database. If something is damaged, or missing in the log, or if the log and the members do not fit together, it refuses and changes nothing.
+- It reads the whole database. If something is damaged, or missing in the log, or if the members or the published networks do not fit to the log, it refuses and changes nothing.
 - It says **which state this is**: the version, and time and kind of the last entry in the log. It must be the last change before you made the backup. Is it a later one, or an older one? Then something was mixed in. Begin again with an empty folder.
 - Devices accept the older state from now on.
 - There is a **new admin token**, shown once. All earlier ones stop working. Perhaps you had replaced a stolen one after the backup, and the backup would bring it back.
@@ -503,7 +503,7 @@ On Linux or Windows:
 cargo test -p meshnet-control-domain -p meshnet-storage -p meshnet-control
 ```
 
-Expect 96 passes: 18 for what travels, 24 for the database, 54 for the server. On Windows it is three fewer, about files that only Linux has, and [one of them fails](../README.md#what-is-open). One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 517 to 527 milliseconds later, through TLS, in five rounds. Of that, 500 are the pause in which the server gathers changes. Server and devices ran on the same computer, so this says nothing about a real network.
+Expect 97 passes: 18 for what travels, 25 for the database, 54 for the server. On Windows it is three fewer, about files that only Linux has, and [one of them fails](../README.md#what-is-open). One more is skipped: it is a measurement. In a release build in the lab, 300 devices were waiting when a rule was added. All 300 had their new snapshot 517 to 527 milliseconds later, through TLS, in five rounds. Of that, 500 are the pause in which the server gathers changes. Server and devices ran on the same computer, so this says nothing about a real network.
 
 ## 5. What works, what doesn't, what is unproven
 
@@ -537,8 +537,8 @@ Expect 96 passes: 18 for what travels, 24 for the database, 54 for the server. O
 | The contract is enough to write a device | A device in Python that shares no code with ours: twelve of them, four admins, and `kill -9` now and then, for half a minute |
 | A device hears nothing about devices it shares no rule with | Four devices, three rules |
 | A rule for one camera opens the camera, and not its neighbour, another port, or the gateway | Two engines built from two snapshots, also with a laptop that gives itself more rights |
-| Two published networks never overlap, and a rule never leads outside the network of its gateway | The database refuses each of 25 wrong entries. In the lab four admins publish, withdraw and remove at the same time, with `kill -9` now and then |
-| Nothing comes back when the same network is published again | After a withdrawal, and after the gateway was removed |
+| Two published networks never overlap, and a rule never leads outside the network of its gateway | The database refuses each of 36 wrong entries. In the lab four admins publish, withdraw and remove at the same time, with `kill -9` now and then |
+| Nothing comes back when the same network is published again | After a withdrawal, and after the gateway was removed, also with a backup that was mixed with later changes |
 | A visitor is not told how large the network is | The signed snapshot searched, also by the device in Python |
 | A database from before the gateways keeps its rules and their numbers | With rules, with none left, and with none ever |
 | The server starts although the relay is where a rule leads through a gateway, and says so | The real program |
@@ -546,7 +546,7 @@ Expect 96 passes: 18 for what travels, 24 for the database, 54 for the server. O
 | A snapshot is enough to run a device | Two [engines](04-engine.md) built from two snapshots pass a packet, and stop when the rule is gone |
 | What the admin writes about the relay reaches the device unchanged | Each of the three ways to write `tls`: the config made from a snapshot equals the one from a file |
 
-We also removed or changed 118 single checks in the code, one at a time, and ran the tests again. Each time at least one test failed. 19 of them are about TLS and the limits, 45 about networks behind gateways. For two the test had to be made stricter first.
+We also removed or changed 122 single checks in the code, one at a time, and ran the tests again. Each time at least one test failed. 19 of them are about TLS and the limits, 49 about networks behind gateways. For two the test had to be made stricter first.
 
 **What is not safe:**
 

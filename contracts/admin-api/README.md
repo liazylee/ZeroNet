@@ -67,11 +67,11 @@ A device:
 
 `devices_ahead` in the status is a list of device numbers, normally empty. These members have proved that they hold a newer version than the server knows: an old backup was put back, and `meshnet-control restored` was forgotten. The list starts empty whenever the server starts.
 
-An audit entry. `version` is the version of the network after this:
+An audit entry. `version` is the version of the network after this. Several entries can have the same one: if a gateway is removed, each of its networks has an entry too.
 
 ```json
 { "id": 7, "at": 1798628400, "actor": "admin", "action": "rule added",
-  "detail": "rule 1: laptop -> desk tcp/443", "version": 5 }
+  "detail": "rule 1: laptop (device 1) -> desk (device 2) tcp/443", "version": 5 }
 ```
 
 ## Machines behind a gateway
@@ -87,7 +87,7 @@ In a rule, `destination` is a number for a device, or an object for machines beh
 
 - **Name single machines.** A rule for the whole network includes the gateway's own address in it, such as `192.168.10.10`, and with it all services of that computer.
 - Only private addresses can be published: blocks inside `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`. No two published networks may overlap, not even behind one gateway, nor may one overlap the virtual network.
-- A published network cannot be changed. To make it larger, or move it to another gateway, withdraw it and publish the new one. **That deletes the rules about it.** The answer contains them, and so does the log. Visitors can notice the time in between.
+- A published network cannot be changed. To make it larger, or move it to another gateway, withdraw it and publish the new one. **That deletes the rules about it.** The answer contains them; to add one again, send it without its `id`. The log has them too, also when a gateway is removed. Visitors can notice the time in between.
 - **Published does not mean that it works.** The gateway must be on, plugged into that network, and allowed to do this by whoever runs it. The server does not hear about any of that yet.
 - A visitor learns only which machines its own rules name, not how large the network is.
 - A rule must not include the address of the relay or the STUN server. If you move one of them into such a rule later, the server says so when it starts, and devices leave that rule out.
