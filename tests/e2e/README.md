@@ -11,3 +11,5 @@ node target/e2e/admin-page-mistakes.mjs target/debug
 ```
 
 Each takes about half a minute. The first ends with `everything went as expected`, the second prints five lines that begin with `ok`. With a folder as another argument, the first one leaves screenshots there.
+
+A third one, `admin-page-token.mjs`, is run in the same way. It tries to get the token out of an open page, prints `ok` or `STOLEN` for each way, and ends with an error if one worked. **On 2026-12-31 two of its four ways work.**
