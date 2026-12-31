@@ -51,7 +51,7 @@ The options in bold. The page is plain JavaScript without a build step or a libr
 - A person can click without comparing.
 - One token rules all networks. There are no separate persons.
 - The page cannot delete a network.
-- Another account on the server can take the page's port while the server is off, and show a false page to whoever opens it then. The relay's account cannot: systemd lets it use its two ports only.
+- Another account on the server can take the page's port while the server is off, and show a false page to whoever opens it then. The relay cannot, because systemd (`IPAddressDeny=localhost`) keeps everything on `127.0.0.1` away from it, in both directions. `SocketBindDeny=` was the first idea. Ubuntu 24.04 accepts it, says nothing, and does nothing.
 - A device is in one network at a time.
 
 ## What was revised

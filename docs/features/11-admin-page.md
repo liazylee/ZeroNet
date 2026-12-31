@@ -159,7 +159,7 @@ The runs in Chrome are [two scripts](../../tests/e2e/README.md) with the real pr
 **What is not safe:**
 
 - **The token opens everything**, in all networks. There are no separate persons and no "read only".
-- **A false page.** A program that takes port 8071 while the server or the tunnel is away can show a page of its own that looks like ours. If you open the address *then* and type the token, it has it. A page that was open before does not fall for it. On the server, the relay is the program that strangers talk to, so its account may not open any port but its own. If other people have accounts there, delete `admin_listen` and use `meshnet-admin`.
+- **A false page.** A program that takes port 8071 while the server or the tunnel is away can show a page of its own that looks like ours. If you open the address *then* and type the token, it has it. A page that was open before does not fall for it. On the server, the relay is the program that strangers talk to, so systemd cuts it off from `127.0.0.1`: it can neither show a page there nor reach the other programs. We tried that on the server. If other people have accounts there, delete `admin_listen` and use `meshnet-admin`.
 - **You can click "same fingerprint" without looking.** Then a stranger who has your join line, and calls itself like your laptop, is in.
 
 **Does not work yet:**

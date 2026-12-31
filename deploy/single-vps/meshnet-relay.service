@@ -19,11 +19,10 @@ StandardError=journal
 Restart=on-failure
 RestartSec=2s
 
-# Nothing but its own ports. Otherwise, whoever breaks into the relay could take the port of the
-# admin's page while the control server restarts, and ask for the token there.
-SocketBindDeny=any
-SocketBindAllow=tcp:28080
-SocketBindAllow=udp:23478
+# Strangers talk to the relay. Whoever breaks into it can still reach nothing on this computer
+# through 127.0.0.1, and cannot play the admin's page there while the control server restarts.
+# (SocketBindDeny= would say it more directly, but Ubuntu 24.04 ignores that without a word.)
+IPAddressDeny=localhost
 
 NoNewPrivileges=true
 ProtectSystem=strict
