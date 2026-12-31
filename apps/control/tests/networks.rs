@@ -12,6 +12,7 @@ use std::{
 };
 
 use common::{TestDevice, TestFolder, client::send, value};
+use meshnet_control::folder::{Folder, LockedStore, NOBODY};
 use meshnet_control_domain::{ClientTls, Join};
 use serde_json::{Value, json};
 use tokio::{io::AsyncWriteExt, net::TcpStream, time::sleep};
@@ -223,6 +224,7 @@ async fn made_at_once_or_without_waiting_for_the_answer() {
             break answer;
         }
         n += 1;
+        assert!(n <= 32, "there is no end");
     };
     assert_eq!((n, &refusal["error"]), (32, &json!("too_many_networks")));
     assert_eq!(databases(&folder.0).len(), 31);
@@ -307,9 +309,46 @@ async fn control_toml_is_for_all_networks() {
     // Two with one name could not be told apart.
     let file = |name| folder.0.join("networks").join(name);
     fs::copy(file("lab.db"), file("copy.db")).unwrap();
-    let refused = program(&["run", folder.0.to_str().unwrap()]).output();
-    let message = String::from_utf8(refused.unwrap().stderr).unwrap();
+    let mut refused = program(&["run", folder.0.to_str().unwrap()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while refused.try_wait().unwrap().is_none() && Instant::now() < end {
+        sleep(Duration::from_millis(20)).await;
+    }
+    // If it runs all the same.
+    let _ = refused.kill();
+    let message = String::from_utf8(refused.wait_with_output().unwrap().stderr).unwrap();
     assert!(message.contains("two networks are called lab"), "{message}");
+}
+
+/// Used alone, the file of a further network lets nobody in: no token has this hash. `restored`
+/// must not change that, although it makes a new token.
+#[tokio::test]
+async fn only_the_first_network_knows_the_admin() {
+    let folder = TestFolder::new("nobody");
+    let token = init(&folder.0, "lease_minutes = 60");
+    let hashes = || {
+        let networks = Folder::new(&folder.0).lock_all().unwrap().networks();
+        let hash = |store: &LockedStore| store.admin_token_hash().unwrap();
+        networks.unwrap().iter().map(hash).collect::<Vec<_>>()
+    };
+    let server = Running::start(&folder.0, &token);
+    for name in ["lab", "zoo"] {
+        assert_eq!(server.add(name).await.0, 201);
+    }
+    drop(server);
+    let before = hashes();
+    assert_ne!(before[0], NOBODY);
+    assert_eq!(before[1..], [NOBODY; 2]);
+
+    let restored = program(&["restored", folder.0.to_str().unwrap()]).output();
+    assert!(restored.unwrap().status.success());
+    let after = hashes();
+    assert!(after[0] != before[0] && after[0] != NOBODY);
+    assert_eq!(after[1..], [NOBODY; 2]);
 }
 
 /// The same two devices may be neighbours in two networks. The relay knows only the pair, so
