@@ -12,14 +12,14 @@ if [ "${MESHNET_LAB:-}" != inside ]; then
         bash "$0" "$programs"
 fi
 
-private=$(mktemp -d)
-mount -t tmpfs none "$private"
+# From here on this folder is only ours, and so is all that is written into it.
+mount -t tmpfs -o mode=755 none /run
+private=/run/copies
 # Everything that is written below is in one of these.
 for folder in etc var opt srv usr/local; do
     mkdir -p "$private/$folder"/{upper,work}
     mount -t overlay overlay -o "lowerdir=/$folder,upperdir=$private/$folder/upper,workdir=$private/$folder/work" "/$folder"
 done
-mount -t tmpfs -o mode=755 none /run
 ip link set lo up
 # Somebody at Cloudflare, two visitors who come directly, and one of them with the new protocol.
 for address in 173.245.48.5/32 198.51.100.7/32 198.51.100.8/32 2606:4700::5/128 2001:db8::7/128; do

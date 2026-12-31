@@ -230,7 +230,8 @@ The same on the [admin's page](11-admin-page.md), with a mouse: `http://localhos
 | What members may do is added to the rules, each once and in a fixed order, and the relay hears of the same pairs | A test compares all three settings with a slow and simple way to calculate the same. Another one reads the snapshots with the agent's own code |
 | Nobody enters a space while it is deleted | A test that puts a device exactly between the look and the end, and 24 rounds of devices and an admin at the same moment |
 | Spaces from before stay as closed as they were, and get a secret that nobody knows | Test with a database of the version before |
-| Installed agents go on when the server is upgraded, and when `ping` for all comes on top of the same rules made by hand | Two real agents of version 0.1.0 with a server of their time, which was then replaced by this one on the same folder. They went on pinging the whole time, without a new snapshot |
+| Installed agents go on when the server is upgraded, and when `ping` for all comes on top of rules from `meshnet-admin allow-ping` | Two real agents of version 0.1.0 with a server of their time, which was then replaced by this one on the same folder. They went on pinging the whole time, without a new snapshot. Rules that the page made with each approval are in another order: there, each device builds its connections anew once |
+| The page never shows a key that was replaced: not by another browser, not by a command on the server, and not if the answer got lost | A run in Chrome behind a proxy that swallows answers. The status has a number that changes with the key |
 | The key never passes the page's address in the clear | Test, and a run in Chrome through a proxy that notes everything |
 | After a backup was put back, all keys are new | Test. The one in the backup may have been replaced for a reason |
 

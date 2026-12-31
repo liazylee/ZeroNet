@@ -151,10 +151,10 @@ join = { address = "mesh.example.org:${PROXY}", tls = "public-ca" }
   const { hidden } = await ask(PAGE, token, "/v1/admin/networks/home/key", "POST");
   assert.ok(hidden);
   await changes(key);
-  // And here. The server does it, but the answer gets lost, and so does the next question.
+  // And here. The server does it, but the answer gets lost, and then the page hears nothing more.
   const before = await page.locator(".copyable code").first().textContent();
   lose = (request) => request.method === "POST" && request.url.endsWith("/key");
-  decide = (request) => (request.method === "GET" && request.url.endsWith("/key") ? 502 : null);
+  decide = (request) => (request.method === "GET" && request.url.startsWith("/v1/") ? 502 : null);
   await page.click("summary:has-text('Settings of this space')");
   await page.waitForTimeout(1200);
   await page.locator("button", { hasText: "Replace the key" }).click();

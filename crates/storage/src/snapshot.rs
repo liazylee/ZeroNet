@@ -111,8 +111,9 @@ impl Store {
 /// snapshot in which a rule is there twice, and then nothing passes at all.** So what the admin
 /// also allowed by hand counts once. The defaults come first and always in the same order, so that
 /// such a rule changes nothing for the device: a change makes it build its connections anew. It is
-/// the order in which `meshnet-admin allow-ping 1 2 3` makes them, so whoever had those before
-/// notices nothing either.
+/// the order in which `meshnet-admin allow-ping 1 2 3` makes them, so with those a device notices
+/// nothing when the setting takes their place. Rules that the page made with each approval are in
+/// another order. There, each device begins anew once.
 fn with_defaults(
     device: DeviceId,
     peers: &[snapshot::Peer],
