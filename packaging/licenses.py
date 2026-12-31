@@ -48,10 +48,10 @@ def texts(crate):
     files = {file for file in folder.iterdir() if file.is_file() and file.name.lower().startswith(NAMES)}
     if crate["license_file"]:
         files.add(folder / crate["license_file"])
-    # Some come without one, and one has a library of Microsoft in it.
-    added = ADDED / f"{crate['name']}.txt"
-    if added.exists():
-        files.add(added)
+    # Some come without one, and one has a library of Microsoft in it. Ours are named like the
+    # library, or like the repository that it shares with others.
+    repository = (crate["repository"] or "").rstrip("/").split("/")[-1].removesuffix(".git")
+    files.update(file for name in (crate["name"], repository) if (file := ADDED / f"{name}.txt").exists())
     return [clean(file) for file in sorted(files)]
 
 
@@ -67,13 +67,16 @@ def main():
     users = defaultdict(list)
     users[clean(ADDED / "rust.txt")].append("The standard library of Rust (MIT OR Apache-2.0)")
     crates = built_in(metadata(target))
+    without = []
     for crate in crates:
         name = f"{crate['name']} {crate['version']} ({crate['license']})"
         found = texts(crate)
         if not found:
-            sys.exit(f"{name} comes without its licence. Put the text into {ADDED / crate['name']}.txt")
+            without.append(f"{name}, {crate['repository']}")
         for text in found:
             users[text].append(name)
+    if without:
+        sys.exit(f"Without their licence. Put the texts into {ADDED}:\n" + "\n".join(without))
     parts = [f"MeshNet contains the work of others. These are the licences of {len(crates)} libraries."]
     parts += ["\n".join(names) + f"\n{'-' * 80}\n" + text for text, names in users.items()]
     Path(output).write_text(f"\n\n{'=' * 80}\n".join(parts) + "\n", encoding="utf-8", newline="\n")
