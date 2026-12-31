@@ -471,6 +471,118 @@ async fn a_busy_file_is_not_a_broken_one() {
     assert_eq!(server.networks().await.len(), 2);
 }
 
+/// Somebody recorded what the page asked for, delivered or not, and the server starts anew.
+#[tokio::test]
+async fn a_signed_request_does_not_work_after_a_restart() {
+    let folder = TestFolder::new("sealed-replay");
+    let token = init(&folder.0, "lease_minutes = 60");
+    let server = Running::start(&folder.0, &token);
+    let hash: [u8; 32] = Sha256::digest(&token).into();
+    let body = new("lab").to_string();
+    let asked = Asked {
+        method: "POST",
+        target: NETWORKS,
+        body: body.as_bytes(),
+    };
+    // Of every time that this server accepts or will accept.
+    let recorded: Vec<_> = [-59_000, -30_000, 0, 5_000, 9_900]
+        .map(|ms| {
+            seal::sign(
+                &hash,
+                now().saturating_add_signed(ms),
+                Nonce::random(),
+                asked,
+            )
+        })
+        .into();
+    drop(server);
+    let server = Running::start(&folder.0, &token);
+    for _ in 0..3 {
+        for header in &recorded {
+            let answer = send(&server.page, "POST", NETWORKS, header, &body).await;
+            assert_eq!(value(&answer.unwrap())["error"], "clock");
+        }
+        sleep(Duration::from_secs(1)).await;
+    }
+    assert_eq!(server.networks().await.len(), 1);
+}
+
+/// A disk loses 4 kB somewhere in the middle, and SQLite notices only when it reads them.
+#[tokio::test]
+#[ignore = "fails on 2026-12-31: several pages stop the whole server, one stops the relay's list"]
+async fn damage_in_the_middle_of_a_file_costs_only_its_own_network() {
+    let folder = TestFolder::new("damaged-page");
+    let list = folder.0.join("pairs");
+    let token = init(&folder.0, "lease_minutes = 60\nrelay_pairs = \"pairs\"");
+    let server = Running::start(&folder.0, &token);
+    assert_eq!(server.add("lab").await.0, 201);
+    drop(server);
+    let lab = folder.0.join("networks").join("lab.db");
+    let database = rusqlite::Connection::open(&lab).unwrap();
+    let size: usize = database
+        .pragma_query_value(None, "page_size", |row| row.get(0))
+        .unwrap();
+    // Everything into the one file.
+    database
+        .pragma_update(None, "journal_mode", "DELETE")
+        .unwrap();
+    drop(database);
+    let whole = fs::read(&lab).unwrap();
+
+    let mut wrong = Vec::new();
+    for page in 2..=whole.len() / size {
+        let mut damaged = whole.clone();
+        damaged[(page - 1) * size..page * size].fill(0xa5);
+        for helper in ["lab.db-wal", "lab.db-shm"] {
+            let _ = fs::remove_file(lab.with_file_name(helper));
+        }
+        fs::write(&lab, damaged).unwrap();
+        let _ = fs::remove_file(&list);
+        let start = || Running::start(&folder.0, &token);
+        let Ok(server) = std::panic::catch_unwind(start) else {
+            wrong.push(format!("page {page}: the server does not start"));
+            continue;
+        };
+        let (status, _) = server.ask("GET", NETWORKS, Value::Null).await;
+        if status != 200 {
+            wrong.push(format!("page {page}: the list of networks gives {status}"));
+        }
+        let end = Instant::now() + Duration::from_secs(2);
+        while !list.exists() && Instant::now() < end {
+            sleep(Duration::from_millis(20)).await;
+        }
+        if !list.exists() {
+            wrong.push(format!("page {page}: the relay is told nothing"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The version before put zeros in place of a token's hash into the files of further networks.
+/// Nothing changes them, and now everybody can sign with that.
+#[tokio::test]
+#[ignore = "fails on 2026-12-31: whoever signs with zeros is the admin"]
+async fn a_further_network_from_before_lets_nobody_in_when_used_alone() {
+    let folder = TestFolder::new("zeros");
+    let token = init(&folder.0, "lease_minutes = 60");
+    drop(Running::start(&folder.0, &token));
+    let database = rusqlite::Connection::open(folder.0.join("control.db")).unwrap();
+    database
+        .execute("UPDATE network SET admin_token_hash = zeroblob(32)", [])
+        .unwrap();
+    drop(database);
+    let server = Running::start(&folder.0, &token);
+    let asked = Asked {
+        method: "GET",
+        target: "/v1/admin/status",
+        body: b"",
+    };
+    // The server starts by refusing the time, if it believes the code.
+    let header = seal::sign(&[0; 32], 1, Nonce::random(), asked);
+    let answer = send(&server.page, asked.method, asked.target, &header, "").await;
+    assert_eq!(value(&answer.unwrap())["error"], "not_admin");
+}
+
 /// Used alone, the file of a further network lets nobody in: no token has this hash. `restored`
 /// must not change that, although it makes a new token.
 #[tokio::test]
