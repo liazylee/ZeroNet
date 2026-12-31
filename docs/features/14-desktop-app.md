@@ -34,16 +34,20 @@ The app is a window with a small web page inside, drawn by the web view that Win
 You have a key from an admin, and MeshNet is installed.
 
 1. You open MeshNet. The page asks the service: `{"do":"look"}`. There is no space yet, so it shows two fields: the key, and the name of this computer, which is filled in.
-2. You paste the key and press "Join". The page sends `{"do":"join","key":"mesh.example.org/AQ...","name":"desk"}`. If you copied the whole command `meshnet join ...`, or a mail program broke the key in two, the page repairs that.
+2. You paste the key and press "Join". The page sends `{"do":"join","key":"mesh.example.org/AQ...","name":"desk"}`. You may paste more than the key: the whole command `meshnet join ...`, a line with quotes around it, a mail that has broken it in two. The page takes the key out. If there is none in it, or two, it says so and sends nothing.
 3. The service looks at the key. If its end is missing, the answer is `bad_key`, and the window says "This is not a complete key". Otherwise it writes the key down and answers at once.
 4. A second later the page asks again. The service is `waiting`: this space wants an approval. The window shows the **fingerprint** in large digits. You read it to the admin, who sees the same on their page and approves.
 5. The next answer says `connected`. The window shows your address and the other devices. You have pressed one button.
 
 ### Why does the window never hang?
 
-A window freezes when the program waits for something in the same place where it draws. Here the question goes to a second thread. The page asks "how are things?", and goes on drawing. If the service needs nine seconds, the buttons still work, and after a while the window says "The service does not answer".
+A window freezes when the program waits for something in the same place where it draws. Here the question goes to a second thread. The page asks "how are things?", and goes on drawing. If the service needs nine seconds, the window still moves, and after a while it says "The service does not answer".
 
 While nobody can see the window, because it is minimized, it asks nothing at all.
+
+### Can you trust the green dot?
+
+"Connected" is a claim about now. So the window remembers when the service last answered. **After four seconds without a good answer the claim is gone**, whatever went wrong, and the window says what it knows instead. If you minimize it today and open it again tomorrow, it does not begin with yesterday's list. And if the window itself has a mistake, it says "This window has a problem" and goes on asking, rather than showing an old state for ever.
 
 ### What if the service does not run?
 
@@ -53,7 +57,9 @@ Then the window tries for 15 seconds before it says that something is wrong. If 
 
 ### Two spaces
 
-You join a second space while the first one is in use. The service keeps the old one until the new one has let you in, and the window shows both: "Connected" above, "Next: ..." below. Whoever does this over remote desktop does not lose the connection because an admin is asleep. One click goes back, now or in a month.
+You join a second space while the first one is in use. The service keeps the old one until the new one has let you in, and the window shows both: "Connected" above, "Next: ..." below. Whoever does this over remote desktop does not lose the connection because an admin is asleep. You can switch back in the same way, now or in a month.
+
+But some clicks do cut you off, if you work on this computer from elsewhere through MeshNet: "Pause" at once, "Switch to it" as soon as the other space lets you in. Each asks one question first and says that. After a pause, only somebody who sits at the computer can resume.
 
 ### What if a device has an evil name?
 
@@ -64,6 +70,8 @@ Names come from other people. Somebody calls their laptop `<img src=x onerror=..
 3. **The web view may run nothing but our own files.** It has a list of what is allowed, and there is no network on it. On Windows it also refuses to turn any text into HTML.
 
 The page cannot open another page, a second window, a download or an address on the internet.
+
+**The web view itself is another matter.** On Windows it is a part of Microsoft's browser, and at its start it talked to servers of Microsoft, Google and Cloudflare, without any page having asked for that. We tell it that no name on the internet has an address, and then it stays quiet. Microsoft does not promise that this remains possible. If it ends, those connections come back; what you type here is not in them. On macOS we have seen none.
 
 ### What does an installer do?
 
@@ -88,27 +96,32 @@ The old one goes only after the new one has answered. The keys of this computer 
 | Where the words are | In the page, in both languages. The service sends kinds such as `bad_key` | Sentences from the service: they would be in one language |
 | How the page is built | Files that the web view takes as they are, inside the program | A framework with a build step |
 | Drawing it each second | The page changes only what is different, and buttons stay the same ones | Drawing everything anew: a click between two drawings is lost, and half a key too |
-| Removing a space | A question, whose easy answer is "Cancel" | A button that does it at once |
+| Removing a space, a pause, switching | A question, whose easy answer is "Cancel" | A button that does it at once |
+| How long an answer counts | Four seconds | Until the next one: a service that hangs would stay green |
 
 [Decision 0015](../../records/decisions/0015-service-and-app.md) has the reasons for the large ones.
+
+### The trap from the admin's page, once more
+
+We had [written it down](11-admin-page.md#a-trap-we-fell-into) and fell into it again. "Remove" opened a question, and at some window sizes its red button appeared **right under the mouse**. Whoever clicks twice, out of habit, removed the space without having read a word. A tester found it. Now every button, also those of a question, does nothing for a second after something has moved, and the second click of a double click never counts.
 
 **The program is called `meshnet-app`, not `MeshNet`.** For Windows and macOS, `MeshNet` and `meshnet` are the same name in one folder. One would have overwritten the other. People see "MeshNet" everywhere: in the start menu, the title and the task manager.
 
 ## 4. Try it yourself
 
-**The window with a service that is only played.** It goes through every state, on Windows or macOS. No window appears on your screen. It needs one to two minutes:
+**The window with a service that is only played.** It goes through every state, on Windows or macOS. No window appears on your screen. It needs less than a minute, with six windows side by side:
 
 ```sh
 MESHNET_PICTURES="$PWD/target/pictures" cargo test -p meshnet-desktop --test window
 ```
 
-On Windows, use `bash`. You should see nine lines that begin with `ok`:
+On Windows, use `bash`. You should see twelve lines that begin with `ok`, in any order:
 
 ```text
-ok  joining, 10.0 s
+ok  joining, 9.1 s
 ...
-    the window answered within 2 ms
-ok  a service that is slow or gone, 24.7 s
+    "Connected" ends after 4.3 s
+ok  a service that is slow or gone, 30.5 s
 ```
 
 On Windows, `target/pictures` then has a picture of each state in both languages. With `MESHNET_DARK=1` they are dark. macOS gives pictures only to programs that may record the screen.
@@ -140,9 +153,15 @@ The window asks for a key. Take one from a [server on your own computer](12-spac
 | Claim | How it was tested |
 |---|---|
 | Every phase in both languages, with what it means and the right buttons | Test in the real web view of Windows 11 and macOS 26.2, with a played service. On Windows we also looked at a picture of each |
-| A key pasted into the window connects this computer, a second space waits beside the first, one click cancels or switches, pause, a removal by the admin, leaving | Test with the real app, service, server and relay on one Windows computer, in probe mode |
+| A key pasted into the window connects this computer, a second space waits beside the first, cancelling, switching, a pause, a removal by the admin, leaving | Test with the real app, service, server and relay on one Windows computer, in probe mode |
 | The window finds the service when it starts later, and gets over a restart of it | The same tests |
 | The window answers within 10 ms while the service needs 9 seconds | Test, on both systems |
+| "Connected" ends less than five seconds after the last good answer, also if the failures change, and an old state is not shown after the window was minimized | Test, on both systems |
+| Every phase is shown also without a space, as when `spaces.json` is damaged. After a mistake in the page itself the window says so, and recovers | Test, on both systems |
+| A double click removes nothing | Test, on both systems, and with a program that moves the mouse at eleven window sizes on Windows |
+| The key is found in twelve kinds of pasted text | Test, on both systems |
+| The web view connects to nobody on the internet | Looked at twice in the test with the real app, on Windows |
+| A window that waits for days costs little | On Windows 1.8 % of one processor core, measured over 25 seconds. With a dot that moved it was 13 to 17 % |
 | It asks about once a second, and not at all while minimized | Test, on both systems |
 | Names and explanations from an attacker run nothing, and the page reaches no other page, window or network | Test, on both systems. A name as HTML becomes text; scripts that the test adds itself are refused |
 | Half a key stays in its field while the window looks again, and a wrong one can be repaired | Test, on both systems |
@@ -173,7 +192,7 @@ The window asks for a key. Take one from a [server on your own computer](12-spac
 
 - **The installers on Windows 10 and 11**, and opened with a double click: their pages, the warnings, and the window that opens at the end.
 - The password dialog of the app on macOS, after somebody has typed the password.
-- **The "Copy" buttons.** A test would overwrite what you have copied yourself, so nobody has pressed them yet.
+- **What the "Copy" buttons put on the clipboard.** The test sees that the right text is taken, but stops there, because it would overwrite what you have copied yourself.
 - Other versions of Windows and macOS than those above.
 - Screen readers.
 
@@ -181,12 +200,12 @@ The window asks for a key. Take one from a [server on your own computer](12-spac
 
 In reading order:
 
-1. [`app.js`](../../apps/desktop/page/app.js): the page. **Start with `stateScreen` and `explanation`**: they say what each phase looks like. Then `update`, which keeps buttons where they are.
+1. [`app.js`](../../apps/desktop/page/app.js): the page. **Start with `stateScreen` and `explanation`**: they say what each phase looks like. Then `screen`, which decides whether that is still true, and `update`, which keeps buttons where they are. [`key.js`](../../apps/desktop/page/key.js) finds the key in what people paste.
 2. [`words.js`](../../apps/desktop/page/words.js): every text in both languages.
 3. [`page.rs`](../../apps/desktop/src/page.rs): everything the page can load and ask for. It fits on one screen.
 4. [`window.rs`](../../apps/desktop/src/window.rs): the window around it, and what it forbids.
 5. [`windows.rs`](../../apps/desktop/src/windows.rs) and [`macos.rs`](../../apps/desktop/src/macos.rs): starting the service on each system.
-6. [`states.rs`](../../apps/desktop/tests/window/states.rs) of the tests: read `attacker`.
+6. [`states.rs`](../../apps/desktop/tests/window/states.rs) of the tests: read `hasty` and `attacker`.
 7. [`meshnet.iss`](../../packaging/windows/meshnet.iss) and [`postinstall`](../../packaging/macos/scripts/postinstall): the installers, with their way back.
 
 ## 7. Words to know

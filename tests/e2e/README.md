@@ -23,7 +23,7 @@ Each takes about a minute. They can run at the same time.
 
 # The app with the real service
 
-`desktop-app.mjs` does the same with the [window](../../docs/features/14-desktop-app.md): it joins one space with its key, a second one that has to approve, pauses, and leaves. Only on Windows, and the window stays off every screen.
+`desktop-app.mjs` does the same with the [window](../../docs/features/14-desktop-app.md): it joins one space with its key, a second one that has to approve, pauses, clicks twice where people should not, and leaves. It also looks whether the web view talks to anybody on the internet. Only on Windows. The window appears for a moment at the start, and then stays off every screen.
 
 ```sh
 cargo build -p meshnet-agent -p meshnet-cli -p meshnet-control -p meshnet-relay -p meshnet-desktop

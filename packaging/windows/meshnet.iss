@@ -2,6 +2,7 @@
 ; compiles this:
 ;   Programs  folder with meshnet-agent.exe, meshnet.exe and meshnet-app.exe
 ;   Wintun    wintun.dll for x64
+;   Licenses  a file with those of the libraries in the programs
 ;   Version   such as 0.2.0
 ;   Trial     only for test.ps1: a folder where everything goes instead, without the rights of
 ;             an administrator and without touching the real settings
@@ -75,6 +76,7 @@ Source: "{#Programs}\meshnet-app.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Wintun}"; DestDir: "{app}"; DestName: "wintun.dll"; Flags: ignoreversion
 Source: "wintun-license.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "license.txt"; Flags: ignoreversion
+Source: "{#Licenses}"; DestDir: "{app}"; DestName: "third-party-licenses.txt"; Flags: ignoreversion
 
 [Dirs]
 ; Version 0.1.0 made this folder with a script. The uninstaller would leave it there, empty.

@@ -97,7 +97,8 @@ relay = { address = "127.0.0.1:19080", name = "r", ${tls} }
   const page = await until("the page", async () => browser.contexts()[0].pages()[0]);
   const problems = [];
   page.on("pageerror", (error) => problems.push(String(error)));
-  page.on("console", (message) => message.type() === "error" && problems.push(message.text()));
+  page.on("console", (message) =>
+    message.type() === "error" && problems.push(`${message.text()} ${message.location().url}`));
   let number = 0;
   const shot = async (name) => {
     if (!shots) return;
@@ -108,15 +109,32 @@ relay = { address = "127.0.0.1:19080", name = "r", ${tls} }
   const shows = (text, seconds = 40) => page.getByText(text).first().waitFor({ timeout: seconds * 1000 });
   // The page ignores buttons for a moment after something has moved.
   const press = async (name) => {
-    await page.waitForTimeout(700);
+    await page.locator("body:not(.settling)").waitFor();
     await page.getByRole("button", { name, exact: true }).last().click();
   };
+  // Where the button opens a question, whose answer has the same name.
+  const pressAndConfirm = async (name) => {
+    await press(name);
+    await page.locator("dialog[open]").waitFor();
+    await press(name);
+  };
+  // Not the page, but the web view itself likes to talk to its makers.
+  const reached = () =>
+    spawnSync("powershell.exe", ["-NoProfile", "-Command", `
+      $all = Get-CimInstance Win32_Process | Select-Object ProcessId, ParentProcessId
+      $tree = @([uint32]${app.pid})
+      do { $more = $all | Where-Object { $tree -contains $_.ParentProcessId -and $tree -notcontains $_.ProcessId }
+           if ($more) { $tree += $more.ProcessId } } while ($more)
+      (Get-NetTCPConnection -ErrorAction SilentlyContinue | Where-Object {
+        $tree -contains $_.OwningProcess -and $_.RemotePort -ne 0 -and $_.RemoteAddress -notin '127.0.0.1', '::1'
+      }).RemoteAddress`], { encoding: "utf8" }).stdout.trim();
   await page.getByRole("button", { name: /English|中文/ }).waitFor();
   if (await page.getByRole("button", { name: "English" }).count()) await press("English");
   await shows("Starting MeshNet");
 
   service("desk");
   await shows("Join a space");
+  assert.equal(reached(), "");
   console.log("ok  the window finds the service as soon as it runs");
 
   // ---------------------------------------------------------------- the key is enough
@@ -150,7 +168,7 @@ relay = { address = "127.0.0.1:19080", name = "r", ${tls} }
   await press("Cancel");
   await page.locator("#joining").waitFor({ state: "detached" });
   assert.equal(await page.locator("#spaces li").count(), 2, "it is remembered");
-  await press("Switch to it");
+  await pressAndConfirm("Switch to it");
   await shows("Next: ");
   await admin("POST", `/home/devices/${waiting.id}/approve`, { fingerprint: waiting.fingerprint });
   await page.locator("#state dd", { hasText: "home" }).waitFor();
@@ -158,9 +176,9 @@ relay = { address = "127.0.0.1:19080", name = "r", ${tls} }
   console.log("ok  the old space stays until the new one lets this computer in");
 
   // ---------------------------------------------------------------- back, a pause, and out
-  await press("Switch to it");
+  await pressAndConfirm("Switch to it");
   await page.locator("#state dd", { hasText: "lab" }).waitFor();
-  await press("Pause");
+  await pressAndConfirm("Pause");
   await shows("Paused");
   await shot("paused");
   assert.equal(JSON.parse(meshnet("desk", "spaces", "--json").stdout).phase, "paused");
@@ -171,14 +189,25 @@ relay = { address = "127.0.0.1:19080", name = "r", ${tls} }
   await shows("The admin has not let this computer in");
   await shot("removed");
   console.log("ok  a pause, and a removal by the admin");
+  // With a real mouse, at every place where the question can open.
+  const twice = page.getByRole("button", { name: "Remove", exact: true }).last();
+  for (let height = 400; height <= 900; height += 50) {
+    await page.setViewportSize({ width: 440, height });
+    await page.locator("body:not(.settling)").waitFor();
+    await twice.dblclick();
+    assert.equal(await page.locator("dialog[open]").count(), 1, `gone by a double click at ${height}`);
+    await press("Cancel");
+  }
+  assert.equal(await page.locator("#spaces li").count(), 2);
+  console.log("ok  a double click removes nothing");
   for (const left of [1, 0]) {
-    await press("Remove");
-    await page.locator("dialog").getByRole("button", { name: "Remove" }).click();
+    await pressAndConfirm("Remove");
     await until("it is gone", async () => (await page.locator("#spaces li").count()) === left);
   }
   await shows("Join a space");
   assert.deepEqual(JSON.parse(meshnet("desk", "spaces", "--json").stdout).spaces, []);
   assert.deepEqual(problems, []);
+  assert.equal(reached(), "");
   // Closing the window leaves the service alone.
   spawnSync("powershell.exe", ["-NoProfile", "-Command", `[void](Get-Process -Id ${app.pid}).CloseMainWindow()`]);
   await until("the window is closed", async () => app.exitCode === 0);

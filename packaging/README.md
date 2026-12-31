@@ -39,6 +39,8 @@ What each part of a computer gets:
 | Log, for administrators | `C:\ProgramData\MeshNet\agent.log` | `/Library/Logs/MeshNet/agent.log` |
 | What the installer said | `%TEMP%\Setup Log*.txt` if started with `/LOG` | `/var/log/install.log`, lines with `MeshNet` |
 
+**The licences of the libraries** that are built into our programs stand in `third-party-licenses.txt` beside them. [`licenses.py`](licenses.py) writes it, from the sources that cargo has already downloaded. If a new library comes without its licence, the script stops and says so. Put the text into [`licenses/`](licenses/) then. The package for Linux does not have that file yet.
+
 `ChineseSimplified.isl` is the translation of Inno Setup by Zhenghan Yang, unchanged from its [repository](https://github.com/jrsoftware/issrc/tree/is-6_7_3/Files/Languages/Unofficial). `wintun-license.txt` is the licence that comes with `wintun.dll`. It allows passing the file on beside a program that uses it only as intended.
 
 ---
@@ -62,7 +64,7 @@ What each part of a computer gets:
 |---|---|
 | 看能不能访问某台设备 | “其他设备”里有在线状态、连接方式和快慢 |
 | 复制虚拟地址 | 地址旁边的“复制” |
-| 暂停 | “暂停”。电脑重启后会自动恢复连接 |
+| 暂停 | “暂停”。电脑重启后会自动恢复连接。**正通过 MeshNet 远程操作这台电脑时不要点**，连接会断，只有坐在电脑前的人能恢复 |
 | 换一个空间 | “加入另一个空间”。新空间批准之前，原来的继续使用 |
 | 回到以前的空间 | 空间列表里的“切换” |
 | 退出空间 | 空间列表里的“移除”。管理员那边还会显示这台设备，直到对方移除它 |
@@ -87,8 +89,9 @@ sudo installer -pkg MeshNet.pkg -target /
 |---|---|
 | “MeshNet 没有安装完整” | 后台服务没有装上。重新运行安装程序 |
 | 安装时提示 `other users could have changed what is in C:\ProgramData\MeshNet` | 除管理员以外还有人能修改这个文件夹。不要删除它，里面有这台电脑的密钥。按提示里的命令查看并恢复权限，再安装一次 |
-| “后台服务没有运行” | 点“启动”。macOS 会要求管理员密码。如果在“登录项与扩展”里关闭过 MeshNet，先在那里打开 |
-| “密钥不完整或有误” | 重新复制，从第一个字符到最后一个 |
+| “后台服务没有运行” | 正在升级时会自己恢复，否则点“启动”。macOS 会要求管理员密码。如果在“登录项与扩展”里关闭过 MeshNet，先在那里打开 |
+| “密钥不完整或有误”“没有完整的密钥” | 重新复制，从第一个字符到最后一个。连同整行命令一起粘贴也可以 |
+| “MeshNet 无法使用保存在这台电脑上的文件” | 保存的空间列表或密钥损坏。卸载时选择同时删除密钥和空间，重新安装后再加入 |
 | “管理员没有允许这台电脑加入” | 请管理员核对指纹后重新批准，窗口会自动更新 |
 | “与服务器失去联系” | 服务器太久没有响应，访问期限已过。能上网的话请告诉管理员 |
 | “这台电脑上有问题，无法连接” | 多半是其他 VPN，或所在网络用了相同的地址。窗口里有具体说明 |

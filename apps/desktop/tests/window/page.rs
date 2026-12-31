@@ -49,6 +49,18 @@ impl Page {
         }
     }
 
+    /// On macOS, all windows of this test share what they remember.
+    pub fn speak(&self, language: &str) {
+        let button = if language == "en" {
+            "English"
+        } else {
+            "中文"
+        };
+        if self.evaluate("document.getElementById('language').textContent") == button {
+            self.press(button);
+        }
+    }
+
     /// As if the program were opened again.
     pub fn reload(&self) {
         self.evaluate("void (window.old = true, location.reload())");
@@ -105,8 +117,20 @@ impl Page {
         }
     }
 
-    /// The same as a click on the last button with this text.
+    /// Buttons do nothing for a moment after something has moved.
+    pub fn settles(&self) {
+        while self.evaluate("document.body.classList.contains('settling')") == true {
+            sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The same as a click on the last button with this text, by somebody who looks first.
     pub fn press(&self, label: &str) {
+        self.settles();
+        self.press_at_once(label);
+    }
+
+    pub fn press_at_once(&self, label: &str) {
         let label = serde_json::to_string(label).unwrap();
         let pressed = self.evaluate(&format!(
             "(() => {{ const found = [...document.querySelectorAll('button')]

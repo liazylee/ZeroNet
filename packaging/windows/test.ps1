@@ -38,8 +38,8 @@ class Agent$($version.Replace('.', '')) {
 }
 "@
     Copy-Item -LiteralPath $App "$programs\meshnet-app.exe"
-    foreach ($name in 'meshnet.exe', 'wintun.dll') { Set-Content -LiteralPath "$programs\$name" "$name $version" }
-    & $compiler /Qp "/DTrial=$trial" "/DPrograms=$programs" "/DWintun=$programs\wintun.dll" "/DVersion=$version" `
+    foreach ($name in 'meshnet.exe', 'wintun.dll', 'licenses.txt') { Set-Content -LiteralPath "$programs\$name" "$name $version" }
+    & $compiler /Qp "/DTrial=$trial" "/DPrograms=$programs" "/DWintun=$programs\wintun.dll" "/DVersion=$version" "/DLicenses=$programs\licenses.txt" `
         "/O$trial" "/FSetup-$version" "$PSScriptRoot\meshnet.iss" | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'The installer could not be made.' }
 }
@@ -78,7 +78,7 @@ try {
     Assert-Same 'the steps' (Get-Steps) 'stop, install'
     Assert-Same 'PATH' (Get-Path) "$path$home_"
     Assert-Same 'the kind of PATH' (Get-Item $settings).GetValueKind('Path') 'ExpandString'
-    $files = 'license.txt meshnet-agent.exe meshnet-app.exe meshnet.exe unins000.dat unins000.exe wintun-license.txt wintun.dll'
+    $files = 'license.txt meshnet-agent.exe meshnet-app.exe meshnet.exe third-party-licenses.txt unins000.dat unins000.exe wintun-license.txt wintun.dll'
     Assert-Same 'what is there' ((Get-ChildItem $home_).Name -join ' ') $files
     Assert-Same 'the menu' ((Get-ChildItem "$trial\menu").Name) 'MeshNet.lnk'
 

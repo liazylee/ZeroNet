@@ -26,6 +26,7 @@ rm -f '/Library/Application Support/MeshNet/meshnet' \
     '/Library/Application Support/MeshNet/meshnet.old' \
     '/Library/Application Support/MeshNet/meshnet-agent.old' \
     '/Library/Application Support/MeshNet/common.sh' \
+    '/Library/Application Support/MeshNet/third-party-licenses.txt' \
     '/Library/Application Support/MeshNet/uninstall.sh'
 for part in net.meshnet.pkg net.meshnet.app.pkg; do
     pkgutil --forget "$part" >/dev/null 2>&1 || true
