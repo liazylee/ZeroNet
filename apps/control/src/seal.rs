@@ -48,6 +48,18 @@ pub fn proof(token_hash: &[u8; 32], nonce: Nonce, status: u16, body: &[u8]) -> S
     hex(&code(token_hash, &answer).finalize().into_bytes())
 }
 
+/// Covers a secret in an answer, because whoever is in between can read along. Each byte is
+/// combined with one of a stream that only somebody who knows the token can calculate. A nonce is
+/// accepted once, so no stream is ever used for two texts.
+pub fn hide(token_hash: &[u8; 32], nonce: Nonce, secret: &str) -> String {
+    let stream = (0u32..).flat_map(|number| {
+        let block = format!("MeshNet hidden answer v1\n{nonce}\n{number}");
+        code(token_hash, &block).finalize().into_bytes()
+    });
+    let hidden: Vec<_> = secret.bytes().zip(stream).map(|(a, b)| a ^ b).collect();
+    hex(&hidden)
+}
+
 fn parse(header: &str) -> Option<(u64, Nonce, [u8; 32])> {
     let mut parts = header.strip_prefix(SCHEME)?.split('.');
     let (time, nonce) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
@@ -148,6 +160,37 @@ mod tests {
         assert!(!sign(&KEY, 200, nonce, ASKED).contains(&right));
     }
 
+    /// Of any length, also longer than one block, and different for each request.
+    #[test]
+    fn what_is_hidden_comes_back_with_the_same_key_and_nonce_only() {
+        let nonce = Nonce::random();
+        let read = |key: &[u8; 32], nonce, hidden: &str| {
+            let bytes = (0..hidden.len())
+                .step_by(2)
+                .map(|place| u8::from_str_radix(&hidden[place..place + 2], 16).unwrap());
+            // Covering twice is uncovering, so we cover what is ASCII only by chance.
+            let text: String = bytes.map(char::from).collect();
+            let stream = hide(key, nonce, &"\0".repeat(hidden.len() / 2));
+            let stream = (0..stream.len())
+                .step_by(2)
+                .map(|place| u8::from_str_radix(&stream[place..place + 2], 16).unwrap());
+            let plain = text.chars().zip(stream).map(|(a, b)| a as u8 ^ b);
+            plain.collect::<Vec<u8>>()
+        };
+        for length in [0, 1, 31, 32, 33, 64, 200] {
+            let secret = "k".repeat(length);
+            let hidden = hide(&KEY, nonce, &secret);
+            assert_eq!(hidden.len(), 2 * length);
+            assert_eq!(read(&KEY, nonce, &hidden), secret.as_bytes());
+            if length > 30 {
+                assert_ne!(read(&[8; 32], nonce, &hidden), secret.as_bytes());
+                assert_ne!(read(&KEY, Nonce::random(), &hidden), secret.as_bytes());
+                // Two equal parts of it do not look alike.
+                assert!(length < 64 || hidden[..64] != hidden[64..128]);
+            }
+        }
+    }
+
     /// The page calculates these in JavaScript, and others may write their own program. Made
     /// with Python's `hmac`, see the contract.
     #[test]
@@ -163,5 +206,11 @@ mod tests {
             proof(&hash, nonce, 200, b"{}"),
             "f9562cc9089d4a04d6eac8c0fdd507ab55da401830b6c0abf0d286eb4dada5e9"
         );
+        // The key of a space in the other contract, longer than two blocks.
+        let key = "mesh.example.org/AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAgICAgICAgICAgICAgICAquv2cs";
+        let hidden = "f8d02a2c0812f9689432f274c446aaf9d248b4b860c5ca074d737e0c0fe3b316\
+                      9adb98adf6996e86e25301e5bc476263de03a0dc2a19617967219e9edc47506b\
+                      58c0bb291e92d2503adf4a688e66879202f551eb56c7826d";
+        assert_eq!(hide(&hash, nonce, key), hidden);
     }
 }

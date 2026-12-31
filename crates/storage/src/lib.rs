@@ -9,6 +9,7 @@
 //!
 //! The time is always an argument, so that tests can let a day pass.
 
+mod access;
 mod audit;
 mod devices;
 mod published;
@@ -27,7 +28,7 @@ use std::{
 };
 
 use meshnet_control_domain::{
-    DeviceId, DeviceName, DeviceState, Generation, Identity, Position, Prefix,
+    DeviceId, DeviceName, DeviceState, Generation, Identity, JoinSecret, Position, Prefix,
 };
 use meshnet_ipam::{Exhausted, Pool, PoolTooSmall};
 use rusqlite::{
@@ -36,8 +37,9 @@ use rusqlite::{
 };
 use thiserror::Error;
 
+pub use access::{Access, Admission, InvalidAdmission, InvalidMembersMay, MembersMay};
 pub use audit::AuditEntry;
-pub use devices::{Device, MAX_PENDING};
+pub use devices::{Device, MAX_PENDING, MOST_BY_KEY};
 pub use published::Published;
 pub use rules::Rule;
 pub use settings::{LEASES, Settings};
@@ -46,12 +48,13 @@ pub struct Store {
     db: Connection,
 }
 
-/// What a new network starts with. It gets the default [`Settings`].
+/// What a new network starts with. It gets the default [`Settings`], and a secret for its key.
 pub struct NewNetwork<'a> {
     pub name: &'a DeviceName,
     pub prefix: Prefix,
     pub server_key: &'a Identity,
     pub admin_token_hash: [u8; 32],
+    pub access: Access,
 }
 
 /// The network as a whole.
@@ -61,6 +64,7 @@ pub struct Overview {
     pub prefix: Prefix,
     pub position: Position,
     pub settings: Settings,
+    pub access: Access,
     /// How many devices are in each state, in the order of [`DeviceState::ALL`].
     pub devices: [(DeviceState, u64); 4],
     pub rules: u64,
@@ -68,6 +72,13 @@ pub struct Overview {
     pub published: u64,
     /// Addresses that were given back and cannot be given out yet.
     pub resting_addresses: u64,
+}
+
+impl Overview {
+    pub fn members(&self) -> u64 {
+        let approved = |(state, _): &&(DeviceState, u64)| *state == DeviceState::Approved;
+        self.devices.iter().find(approved).map_or(0, |(_, n)| *n)
+    }
 }
 
 #[derive(Debug, Error)]
@@ -232,8 +243,9 @@ impl Store {
             let defaults = Settings::default();
             tx.execute(
                 "INSERT INTO network (id, name, prefix, server_secret, admin_token_hash, version,
-                                      generation, lease_seconds, older_leases_end)
-                 VALUES (1, ?1, ?2, ?3, ?4, 1, ?5, ?6, 0)",
+                                      generation, lease_seconds, older_leases_end, join_secret,
+                                      admission, members_may)
+                 VALUES (1, ?1, ?2, ?3, ?4, 1, ?5, ?6, 0, ?7, ?8, ?9)",
                 params![
                     new.name.as_str(),
                     new.prefix.to_string(),
@@ -241,12 +253,20 @@ impl Store {
                     new.admin_token_hash,
                     Generation::random().to_string(),
                     defaults.lease_seconds,
+                    JoinSecret::generate().expose(),
+                    new.access.admission.name(),
+                    new.access.members_may.to_string(),
                 ],
             )?;
             let change = Change {
                 actor: Actor::Console,
                 action: "network created",
-                detail: format!("{} with {}", new.name, new.prefix),
+                detail: format!(
+                    "{} with {}, {}",
+                    new.name,
+                    new.prefix,
+                    access::describe(new.access)
+                ),
                 for_devices: false,
             };
             audit::write(tx, &change, now)
@@ -289,11 +309,38 @@ impl Store {
         })
     }
 
+    /// Moves a database that nobody is using, with what SQLite may have left beside it. `to` must
+    /// not exist.
+    pub fn set_aside(file: &Path, to: &Path) -> io::Result<()> {
+        let beside = |file: &Path| {
+            let mut name = file.as_os_str().to_owned();
+            name.push("-wal");
+            name
+        };
+        // In this order. If we are interrupted in between, the network is gone, and only its
+        // copy lacks the last changes. The other way round it would be back without them.
+        fs::rename(file, to)?;
+        if let Err(error) = fs::rename(beside(file), beside(to))
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            fs::rename(to, file)?;
+            return Err(error);
+        }
+        // As in `create`: the names are on the disk only when the folders are.
+        #[cfg(unix)]
+        for folder in [file, to].into_iter().filter_map(Path::parent) {
+            fs::File::open(folder)?.sync_all()?;
+        }
+        Ok(())
+    }
+
     /// Opens an existing database, and brings it to the form that this program expects. So
     /// nobody else may be using it: a running server would no longer understand it.
     pub fn open(file: &Path) -> Result<Self, Error> {
         let mut store = Self::connect(file)?;
-        schema::migrate(&mut store.db, schema::MIGRATIONS, |_| Ok(()))?;
+        schema::migrate(&mut store.db, schema::MIGRATIONS, |tx| {
+            Ok(access::complete(tx)?)
+        })?;
         Ok(store)
     }
 
@@ -345,6 +392,7 @@ impl Store {
                 version: self.version()?,
             },
             settings: settings::read(&self.db)?,
+            access: access::read(&self.db)?,
             devices,
             rules: self
                 .db
@@ -378,8 +426,9 @@ impl Store {
     /// To be called after a backup was put back. Devices refuse a version lower than the
     /// one they have, until the generation says that this is meant.
     ///
-    /// The admin token must change too. The one in the backup may have been replaced since,
-    /// perhaps because somebody had stolen it, and nothing here would tell.
+    /// The admin token must change too, and so does the space's key. The ones in the backup may
+    /// have been replaced since, perhaps because somebody had stolen them, and nothing here would
+    /// tell.
     pub fn declare_restored(
         &mut self,
         admin_token_hash: [u8; 32],
@@ -391,10 +440,11 @@ impl Store {
                 "UPDATE network SET generation = ?1, admin_token_hash = ?2",
                 params![generation.to_string(), admin_token_hash],
             )?;
+            access::set_secret(tx, JoinSecret::generate())?;
             let change = Change {
                 actor: Actor::Console,
                 action: "backup restored",
-                detail: format!("new generation {generation}, new admin token"),
+                detail: format!("new generation {generation}, new admin token, new key"),
                 for_devices: true,
             };
             Ok(((), Some(change)))
@@ -464,10 +514,10 @@ fn look_for_damage(db: &Connection) -> Result<(), Error> {
         )));
     }
     // A short `-wal` can bring the whole log and leave other tables behind.
-    let in_log = |plus: &str, minus: &str| -> rusqlite::Result<i64> {
+    let in_log = |plus: [&str; 2], minus: &str| -> rusqlite::Result<i64> {
         db.query_row(
-            "SELECT sum((action = ?1) - (action = ?2)) FROM audit",
-            [plus, minus],
+            "SELECT sum((action IN (?1, ?2)) - (action = ?3)) FROM audit",
+            [plus[0], plus[1], minus],
             |row| row.get(0),
         )
     };
@@ -483,7 +533,7 @@ fn look_for_damage(db: &Connection) -> Result<(), Error> {
     compare(
         "members",
         count("SELECT count(*) FROM device WHERE state = 'approved'")?,
-        in_log("device approved", "device removed")?,
+        in_log(["device approved", devices::ENTERED], "device removed")?,
     )?;
     // A backup of an older version has no such table yet, and no such entries.
     let has_networks = db.table_exists(None, "published")?;
@@ -494,7 +544,7 @@ fn look_for_damage(db: &Connection) -> Result<(), Error> {
     compare(
         "published networks",
         published,
-        in_log("network published", "network withdrawn")?,
+        in_log(["network published"; 2], "network withdrawn")?,
     )
 }
 

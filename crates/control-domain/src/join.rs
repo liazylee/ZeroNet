@@ -87,7 +87,8 @@ impl FromStr for Join {
     }
 }
 
-pub(crate) fn is_host_and_port(text: &str) -> bool {
+/// `mesh.example.org:443`, or an address in place of the name.
+pub fn is_host_and_port(text: &str) -> bool {
     if let Ok(address) = text.parse::<SocketAddr>() {
         return address.port() != 0 && !address.ip().is_unspecified();
     }

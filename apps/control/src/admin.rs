@@ -8,7 +8,7 @@ use std::{
 };
 
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::to_bytes,
     extract::{Request, State},
     http::{StatusCode, header::AUTHORIZATION},
@@ -17,10 +17,10 @@ use axum::{
     routing::{delete, get, patch, post},
 };
 use meshnet_control_domain::{
-    Destination, DeviceId, DeviceState, PeerId, Prefix, Proof, request::Asked, snapshot::Relay,
-    text,
+    Destination, DeviceId, DeviceState, JoinSecret, Nonce, PeerId, Prefix, Proof, request,
+    snapshot::Relay, text,
 };
-use meshnet_storage::{AuditEntry, Device, Published, Rule};
+use meshnet_storage::{Access, Admission, AuditEntry, Device, MembersMay, Published, Rule};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -87,6 +87,14 @@ fn routes() -> Router<Shared> {
         .route("/audit", get(audit));
     Router::new()
         .route("/v1/admin/networks", get(networks).post(add_network))
+        .route(
+            "/v1/admin/networks/{network}",
+            patch(set_access).delete(delete_network),
+        )
+        .route(
+            "/v1/admin/networks/{network}/key",
+            get(show_key).post(replace_key),
+        )
         .nest("/v1/admin/networks/{network}", of_a_network.clone())
         // Without a name: the first one.
         .nest("/v1/admin", of_a_network)
@@ -106,23 +114,36 @@ fn not_admin(how: &str) -> Failure {
     Failure::new(StatusCode::UNAUTHORIZED, "not_admin", how)
 }
 
+/// How the admin has asked, and so how a secret can be told. Whoever checks that puts this into
+/// the request. A page that needs it fails without it, and never says a secret by default.
+#[derive(Clone, Copy)]
+enum Asked {
+    /// Through TLS that ends here.
+    WithToken,
+    /// Perhaps through somebody who reads along.
+    Signed { token_hash: [u8; 32], nonce: Nonce },
+}
+
 async fn only_token(
     State(server): State<Shared>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Result<Response, Failure> {
-    let presented = authorization(&request)
-        .and_then(|header| header.strip_prefix("Bearer "))
-        .map(hash);
-    let expected = token_hash(&server).await?;
+    let refusal = || not_admin("send the admin token as: authorization: Bearer meshnet-admin-...");
+    // A stranger who does not even try costs us no look into the database.
+    let presented = authorization(&request).and_then(|header| header.strip_prefix("Bearer "));
+    let presented = presented.map(hash).ok_or_else(refusal)?;
     // An ordinary comparison is good enough. How long it takes says something about a hash,
     // and from a hash nobody gets back to the token.
-    if presented != Some(expected) {
-        return Err(not_admin(
-            "send the admin token as: authorization: Bearer meshnet-admin-...",
-        ));
+    if presented != token_hash(&server).await? {
+        return Err(refusal());
     }
+    request.extensions_mut().insert(Asked::WithToken);
     Ok(next.run(request).await)
+}
+
+fn not_signed() -> Failure {
+    not_admin("this page wants signed requests, and never the token itself. See the contract")
 }
 
 /// Checks the code of the request, and gives the answer one too, also if it is a refusal.
@@ -131,12 +152,11 @@ async fn only_signed(
     request: Request,
     next: Next,
 ) -> Result<Response, Failure> {
-    let hash = token_hash(&server).await?;
     let header = authorization(&request).unwrap_or_default().to_owned();
+    // As in `only_token`. The answer has no code, because there is no nonce to make it for.
+    let nonce = seal::nonce(&header).ok_or_else(not_signed)?;
+    let hash = token_hash(&server).await?;
     let answer = open_sealed(&server, &hash, &header, request, next).await;
-    let Some(nonce) = seal::nonce(&header) else {
-        return Ok(answer.into_response());
-    };
     let (mut parts, body) = answer.into_response().into_parts();
     let body = to_bytes(body, usize::MAX)
         .await
@@ -154,16 +174,14 @@ async fn open_sealed(
     request: Request,
     next: Next,
 ) -> Result<Response, Failure> {
-    let (parts, body) = request.into_parts();
+    let (mut parts, body) = request.into_parts();
     let body = read_body(Request::from_parts(parts.clone(), body), server).await?;
-    let asked = Asked {
+    let asked = request::Asked {
         method: parts.method.as_str(),
         target: parts.uri.path_and_query().map_or("/", |all| all.as_str()),
         body: &body,
     };
-    let (time, nonce) = seal::verify(hash, header, asked).ok_or_else(|| {
-        not_admin("this page wants signed requests, and never the token itself. See the contract")
-    })?;
+    let (time, nonce) = seal::verify(hash, header, asked).ok_or_else(not_signed)?;
     let proof = Proof {
         // There is one admin, who is no device.
         device: PeerId([0; PeerId::LEN]),
@@ -171,6 +189,10 @@ async fn open_sealed(
         nonce,
     };
     server.admin_guard().admit(&proof, true, Instant::now())?;
+    parts.extensions.insert(Asked::Signed {
+        token_hash: *hash,
+        nonce,
+    });
     Ok(next.run(Request::from_parts(parts, body.into())).await)
 }
 
@@ -178,8 +200,12 @@ async fn open_sealed(
 struct StatusAnswer {
     network: String,
     prefix: String,
-    /// The line that a device needs before its first contact.
+    /// The line that a device needs before its first contact. Without the secret of the key.
     join: String,
+    /// Who may enter with the key.
+    admission: &'static str,
+    /// What members may do with each other without a rule.
+    members_may: Vec<String>,
     /// Devices need this to recognise the server.
     server_key: String,
     generation: String,
@@ -212,6 +238,14 @@ async fn describe(server: &Shared, network: &Arc<Network>) -> Result<StatusAnswe
         network: overview.name.to_string(),
         prefix: overview.prefix.to_string(),
         join: server.join(network).to_string(),
+        admission: overview.access.admission.name(),
+        members_may: overview
+            .access
+            .members_may
+            .services()
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
         server_key: network.key.id().to_string(),
         generation: overview.position.generation.to_string(),
         version: overview.position.version,
@@ -239,7 +273,12 @@ struct Networks {
 async fn networks(State(server): State<Shared>) -> Result<Json<Networks>, Failure> {
     let mut networks = Vec::new();
     for network in server.networks() {
-        networks.push(describe(&server, &network).await?);
+        match describe(&server, &network).await {
+            Ok(status) => networks.push(status),
+            // Deleted since we made the list.
+            Err(failure) if failure.is_gone() => {}
+            Err(failure) => return Err(failure),
+        }
     }
     let left_out = server.left_out.clone();
     Ok(Json(Networks { networks, left_out }))
@@ -250,16 +289,111 @@ async fn networks(State(server): State<Shared>) -> Result<Json<Networks>, Failur
 struct NewNetwork {
     name: String,
     prefix: String,
+    admission: Option<String>,
+    members_may: Option<Vec<String>>,
 }
 
 async fn add_network(
     State(server): State<Shared>,
-    Body(NewNetwork { name, prefix }): Body<NewNetwork>,
+    Body(new): Body<NewNetwork>,
 ) -> Result<Response, Failure> {
-    let name = name.parse().map_err(Failure::bad_request)?;
-    let prefix = prefix.parse().map_err(Failure::bad_request)?;
-    let network = server.add(name, prefix).await?;
+    let name = new.name.parse().map_err(Failure::bad_request)?;
+    let prefix = new.prefix.parse().map_err(Failure::bad_request)?;
+    let (admission, members_may) = read_access(new.admission, new.members_may)?;
+    let access = Access {
+        admission: admission.unwrap_or_default(),
+        members_may: members_may.unwrap_or_default(),
+    };
+    let network = server.add(name, prefix, access).await?;
     Ok(added(true, describe(&server, &network).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewAccess {
+    admission: Option<String>,
+    members_may: Option<Vec<String>>,
+}
+
+fn read_access(
+    admission: Option<String>,
+    members_may: Option<Vec<String>>,
+) -> Result<(Option<Admission>, Option<MembersMay>), Failure> {
+    let admission = admission.map(|text| text.parse()).transpose();
+    let members_may = members_may
+        .map(|services| MembersMay::from_services(&services))
+        .transpose();
+    Ok((
+        admission.map_err(Failure::bad_request)?,
+        members_may.map_err(Failure::bad_request)?,
+    ))
+}
+
+async fn set_access(
+    State(server): State<Shared>,
+    Within(network): Within,
+    Body(new): Body<NewAccess>,
+) -> Result<Json<StatusAnswer>, Failure> {
+    let (admission, members_may) = read_access(new.admission, new.members_may)?;
+    if (admission, members_may) == (None, None) {
+        return Err(Failure::bad_request(
+            "say what to change: admission, members_may, or both",
+        ));
+    }
+    network
+        .store(move |store| store.set_access(admission, members_may, SystemTime::now()))
+        .await?;
+    describe(&server, &network).await.map(Json)
+}
+
+async fn delete_network(
+    State(server): State<Shared>,
+    Within(network): Within,
+) -> Result<StatusCode, Failure> {
+    server.delete(network.name.as_str()).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The key of a space, plain or covered.
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum KeyAnswer {
+    Key(String),
+    Hidden(String),
+}
+
+impl Asked {
+    fn tell(self, key: String) -> Json<KeyAnswer> {
+        Json(match self {
+            Self::WithToken => KeyAnswer::Key(key),
+            Self::Signed { token_hash, nonce } => {
+                KeyAnswer::Hidden(seal::hide(&token_hash, nonce, &key))
+            }
+        })
+    }
+}
+
+async fn show_key(
+    State(server): State<Shared>,
+    Within(network): Within,
+    Extension(asked): Extension<Asked>,
+) -> Result<Json<KeyAnswer>, Failure> {
+    let secret = network.store(|store| store.join_secret()).await?;
+    Ok(asked.tell(server.key(&network, secret)?))
+}
+
+async fn replace_key(
+    State(server): State<Shared>,
+    Within(network): Within,
+    Extension(asked): Extension<Asked>,
+) -> Result<Json<KeyAnswer>, Failure> {
+    let secret = JoinSecret::generate();
+    // First, so that nothing is replaced if there is no key.
+    let key = server.key(&network, secret)?;
+    network
+        .store(move |store| store.replace_join_secret(secret, SystemTime::now()))
+        .await?;
+    Ok(asked.tell(key))
 }
 
 #[derive(Serialize)]

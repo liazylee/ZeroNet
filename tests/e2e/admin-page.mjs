@@ -1,5 +1,5 @@
-// From a new network to two devices that ping each other, in Chrome, with the real programs.
-// See README.md here.
+// From a new space to three devices that ping each other, and back to nothing, in Chrome, with
+// the real programs. See README.md here.
 //   node admin-page.mjs <folder with the programs> [folder for screenshots]
 import { chromium } from "playwright-core";
 import { spawn, spawnSync } from "node:child_process";
@@ -7,6 +7,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
+import { ask } from "./ask.mjs";
+import { enter } from "./enter.mjs";
 
 const [programs, shots] = process.argv.slice(2);
 const exe = (name) => path.join(programs, name + (process.platform === "win32" ? ".exe" : ""));
@@ -68,40 +70,60 @@ relay = { address = "127.0.0.1:18080", name = "r", ${tls} }
   await page.fill("input[type=password]", token);
   await page.click("button[type=submit]");
   await page.waitForSelector("h1:has-text('home')");
-  await page.click("text=新建网络");
+  assert.equal(await page.locator("text=保持登录").count(), 0, "not offered at localhost");
+  await page.click("text=新建空间");
   await page.fill("form input >> nth=0", "home");
   await page.click("button:has-text('创建')");
   await page.waitForSelector("#message:has-text('already')");
   await page.fill("form input >> nth=0", "lab");
-  await page.fill("form input >> nth=1", "10.99.7.0/24");
-  await shot("2-new-network");
+  // What a beginner should have is chosen already, and what nobody needs is out of the way.
+  assert.deepEqual(await page.locator("input:checked").evaluateAll((all) => all.map((e) => e.value)), ["key", "ping"]);
+  await page.click("summary:has-text('高级')");
+  await page.fill("details input", "10.99.7.0/24");
+  await shot("2-new-space");
   await page.click("button:has-text('创建')");
   await page.waitForSelector("h1:has-text('lab')");
   assert.equal(await page.isHidden("#message"), true, "the old problem should be gone");
-  assert.deepEqual(await page.locator("nav a").allTextContents(), ["home", "lab", "+ 新建网络"]);
-  const line = (await page.locator("section code").last().textContent()).trim();
-  assert.match(line, /^https:\/\/127\.0\.0\.1:18070#[0-9a-f]{64},sha256:[0-9a-f]{64}$/);
+  assert.deepEqual(await page.locator("nav a").allTextContents(), ["home", "lab", "+ 新建空间"]);
+  // The key is there at once, without another click.
+  const shownKey = () => page.locator(".copyable code").first().textContent();
+  await page.waitForSelector(".copyable code");
+  const key = await shownKey();
+  assert.match(key, /^127\.0\.0\.1:18070\/[\w-]+$/);
+  for (const command of await page.locator(".copyable code").allTextContents()) assert.ok(command.endsWith(key));
   await shot("3-empty");
+  const api = (rest) => ask(18071, token, `/v1/admin/networks/lab/${rest}`);
+  const { join: line } = await api("status");
 
-  const agents = ["laptop", "desk"].map((name) =>
-    run(exe("meshnet-agent"), ["connect", path.join(dir, name), line, name, "--probe"]));
-  await until("both wait", async () => (await page.locator(".waiting .device").count()) === 2);
-  await shot("4-waiting");
-  for (const [i, agent] of agents.entries()) {
-    const name = ["laptop", "desk"][i];
-    const shown = agent.log.match(/fingerprint: (\S+)/)[1];
-    const card = page.locator(".device", { hasText: name });
-    assert.equal(await card.locator(".fingerprint").textContent(), shown);
-    await tap(card.locator("button", { hasText: "批准" }));
-    await until(`${name} is approved`, async () => (await page.locator(".waiting .device").count()) === 1 - i);
+  // Two have the key. Nobody is at the page to approve them.
+  const node = (name) => path.join(dir, name);
+  const connect = (name) => run(exe("meshnet-agent"), ["connect", node(name), line, name, "--probe"]);
+  const makeKeys = (name) => assert.equal(spawnSync(exe("meshnet-agent"), ["keygen", node(name)]).status, 0);
+  for (const name of ["laptop", "desk"]) {
+    makeKeys(name);
+    assert.equal((await enter(key, node(name), name)).state, "approved");
   }
+  const agents = ["laptop", "desk"].map(connect);
   const began = Date.now();
   await until("pings both ways", () => agents.every((a) => a.log.includes("ping reply from")), 40);
-  console.log(`ping replies on both ${((Date.now() - began) / 1000).toFixed(1)} s after the last approval`);
+  console.log(`ping replies on both ${((Date.now() - began) / 1000).toFixed(1)} s after they started, without an approval`);
   await until("both online", async () => (await page.locator(".good").count()) === 2);
+
+  // The third one has only the line without the secret, so it waits.
+  const third = connect("phone");
+  await until("it waits", async () => (await page.locator(".waiting .device").count()) === 1);
+  await shot("4-waiting");
+  const card = page.locator(".device", { hasText: "phone" });
+  assert.equal(await card.locator(".fingerprint").textContent(), third.log.match(/fingerprint: (\S+)/)[1]);
+  assert.equal(await card.locator("input").count(), 0, "all may ping anyway, so nobody is asked");
+  await tap(card.locator("button", { hasText: "批准" }));
+  await until("it pings", () => third.log.includes("ping reply from"), 40);
+  assert.deepEqual((await api("rules")).rules, [], "that is a setting, and no rule");
+  await until("the relay knows three pairs", () => fs.readFileSync(pairs, "utf8").split("\n").length === 4);
 
   // A rule by hand, and away again.
   const rules = page.locator("section", { hasText: "访问规则" });
+  await rules.locator("text=所有成员可以互相 ping").waitFor();
   await rules.locator("select").nth(0).selectOption({ label: "laptop" });
   await rules.locator("select").nth(1).selectOption({ label: "desk" });
   await rules.locator("select").nth(2).selectOption("tcp");
@@ -109,16 +131,63 @@ relay = { address = "127.0.0.1:18080", name = "r", ${tls} }
   await tap(rules.locator("button", { hasText: "允许" }));
   await page.waitForSelector("td code:text-is('tcp/22')");
   await page.click("summary:has-text('日志')");
-  await page.waitForSelector("text=rule added");
+  await page.waitForSelector("text=device entered with the key");
   await shot("5-connected");
   await tap(page.locator("tr", { hasText: "tcp/22" }).locator("button"));
   await until("the rule is gone", async () => (await page.locator("td code:text-is('tcp/22')").count()) === 0);
   await tap(page.locator("tr", { hasText: "desk" }).first().locator("button", { hasText: "改名" }));
   await page.waitForSelector("strong:text-is('desk-2')");
-  await tap(page.locator("tr", { hasText: "desk-2" }).first().locator("button", { hasText: "移除" }));
+
+  // Somebody is not trusted any more: out, and the key with it.
+  const removeButton = (name) => page.locator("tr", { hasText: name }).first().locator("button", { hasText: "移除" });
+  await tap(removeButton("desk-2"));
+  await page.waitForSelector("dialog:has-text('移除 desk-2')");
+  await tap(page.locator("dialog button", { hasText: "取消" }));
+  assert.equal((await api("devices?state=approved")).devices.length, 3, "cancelled is cancelled");
+  await tap(removeButton("desk-2"));
+  await page.locator("dialog input").check();
+  await shot("6-remove");
+  await tap(page.locator("dialog button", { hasText: "移除" }));
   await until("the removed agent ends", () => agents[1].exitCode !== null, 15);
   assert.match(agents[1].log, /403 Forbidden \(removed\)/);
-  await until("the relay's list is empty", () => fs.readFileSync(pairs, "utf8") === "");
+  await until("one pair is left", () => fs.readFileSync(pairs, "utf8").split("\n").length === 2);
+  await until("the page shows the new key", async () => (await shownKey()) !== key);
+  const fresh = await shownKey();
+  assert.equal((await enter(key, node("desk"), "desk")).state, "removed");
+  makeKeys("again");
+  assert.equal((await enter(key, node("again"), "again")).state, "pending", "the old key lets nobody in");
+  makeKeys("friend");
+  assert.equal((await enter(fresh, node("friend"), "friend")).state, "approved");
+  // When it appears, things move, and the page ignores buttons for a second.
+  await page.waitForSelector("strong:text-is('friend')");
+
+  // The settings, and the end of the space.
+  await page.click("summary:has-text('空间设置')");
+  const settings = page.locator("details", { hasText: "空间设置" });
+  await settings.locator("input[value=approval]").check();
+  await settings.locator("input[value=nothing]").check();
+  await tap(settings.locator("button", { hasText: "保存" }));
+  await until("the settings are changed", async () => {
+    const { admission, members_may } = await api("status");
+    return admission === "approval" && members_may.length === 0;
+  });
+  await page.waitForSelector("text=有它就能申请");
+  await until("the relay knows nobody", () => fs.readFileSync(pairs, "utf8") === "");
+  await shot("7-settings");
+  const deleting = settings.locator("button", { hasText: "删除空间" });
+  assert.ok(await deleting.isDisabled(), "there are members");
+  for (const name of ["laptop", "phone", "friend"]) {
+    await tap(removeButton(name));
+    assert.equal(await page.locator("dialog input").count(), 0, "with an approval, the key opens nothing");
+    await tap(page.locator("dialog button", { hasText: "移除" }));
+    await until(`${name} is gone`, async () => (await removeButton(name).count()) === 0);
+  }
+  await tap(deleting);
+  await tap(page.locator("dialog button", { hasText: "删除空间" }));
+  await page.waitForSelector("h1:has-text('home')");
+  assert.deepEqual(await page.locator("nav a").allTextContents(), ["home", "+ 新建空间"]);
+  await page.click("summary:has-text('空间设置')");
+  assert.ok(await page.locator("button", { hasText: "删除空间" }).isDisabled(), "the first one stays");
 
   // The server goes away and comes back.
   control.kill();
@@ -128,10 +197,17 @@ relay = { address = "127.0.0.1:18080", name = "r", ${tls} }
   await until("the page recovers", async () => (await page.textContent("#trouble")) === "");
   await page.click("#language");
   await page.waitForSelector("text=Who may do what");
-  assert.ok(await page.locator("h1:has-text('lab')").count(), "still in the same network");
+  assert.ok(await page.locator("h1:has-text('home')").count(), "still in the same space");
   await page.emulateMedia({ colorScheme: "dark" });
   await page.setViewportSize({ width: 400, height: 900 });
-  await shot("6-dark-narrow");
+  await page.waitForSelector(".copyable code"); // open, because nobody is in this space
+  const tooWide = () => document.documentElement.scrollWidth > document.documentElement.clientWidth;
+  assert.equal(await page.evaluate(tooWide), false, "a phone must not scroll sideways");
+  await shot("8-dark-narrow");
+  await page.click("nav a:text-is('+ New space')");
+  await page.waitForSelector("text=Who may enter");
+  assert.equal(await page.evaluate(tooWide), false);
+  await shot("9-new-space-narrow");
   await page.click("#leave");
   await page.waitForSelector("text=Sign in");
   assert.equal(await page.evaluate(() => sessionStorage.length), 0);

@@ -1,7 +1,8 @@
 //! The folder on the server that holds everything:
 //!
 //! - `control.db`: the first network, its secret key and audit log, and who the admin is.
-//! - `networks/<name>.db`: the same for each further network.
+//! - `networks/<name>.db`: the same for each further network. `networks/deleted/` has those that
+//!   the admin has deleted.
 //! - `control.toml`: settings, for a person to edit.
 //! - `tls.key` and `tls.crt`: how devices recognise the server before they say anything.
 //! - `control.lock`: held by whoever needs the folder alone, such as the running server.
@@ -13,7 +14,7 @@ use std::{
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::Arc,
-    time::SystemTime,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use meshnet_control_domain::{
@@ -21,12 +22,12 @@ use meshnet_control_domain::{
 };
 use meshnet_engine::{Config, ConfigError, Connection};
 use meshnet_ipam::Pool;
-use meshnet_storage::{self as storage, LEASES, NewNetwork, Settings, Store};
+use meshnet_storage::{self as storage, Access, LEASES, NewNetwork, Settings, Store};
 use meshnet_tls::{Certificate, CertificateError};
 use serde::Deserialize;
 use toml::{Table, Value};
 
-use crate::admin::AdminToken;
+use crate::{admin::AdminToken, stun::StunName};
 
 const FIRST_SETTINGS: &str = r#"# Settings of the control server. A change counts from the next start.
 
@@ -37,6 +38,10 @@ listen = "127.0.0.1:8070"
 # The admin's web page, without TLS. So only programs on this computer can reach it, and any
 # other address is refused. From elsewhere: ssh -L 8071:127.0.0.1:8071 <this computer>
 admin_listen = "127.0.0.1:8071"
+
+# The same page for a proxy on this computer, which must have TLS. Only this server's account may
+# be able to write into the folder of this file. Not on Windows.
+# admin_socket = "/run/meshnet-admin/socket"
 
 # How devices reach this server, if a proxy with a certificate stands in front of it.
 # join = { address = "mesh.example.org:443", tls = "public-ca" }
@@ -50,7 +55,9 @@ admin_listen = "127.0.0.1:8071"
 lease_minutes = 1440
 
 # What every device is told about the way to the others. The relay prints its line itself
-# when it starts. "tls" is how devices recognise it.
+# when it starts. "tls" is how devices recognise it. Both can have a name in place of the
+# address, such as "relay.example.org:3478". This server looks up the one of the STUN server,
+# every five minutes, and tells devices the address.
 # stun_server = "203.0.113.1:3478"
 # relay = { address = "203.0.113.1:8080", name = "my-relay", tls = ["sha256:80fdbee8fdaafb5ed877aeb72720910ce411e50d63af59e355f82a2b07492b20"] }
 "#;
@@ -61,9 +68,25 @@ pub struct ControlFile {
     pub listen: SocketAddr,
     /// Always on this computer.
     pub admin_listen: Option<SocketAddr>,
+    /// Only on Unix.
+    pub admin_socket: Option<PathBuf>,
     pub join: Option<Entrance>,
     pub relay_pairs: Option<PathBuf>,
+    /// Without the STUN server, if that has a name.
     pub settings: Settings,
+    pub stun_name: Option<StunName>,
+}
+
+impl ControlFile {
+    /// For a network that has the settings `last`. If the STUN server has a name, the last address
+    /// is good until somebody has looked: the server must start without waiting for that.
+    pub fn settings_after(&self, last: &Settings) -> Settings {
+        let mut settings = self.settings.clone();
+        if let Some(name) = &self.stun_name {
+            settings.stun_server = name.before_looking(last.stun_server);
+        }
+        settings
+    }
 }
 
 /// How devices reach the server, and recognise it. With a network's key it is a [`Join`].
@@ -100,6 +123,7 @@ impl Entrance {
 struct RawControlFile {
     listen: SocketAddr,
     admin_listen: Option<SocketAddr>,
+    admin_socket: Option<PathBuf>,
     join: Option<Entrance>,
     relay_pairs: Option<PathBuf>,
     lease_minutes: u32,
@@ -197,6 +221,7 @@ impl Folder {
             prefix,
             server_key: &Identity::generate(),
             admin_token_hash: token.hash(),
+            access: Access::default(),
         };
         Store::create(&database, network, SystemTime::now()).map_err(|error| error.to_string())?;
         Ok(token)
@@ -283,7 +308,9 @@ impl Folder {
         let mut file = ControlFile::parse(&text, network)
             .map_err(|error| format!("{}: {error}", path.display()))?;
         // Not from where somebody happened to start the server.
-        file.relay_pairs = file.relay_pairs.map(|pairs| self.0.join(pairs));
+        for path in [&mut file.relay_pairs, &mut file.admin_socket] {
+            *path = path.take().map(|path| self.0.join(path));
+        }
         Ok(file)
     }
 
@@ -350,15 +377,17 @@ impl LockedFolder {
         name: &DeviceName,
         prefix: Prefix,
         settings: &Settings,
+        access: Access,
     ) -> Result<LockedStore, String> {
         let folder = self.folder.networks_folder();
         create_private(&folder)?;
-        let database = folder.join(format!("{name}.db"));
+        let database = self.database(name);
         let network = NewNetwork {
             name,
             prefix,
             server_key: &Identity::generate(),
             admin_token_hash: nobody(),
+            access,
         };
         let describe = |error| format!("{}: {error}", database.display());
         Store::create(&database, network, SystemTime::now()).map_err(describe)?;
@@ -368,6 +397,36 @@ impl LockedFolder {
             .apply_settings(settings, SystemTime::now())
             .map_err(describe)?;
         Ok(store)
+    }
+
+    /// Takes a network out of those that are served, for good. Its file is only moved: a person
+    /// can put it back while the server is stopped. If that fails, `store` is open again, unless
+    /// the file is gone already.
+    pub fn delete(&self, name: &DeviceName, store: &mut Option<LockedStore>) -> Result<(), String> {
+        // Closes the database, so what is left in its `-wal` goes into it.
+        *store = None;
+        let from = self.database(name);
+        let move_away = || {
+            let folder = self.folder.networks_folder().join("deleted");
+            create_private(&folder)?;
+            let time = SystemTime::now().duration_since(UNIX_EPOCH);
+            let time = time.unwrap_or_default().as_secs();
+            let mut to = folder.join(format!("{name}-{time}.db"));
+            // Two of the same name within a second.
+            for n in 2.. {
+                if !is_there(&to)? {
+                    break;
+                }
+                to = folder.join(format!("{name}-{time}-{n}.db"));
+            }
+            Store::set_aside(&from, &to)
+                .map_err(|error| format!("cannot move {}: {error}", from.display()))
+        };
+        move_away().inspect_err(|_| *store = self.open(&from).ok())
+    }
+
+    fn database(&self, name: &DeviceName) -> PathBuf {
+        self.folder.networks_folder().join(format!("{name}.db"))
     }
 
     fn databases(&self) -> Result<Vec<PathBuf>, String> {
@@ -471,10 +530,19 @@ impl ControlFile {
                 );
             }
         }
-        let connection = read_as_an_agent(raw.stun_server, raw.relay, network)?;
+        if raw.admin_socket.is_some() && cfg!(not(unix)) {
+            return Err(
+                "admin_socket: there are no such sockets on this system. Use admin_listen".into(),
+            );
+        }
+        let stun_name = raw.stun_server.as_ref().and_then(Value::as_str);
+        let stun_name = stun_name.and_then(StunName::new);
+        let stun_address = raw.stun_server.filter(|_| stun_name.is_none());
+        let connection = read_as_an_agent(stun_address, raw.relay, network)?;
         Ok(Self {
             listen: raw.listen,
             admin_listen: raw.admin_listen,
+            admin_socket: raw.admin_socket,
             join: raw.join,
             relay_pairs: raw.relay_pairs,
             settings: Settings {
@@ -486,6 +554,7 @@ impl ControlFile {
                     tls: relay.tls,
                 }),
             },
+            stun_name,
         })
     }
 }
@@ -541,6 +610,13 @@ mod tests {
             .replace("# relay", "relay");
         let settings = parse(&text).unwrap().settings;
         assert!(settings.stun_server.is_some() && settings.relay.is_some());
+        let text = text.replace("# admin_socket", "admin_socket");
+        let with_socket = parse(&text);
+        if cfg!(unix) {
+            assert!(with_socket.unwrap().admin_socket.is_some());
+        } else {
+            assert!(with_socket.unwrap_err().contains("Use admin_listen"));
+        }
     }
 
     #[test]
@@ -616,6 +692,14 @@ mod tests {
             ),
             (relay("x:1", "[\"sha256:12\"]"), "64 hexadecimal digits"),
             ("lease = 5".into(), "unknown field"),
+            (
+                "stun_server = \"relay.example.org\"".into(),
+                "socket address",
+            ),
+            (
+                "stun_server = \"relay.example.org:0\"".into(),
+                "socket address",
+            ),
         ] {
             let error = with(&line).unwrap_err();
             assert!(error.contains(expected), "{line}: {error}");
@@ -624,6 +708,38 @@ mod tests {
             let text = format!("listen = \"127.0.0.1:1\"\nlease_minutes = {minutes}\n");
             assert!(parse(&text).unwrap_err().contains("from 5 to 43200"));
         }
+    }
+
+    /// A server moves, and only one entry in the DNS changes. Neither name is an address here, so
+    /// nobody can say yet whether it fits.
+    #[test]
+    fn the_relay_and_the_stun_server_can_have_a_name() {
+        let file = parse(
+            "listen = \"127.0.0.1:1\"\nlease_minutes = 5\nstun_server = \"relay.example.org:3478\"\n\
+             relay = { address = \"relay.example.org:8080\", name = \"r\", tls = \"public-ca\" }\n",
+        )
+        .unwrap();
+        assert_eq!(file.stun_name, StunName::new("relay.example.org:3478"));
+        assert_eq!(
+            file.settings.stun_server, None,
+            "not before somebody looked"
+        );
+        assert_eq!(
+            file.settings.relay.as_ref().unwrap().address,
+            "relay.example.org:8080"
+        );
+        // What the network has from before a restart is better than nothing.
+        let mut last = Settings {
+            stun_server: Some("192.0.2.1:3478".parse().unwrap()),
+            ..Settings::default()
+        };
+        let after = file.settings_after(&last);
+        assert_eq!(after.stun_server, last.stun_server);
+        assert_eq!(after.lease_seconds, 300, "all else is from the file");
+        // An address in the file counts, whatever there was.
+        let file = parse("listen = \"127.0.0.1:1\"\nlease_minutes = 5\n").unwrap();
+        last.lease_seconds = 300;
+        assert_eq!(file.settings_after(&last).stun_server, None);
     }
 
     #[test]

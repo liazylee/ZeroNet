@@ -2,6 +2,7 @@
 //! The contract is `contracts/device-sync/README.md`.
 
 use std::{
+    fmt::Display,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -21,6 +22,7 @@ use meshnet_control_domain::{
     Position, Proof, RegistrationAnswer,
     request::{self, Asked, RequestError},
 };
+use meshnet_storage::Store;
 use serde::Deserialize;
 use tokio::time::{sleep, timeout};
 
@@ -72,11 +74,12 @@ impl FromRequest<Shared> for Signed {
             body: &body,
         };
         let header = header.as_ref().and_then(|header| header.to_str().ok());
-        let (network, proof) = find(server, header.unwrap_or_default(), asked)
-            .map_err(|error| Failure::new(StatusCode::UNAUTHORIZED, "signature", error))?;
+        let (network, proof) =
+            find(server, header.unwrap_or_default(), asked).map_err(unknown_key)?;
         let is_known = network
             .store(move |store| store.is_registered(proof.device))
-            .await?;
+            .await
+            .map_err(for_device)?;
         admit(server, &proof, is_known)?;
         if is_known {
             network.saw(proof.device);
@@ -87,6 +90,20 @@ impl FromRequest<Shared> for Signed {
             is_known,
             body,
         })
+    }
+}
+
+fn unknown_key(why: impl Display) -> Failure {
+    Failure::new(StatusCode::UNAUTHORIZED, "signature", why)
+}
+
+/// If the network was deleted since the signature was checked, the device hears what it will hear
+/// from now on: nobody here has the key that it signed for.
+fn for_device(failure: Failure) -> Failure {
+    if failure.is_gone() {
+        unknown_key(RequestError::BadSignature)
+    } else {
+        failure
     }
 }
 
@@ -121,7 +138,8 @@ async fn register(
     let network = &request.network;
     let device = network
         .store(move |store| store.register(path_id, &wish, SystemTime::now()))
-        .await?;
+        .await
+        .map_err(for_device)?;
     if !request.is_known {
         // It was a stranger a moment ago, so this request was not remembered yet.
         admit(&server, &request.proof, true)?;
@@ -153,7 +171,10 @@ async fn snapshot(
     let Proof { device, nonce, .. } = request.proof;
     // Reads anew each time: the device may have been removed while it waited.
     let network = &request.network;
-    let look = || network.store(move |store| store.snapshot(device, nonce, SystemTime::now()));
+    let look = async || {
+        let work = move |store: &mut Store| store.snapshot(device, nonce, SystemTime::now());
+        network.store(work).await.map_err(for_device)
+    };
     let mut snapshot = look().await?;
 
     if let Some(held) = held {
