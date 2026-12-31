@@ -1,6 +1,8 @@
 //! The program itself, as somebody would start it, and as `kill -9` would stop it.
 
 mod common;
+#[path = "common/page.rs"]
+mod page;
 
 use std::{
     collections::HashSet,
@@ -16,7 +18,7 @@ use std::{
 };
 
 use common::{
-    TestDevice, TestFolder, ask_page,
+    TestDevice, TestFolder,
     client::{News, send},
     value,
 };
@@ -24,6 +26,7 @@ use meshnet_control::folder::{Folder, LockedStore};
 use meshnet_control_domain::{ClientTls, Destination, DeviceId, Identity, Join, Registration};
 use meshnet_storage::Settings;
 use meshnet_tls::{CERTIFICATE_FILE, Certificate, KEY_FILE};
+use page::ask_page;
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 

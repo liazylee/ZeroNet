@@ -1,6 +1,8 @@
 //! Several networks in one program: made at once, interrupted, killed, and seen by the relay.
 
 mod common;
+#[path = "common/page.rs"]
+mod page;
 
 use std::{
     collections::BTreeMap,
@@ -12,15 +14,16 @@ use std::{
 };
 
 use common::{
-    TestDevice, TestFolder, ask_page,
+    TestDevice, TestFolder,
     client::{now, send},
-    page_time, value,
+    value,
 };
 use meshnet_control::{
     folder::{Folder, LockedStore},
     seal,
 };
 use meshnet_control_domain::{ClientTls, Join, Nonce, request::Asked};
+use page::{ask_page, page_time};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{io::AsyncWriteExt, net::TcpStream, time::sleep};
