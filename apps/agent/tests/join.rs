@@ -135,6 +135,39 @@ async fn the_same_keys_go_from_waiting_to_a_verified_preview_to_removal() {
     assert!(err.contains("removed"), "{err}");
 }
 
+/// Without the service, too. The key is in no line that these commands write.
+#[tokio::test]
+async fn a_space_key_works_wherever_a_join_line_does() {
+    let server = server("agent-key");
+    let opened = json!({"admission": "key"});
+    let (status, answer) = server
+        .admin("PATCH", "/v1/admin/networks/home", opened)
+        .await;
+    assert_eq!(status, 200, "{answer}");
+    let (_, answer) = server
+        .admin("GET", "/v1/admin/networks/home/key", Value::Null)
+        .await;
+    let key = answer["key"].as_str().unwrap();
+    let laptop = device("agent-with-a-key");
+    // The line alone only asks. With the key, the same device is in at once.
+    join(&laptop.0, &server.join, 3);
+    let output = Command::new(AGENT)
+        .current_dir(&laptop.0)
+        .args(["join", ".", key, "laptop"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let mut running = Running::connect(&laptop.0, key);
+    running.says("using signed snapshot").await;
+    assert_eq!(running.child.try_wait().unwrap(), None);
+    let said = String::from_utf8(output.stdout).unwrap() + &running.log();
+    let (_, letters) = key.split_once('/').unwrap();
+    assert!(
+        said.contains("device 1 is approved") && !said.contains(letters),
+        "{said}"
+    );
+}
+
 /// A server that cannot be reached takes no permission away. Being removed does.
 #[tokio::test]
 async fn an_outage_is_survived_and_a_removal_is_not() {
@@ -259,7 +292,7 @@ struct Running {
 }
 
 impl Running {
-    fn connect(keys: &Path, line: &Join) -> Self {
+    fn connect(keys: &Path, line: impl ToString) -> Self {
         static NUMBER: AtomicU32 = AtomicU32::new(0);
         let number = NUMBER.fetch_add(1, Relaxed);
         let folder = TestFolder::new(&format!("managed-output-{number}"));
