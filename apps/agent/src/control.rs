@@ -4,6 +4,7 @@ mod managed;
 
 use std::{
     ffi::OsStr,
+    fmt,
     io::{self, Write},
     path::Path,
     process::ExitCode,
@@ -30,6 +31,19 @@ use meshnet_tls::Connector;
 use tokio::{net::TcpStream, runtime, task::JoinSet, time::timeout};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// The server says that this device is no member. Every other failed question can have
+/// passing causes, and then the lease decides how long the last answer holds.
+#[derive(Debug)]
+struct NotAMember(String);
+
+impl fmt::Display for NotAMember {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotAMember {}
 
 const PATIENCE: Duration = Duration::from_secs(30);
 const SMALL_ANSWER: usize = 16 * 1024;
@@ -229,7 +243,12 @@ impl Client {
                         && word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
                 })
                 .unwrap_or("unexpected_response");
-            return Err(format!("{} returned HTTP {status} ({word})", asked.target).into());
+            let message = format!("{} returned HTTP {status} ({word})", asked.target);
+            return Err(if status == StatusCode::FORBIDDEN {
+                NotAMember(message).into()
+            } else {
+                message.into()
+            });
         }
     }
 

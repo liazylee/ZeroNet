@@ -4,17 +4,25 @@
 mod common;
 
 use std::{
-    fs,
+    fs, io,
     path::Path,
     process::{Child, Command},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
 use common::{TestFolder, TestServer, limits};
-use meshnet_control_domain::{ClientTls, Join};
+use meshnet_control_domain::{ClientTls, Identity, Join, Snapshot, snapshot::FORMAT};
 use meshnet_engine::PrivateKey;
-use meshnet_tls::Fingerprint;
+use meshnet_tls::{Acceptor, Certificate, Fingerprint, Stream};
 use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
+    net::{TcpListener, TcpStream},
+};
 
 const AGENT: &str = env!("CARGO_BIN_EXE_meshnet-agent");
 const PREFIX: &str = "10.77.0.0/24";
@@ -113,58 +121,217 @@ async fn the_same_keys_go_from_waiting_to_a_verified_preview_to_removal() {
     }
     // The running agent must lose an existing rule, then exit when removed.
     let rule_id = answer["id"].as_u64().unwrap();
-    let logs = TestFolder::new("managed-output");
-    fs::create_dir(&logs.0).unwrap();
-    let file = logs.0.join("log");
-    let log = fs::File::create(&file).unwrap();
-    let mut running = Running(
-        Command::new(AGENT)
-            .current_dir(&laptop.0)
-            .args([
-                "connect",
-                ".",
-                &server.join.to_string(),
-                "laptop",
-                "--probe",
-            ])
-            .stderr(log.try_clone().unwrap())
-            .stdout(log)
-            .spawn()
-            .unwrap(),
-    );
-    wait_for(&file, "peers: 1, rules: 1").await;
+    let mut running = Running::connect(&laptop.0, &server.join);
+    running.says("peers: 1, rules: 1").await;
     let (status, _) = server
         .admin("DELETE", &format!("/v1/admin/rules/{rule_id}"), Value::Null)
         .await;
     assert_eq!(status, 204);
-    wait_for(&file, "peers: 0, rules: 0").await;
+    running.says("peers: 0, rules: 0").await;
     let (status, answer) = server
         .admin("DELETE", "/v1/admin/devices/1", Value::Null)
         .await;
     assert_eq!(status, 200, "{answer}");
-    wait_for(&file, "403 Forbidden (removed)").await;
-    assert_eq!(running.0.wait().unwrap().code(), Some(1));
+    running.says("403 Forbidden (removed)").await;
+    assert_eq!(running.child.wait().unwrap().code(), Some(1));
     let (_, err) = attempt(1);
     assert!(err.contains("removed"), "{err}");
 }
 
-struct Running(Child);
+/// A server that cannot be reached takes no permission away. Being removed does.
+#[tokio::test]
+async fn an_outage_is_survived_and_a_removal_is_not() {
+    let server = server("agent-outage");
+    let laptop = device("agent-survivor");
+    approve(&server, &laptop.0).await;
+    let line = Line::to(&server.join).await;
+    let mut running = Running::connect(&laptop.0, &line.join);
+    running.says("using signed snapshot").await;
+    line.cut(true);
+    running.says("asking again").await;
+    line.cut(false);
+    running.says("the control server answers again").await;
+    assert!(!running.log().contains("the lease ended"));
+    let (status, _) = server
+        .admin("DELETE", "/v1/admin/devices/1", Value::Null)
+        .await;
+    assert_eq!(status, 200);
+    running.says("403 Forbidden (removed)").await;
+    assert_eq!(running.child.wait().unwrap().code(), Some(1));
+}
 
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+#[tokio::test]
+async fn after_the_lease_it_waits_and_goes_on_with_a_new_one() {
+    let laptop = device("agent-patient");
+    let line = Line::to(&short_leases(6).await).await;
+    let mut running = Running::connect(&laptop.0, &line.join);
+    // Renewing works, so more time passes than one lease has.
+    running.says("using signed snapshot").await;
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(!running.log().contains("the lease ended"));
+    line.cut(true);
+    running.says("the lease ended").await;
+    assert_eq!(running.child.try_wait().unwrap(), None);
+    line.cut(false);
+    running.says_times("using signed snapshot", 2).await;
+}
+
+/// The real server gives no lease below five minutes. This one speaks the same way, and
+/// knows a single device that is always a member.
+async fn short_leases(seconds: u32) -> Join {
+    let folder = TestFolder::new("agent-short-leases");
+    let certificate = Certificate::make(&folder.0).unwrap();
+    let key = Identity::generate();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let join = Join {
+        address: listener.local_addr().unwrap().to_string(),
+        server: key.id(),
+        tls: ClientTls::Pinned(vec![certificate.fingerprint()]),
+    };
+    let acceptor = Acceptor::tls(&certificate);
+    tokio::spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            // Whoever cuts the line can end this at any point.
+            if let Ok(stream) = acceptor.accept(tcp).await {
+                let _ = answer(stream, &key, seconds).await;
+            }
+        }
+    });
+    join
+}
+
+async fn answer(mut stream: Stream, key: &Identity, lease_seconds: u32) -> io::Result<()> {
+    let mut asked = Vec::new();
+    while !asked.windows(4).any(|end| end == b"\r\n\r\n") {
+        if stream.read_buf(&mut asked).await? == 0 {
+            return Ok(());
+        }
+    }
+    let asked = String::from_utf8_lossy(&asked);
+    let (_, proof) = asked.split_once("MeshNet ").unwrap();
+    let proof: Vec<_> = proof.split('.').collect();
+    let (signature, document) = if asked.starts_with("GET") {
+        let snapshot: Snapshot = serde_json::from_value(json!({
+            "format": FORMAT, "generation": "9f3c5a0b7d21e846", "version": 1,
+            "request": proof[2], "issued_at": 1, "lease_seconds": lease_seconds,
+            "network": {"name": "home", "prefix": PREFIX},
+            "device": {"id": 1, "name": "laptop", "path_id": proof[0],
+                "address": "10.77.0.2", "publishes": []},
+            "stun_server": null, "relay": null, "peers": [], "rules": []
+        }))
+        .unwrap();
+        let signed = snapshot.sign(key);
+        (signed.signature.to_string(), signed.document)
+    } else {
+        let registered = json!({"device": 1, "state": "approved"});
+        ("none".into(), registered.to_string().into_bytes())
+    };
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nconnection: close\r\nmeshnet-signature: {signature}\r\ncontent-length: {}\r\n\r\n",
+        document.len()
+    );
+    stream
+        .write_all(&[head.as_bytes(), &document].concat())
+        .await?;
+    stream.shutdown().await
+}
+
+async fn approve(server: &TestServer, folder: &Path) {
+    let (waiting, _) = join(folder, &server.join, 3);
+    let fingerprint = waiting
+        .lines()
+        .find_map(|line| line.strip_prefix("device fingerprint: "))
+        .unwrap();
+    let body = json!({"fingerprint": fingerprint});
+    let (status, answer) = server
+        .admin("POST", "/v1/admin/devices/1/approve", body)
+        .await;
+    assert_eq!(status, 200, "{answer}");
+}
+
+/// The way to a server, which can be cut.
+struct Line {
+    join: Join,
+    cut: Arc<AtomicBool>,
+}
+
+impl Line {
+    async fn to(server: &Join) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let join = Join {
+            address: listener.local_addr().unwrap().to_string(),
+            ..server.clone()
+        };
+        let (cut, target) = (Arc::new(AtomicBool::new(false)), server.address.clone());
+        let is_cut = Arc::clone(&cut);
+        tokio::spawn(async move {
+            loop {
+                let (mut device, _) = listener.accept().await.unwrap();
+                if is_cut.load(Relaxed) {
+                    continue;
+                }
+                let target = target.clone();
+                tokio::spawn(async move {
+                    let mut server = TcpStream::connect(target).await.unwrap();
+                    let _ = copy_bidirectional(&mut device, &mut server).await;
+                });
+            }
+        });
+        Self { join, cut }
+    }
+
+    fn cut(&self, cut: bool) {
+        self.cut.store(cut, Relaxed);
     }
 }
 
-async fn wait_for(log: &Path, text: &str) {
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while !fs::read_to_string(log).unwrap().contains(text) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("missing {text}: {}", fs::read_to_string(log).unwrap()));
+struct Running {
+    child: Child,
+    folder: TestFolder,
+}
+
+impl Running {
+    fn connect(keys: &Path, line: &Join) -> Self {
+        static NUMBER: AtomicU32 = AtomicU32::new(0);
+        let number = NUMBER.fetch_add(1, Relaxed);
+        let folder = TestFolder::new(&format!("managed-output-{number}"));
+        fs::create_dir(&folder.0).unwrap();
+        let log = fs::File::create(folder.0.join("log")).unwrap();
+        let child = Command::new(AGENT)
+            .current_dir(keys)
+            .args(["connect", ".", &line.to_string(), "laptop", "--probe"])
+            .stderr(log.try_clone().unwrap())
+            .stdout(log)
+            .spawn()
+            .unwrap();
+        Self { child, folder }
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.folder.0.join("log")).unwrap()
+    }
+
+    async fn says(&self, text: &str) {
+        self.says_times(text, 1).await;
+    }
+
+    async fn says_times(&self, text: &str, times: usize) {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while self.log().matches(text).count() < times {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("missing {text}: {}", self.log()));
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 #[tokio::test]

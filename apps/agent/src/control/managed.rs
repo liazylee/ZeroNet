@@ -10,7 +10,7 @@ use std::{
 };
 
 use meshnet_agent::{
-    agent::{self, Parts},
+    agent::{self, Failure, Parts},
     card, clashes,
     lans::Found,
     local_networks::local_networks,
@@ -27,7 +27,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use super::{Client, Error, Grant, Mode, PATIENCE};
+use super::{Client, Error, Grant, Mode, NotAMember, PATIENCE};
+
+const ASK_EVERY: Duration = Duration::from_secs(5);
 
 // These clocks include sleep. A lease is measured from before the request,
 // independently of the wall clock and the answer's issued_at.
@@ -166,7 +168,7 @@ pub(super) async fn connect(
         let until_change = async {
             tokio::select! {
                 _ = &mut stop => {},
-                update = follow(client, &grant.snapshot, &expires) => next = Some(update),
+                update = follow(client, &grant.snapshot, &expires, &say) => next = Some(update),
             }
         };
         say(format!(
@@ -190,34 +192,66 @@ pub(super) async fn connect(
             status,
         };
         let (_, result) = agent::run_while(parts, &say, until_change, valid).await;
-        result?;
-        let Some(update) = next else { break };
-        grant = update?;
+        grant = match (next, result) {
+            (Some(update), _) => update?,
+            (None, Ok(())) => break,
+            // The engine is gone, and with it every permission. The card stays: without it,
+            // programs would send packets for the virtual network out unencrypted.
+            (None, Err(Failure::Expired)) => {
+                say("the lease ended. Nothing passes until the control server answers".into());
+                tokio::select! {
+                    _ = &mut stop => break,
+                    update = renew(client, &grant.snapshot, &say) => update?,
+                }
+            }
+            (None, Err(failure)) => return Err(failure.into()),
+        };
     }
     drop(system);
     log.flush();
     Ok(())
 }
 
-/// Reauthorize every five seconds. Never extend a lease with a delayed answer,
-/// or let a refusal leave the previous permissions running.
+/// Asks every five seconds, and returns when there is something new. The same position only
+/// renews the lease.
 async fn follow(
     client: &Client,
     held: &Snapshot,
     expires: &Cell<Duration>,
+    say: &impl Fn(String),
 ) -> Result<Grant, Error> {
     loop {
-        sleep(Duration::from_secs(5)).await;
-        let next = client
-            .snapshot(held.device.id, Some(held.position()))
-            .await?;
-        if now() >= expires.get() {
-            return Err("the previous lease expired".into());
-        }
+        let next = renew(client, held, say).await?;
         if next.snapshot.position() != held.position() {
             return Ok(next);
         }
         expires.set(next.expires);
+    }
+}
+
+/// Asks until there is a valid answer. A server that restarts or a lost connection takes
+/// nothing away: that is what the lease is for. Only "not a member" ends this.
+async fn renew(client: &Client, held: &Snapshot, say: &impl Fn(String)) -> Result<Grant, Error> {
+    let mut failing = false;
+    loop {
+        sleep(ASK_EVERY).await;
+        match client.snapshot(held.device.id, Some(held.position())).await {
+            Ok(grant) => {
+                if failing {
+                    say("the control server answers again".into());
+                }
+                return Ok(grant);
+            }
+            Err(error) if error.is::<NotAMember>() => return Err(error),
+            Err(error) => {
+                if !failing {
+                    say(format!(
+                        "no valid answer from the control server, asking again: {error}"
+                    ));
+                }
+                failing = true;
+            }
+        }
     }
 }
 
