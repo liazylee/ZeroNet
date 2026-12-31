@@ -82,16 +82,19 @@ fn install_on(computer: &impl Computer) -> Result<State, String> {
             false => Ok(state),
         }
     })();
-    match (&result, &old) {
+    if result.is_err() {
+        // As it was. What fails here cannot be helped, and the first error says more.
+        if !was_there {
+            // Or it would start with Windows, although nobody has installed it.
+            let _ = computer.delete_service();
+        }
+        if adopted {
+            computer.undo_adopt();
+        }
+    }
+    match (&result, old) {
         (Ok(_), Some(_)) => computer.remove_old(),
         (Err(_), Some(_)) => {
-            // As it was. What fails here cannot be helped, and the first error says more.
-            if !was_there {
-                let _ = computer.delete_service();
-            }
-            if adopted {
-                computer.undo_adopt();
-            }
             let _ = computer.start_old();
         }
         (_, None) => {}
@@ -600,6 +603,28 @@ mod tests {
         }
         .install();
         assert!(steps.ends_with("look, start old"), "{steps}");
+    }
+
+    /// Nobody would expect it after a restart: the installer has said that it is not there.
+    #[test]
+    fn a_first_installation_that_fails_leaves_no_service() {
+        for fails_at in ["register", "start", "look"] {
+            let install = |is_registered| {
+                let computer = Pretend {
+                    fails_at,
+                    is_registered,
+                    ..Default::default()
+                };
+                let (result, steps) = computer.install();
+                assert_eq!(result.unwrap_err(), format!("{fails_at} failed"));
+                steps
+            };
+            let steps = install(false);
+            assert!(steps.ends_with(&format!("{fails_at}, delete")), "{steps}");
+            // One that was there before stays, for the programs from before.
+            let steps = install(true);
+            assert!(steps.ends_with(fails_at), "{steps}");
+        }
     }
 
     #[test]
