@@ -107,7 +107,23 @@ The relay may be given by name, and a name may have several addresses. A device 
 
 A device has one connection. If it logs in again, for example because it lost its network, the older connection ends at once. The relay takes 1,000 connections at a time and hangs up on the next one, so that it does not wait in vain. For that, **the system's limit of open files must be higher than the limit of connections**. On Linux it is usually 1,024, which is enough. (`ulimit -n` shows it.) With a lower one, newcomers get no answer until others leave.
 
-Every two seconds the relay prints what has changed: how many devices are connected, and a line for each direction in which something was sent. The numbers are totals since the start, so the last line about a direction says everything about it:
+**The list of pairs** may change while the relay runs. `--allow <path_id>:<path_id>` on the command line names one pair, and that one stays until the relay ends. `--allow-from <file>` names a text file with more of them. The relay allows both. The file has one pair per line, written as for `--allow`. Empty lines and lines that start with `#` do not count, and an empty file means no pairs:
+
+```text
+# laptop and server
+<path_id>:<path_id>
+```
+
+The relay looks at the file once a second. If it has changed, the whole new list counts from then on, and the relay prints how many pairs are in it:
+
+- A pair that was on the list before does not notice. Its connections and its totals go on.
+- A new pair works at once, also between devices that are connected already.
+- A pair that is gone stops at once. A device that is in no pair any more is disconnected, and cannot log in again.
+- **If the file is missing or cannot be read, or if one line in it is not a pair, nothing changes.** The last good list stays, because a typing error must not cut everybody off. The relay prints the reason, once. If that happens at the start, it runs with the pairs from `--allow` alone, until there is a file that it can use.
+
+Whoever changes the file should write the new list to another file in the same folder, and then rename that. Otherwise the relay may read half a list and take it for the whole one.
+
+Every two seconds the relay prints what has changed: how many devices are connected, and a line for each direction in which something was sent. The numbers are totals since the pair came on the list, so the last line about a direction says everything about it:
 
 ```text
 2 connected, 0 logins refused, 0 frames refused
@@ -230,7 +246,7 @@ The tests, on Linux or Windows:
 cargo test -p meshnet-connectivity -p meshnet-relay
 ```
 
-Expect 82 passes on Linux: 22 for formats, signatures and the real socket, 33 for path logic, 12 for the relay and the whole thing together, 15 for its [TLS](08-relay-tls.md) and its program. Seven of them are only for Linux, so on Windows we expect 75.
+Expect 87 passes on Linux: 23 for formats, signatures and the real socket, 33 for path logic, 15 for the relay and the whole thing together, 16 for its [TLS](08-relay-tls.md) and its program. Seven of them are only for Linux, so 80 are left on Windows. One of those is known to fail there: `it_serves_everybody_while_nobody_reads_its_output`.
 
 ### Two traps we fell into
 
@@ -260,6 +276,8 @@ Expect 82 passes on Linux: 22 for formats, signatures and the real socket, 33 fo
 | Full packets pass a link of 1,300 bytes, also when a firewall drops the message "packet too big" | Linux lab, IPv4; before, all of them were lost there while small ones arrived |
 | STUN reads the official samples (RFC 5769) and survives damaged input | Tests, Windows and Linux |
 | Relay refuses unknown devices, false identities, forbidden pairs and oversized frames; a stalled device does not delay others | Tests over local connections, Windows and Linux |
+| A changed list of pairs counts for connections that are open: a new pair works, one that is gone stops, one that stays keeps its connections and its totals, and a device without a pair is disconnected, also if it logs in at that very moment | Tests over local connections, and one without a network for that moment, Windows and Linux |
+| A missing file with pairs, or one with a wrong line, changes nothing, and the relay says so once | Test that starts the program, Windows and Linux |
 | A device that sends and never reads costs the relay little memory (125 MB of pings, less than 40 MB), and holds one connection, not several | Tests over local connections, Linux; before the repair it cost as much memory as it sent |
 | A relay whose first address leads nowhere is reached in 0.3 s, and one whose name comes from the second name server in 5 s; before, never. If another program answers at the first address, the relay is reached with the next attempt. A program that waits for a name server can still end at once | Linux lab; the first also by tests, Linux |
 | A full relay hangs up on newcomers at once, with Linux's usual limit of open files | Test that starts the program, Linux |
@@ -284,7 +302,7 @@ Expect 82 passes on Linux: 22 for formats, signatures and the real socket, 33 fo
 - After a device restarts, someone in the middle can replay an old genuine list to it, until the next real one arrives. That costs a few pings.
 - Strangers can use up the relay's 1,000 connection slots for up to 5 seconds at a time, because a slot is taken before login. A public relay also needs a limit per address.
 - **The relay's log grows with every pair that is connected**, even when nobody uses the network, because the probes count as well: about 100 MB a day for 40 such pairs. Pairs that are not connected cost next to nothing. If you keep the log, let something such as `logrotate` limit it.
-- The relay limits connections and frame size, but not bandwidth. Its list of pairs is fixed at start.
+- The relay limits connections and frame size, but not bandwidth.
 - If the relay connection dies silently, we may need up to 30 seconds to notice.
 - Probing costs each side roughly 470 bytes per second per direct peer, about 40 MB a day. Too much for phones or large networks.
 - **An IPv6 path with a link smaller than 1,360 bytes loses every full packet if a firewall drops the message "packet too big".** The small probes still get through, so the path counts as good. IPv6 routers never split a packet. For IPv4 we let them do that.

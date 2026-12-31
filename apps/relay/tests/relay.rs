@@ -206,6 +206,68 @@ async fn a_second_login_replaces_the_first() {
     );
 }
 
+#[tokio::test]
+async fn a_changed_list_counts_for_open_connections() {
+    let [alice, bob, carol, dave] = people();
+    let pair = |one: &Identity, other: &Identity| (one.id(), other.id());
+    let start_with = vec![pair(&alice, &bob), pair(&carol, &dave)];
+    let (relay, address) = start(Config::new(NAME, start_with), Acceptor::plain()).await;
+    let mut a = login(address, &alice, NAME).await.unwrap();
+    let mut b = login(address, &bob, NAME).await.unwrap();
+    let mut c = login(address, &carol, NAME).await.unwrap();
+    let mut d = login(address, &dave, NAME).await.unwrap();
+    send(&mut a, &bob, b"one").await;
+    assert_eq!(receive(&mut b).await, Some((alice.id(), b"one".to_vec())));
+
+    // A new pair, whose devices are both here already.
+    let [ab, ac, cd] = [
+        pair(&bob, &alice), // the other way round is the same pair
+        pair(&alice, &carol),
+        pair(&carol, &dave),
+    ];
+    relay.allow(&[ab, ac, cd]);
+    send(&mut a, &carol, b"new").await;
+    assert_eq!(receive(&mut c).await, Some((alice.id(), b"new".to_vec())));
+
+    // It is gone again. Both devices are still in another pair.
+    relay.allow(&[cd, ab]);
+    send(&mut a, &carol, b"too late").await;
+    send(&mut a, &bob, b"two").await;
+    assert_eq!(receive(&mut b).await, Some((alice.id(), b"two".to_vec())));
+    assert_eq!(relay.refused_frames(), 1);
+    assert_eq!(relay.traffic(alice.id(), carol.id()), None);
+    send(&mut d, &carol, b"hi").await;
+    assert_eq!(receive(&mut c).await, Some((dave.id(), b"hi".to_vec())));
+
+    let both = Traffic {
+        frames: 2,
+        bytes: 6,
+        dropped: 0,
+    };
+    assert_eq!(relay.traffic(alice.id(), bob.id()), Some(both));
+    assert_eq!(relay.connected(), 4);
+}
+
+#[tokio::test]
+async fn a_device_in_no_pair_any_more_is_disconnected() {
+    let [alice, bob, carol] = people();
+    let pairs = [(alice.id(), bob.id()), (alice.id(), carol.id())];
+    let (relay, address) = start(Config::new(NAME, pairs.to_vec()), Acceptor::plain()).await;
+    let mut a = login(address, &alice, NAME).await.unwrap();
+    let mut b = login(address, &bob, NAME).await.unwrap();
+    let mut c = login(address, &carol, NAME).await.unwrap();
+
+    relay.allow(&pairs[..1]);
+    assert_eq!(receive(&mut c).await, None, "the connection ends");
+    assert!(login(address, &carol, NAME).await.is_none(), "unknown now");
+    assert_eq!(relay.connected(), 2);
+    send(&mut a, &bob, b"hello").await;
+    assert_eq!(receive(&mut b).await, Some((alice.id(), b"hello".to_vec())));
+
+    relay.allow(&pairs);
+    assert!(login(address, &carol, NAME).await.is_some(), "known again");
+}
+
 /// A device that logs in and then never reads. What it sends goes past the WebSocket library,
 /// which would answer and read for it.
 async fn deaf(relay: SocketAddr, identity: &Identity) -> Stream {
