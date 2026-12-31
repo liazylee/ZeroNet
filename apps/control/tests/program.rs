@@ -834,7 +834,8 @@ fn a_relay_behind_a_gateway_is_said_and_stops_nothing() {
     child.wait().unwrap();
     let said = said.join("\n");
     assert!(said.contains("ready: network"), "{said}");
-    let warning = "warning: rule 1 is about addresses that include 192.168.10.5:8080";
+    let warning =
+        "warning: rule 1 in the network home is about addresses that include 192.168.10.5:8080";
     assert!(said.contains(warning) && !said.contains("rule 2"), "{said}");
 
     // And after a backup was put back, the admin sees what is published again.
