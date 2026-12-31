@@ -8,6 +8,8 @@ MeshNet is a learning project: build a mesh VPN to understand the technology and
 | `docs/TODO/` | **Designed, not built.** The original plan (Chinese). |
 | `docs/source/` | The original PRD, never edited. |
 | `records/decisions/` | Which approaches were compared before building, and why one won. |
+| `records/acceptance/` | What was measured on real devices (Chinese). |
+| `ops/runbooks/` | Step by step for whoever runs a network (Chinese). |
 
 ## Built so far
 
@@ -17,18 +19,22 @@ MeshNet is a learning project: build a mesh VPN to understand the technology and
 | 2 | [Finding a path](features/02-finding-a-path.md) | Direct connection with relay fallback; live demo with simulated routers on Linux |
 | 3 | [Addresses and access rules](features/03-addresses-and-access.md) | Decision logic on Windows and Linux; access rules are applied by the engine |
 | 4 | [The engine](features/04-engine.md) | Joins identity, access rules and tunnel; tested in memory on Windows and Linux |
-| 5 | [The agent](features/05-agent.md) | The first program you can run; works in the Linux lab, its network card is untested on Windows |
-| 6 | [The control server](features/06-control-server.md) | Knows who is in the network, also behind gateways, and is protected by TLS; runs on Linux (on Windows only its tests have run), but only an example program talks to it so far |
+| 5 | [The agent](features/05-agent.md) | The program on each device; works in the Linux lab, and with a real network card on Linux and macOS. The card is untested on Windows |
+| 6 | [The control server](features/06-control-server.md) | Knows who is in the network, also behind gateways, and is protected by TLS; runs on Linux, also on a real server (on Windows only its tests have run) |
 | 7 | [The subnet gateway](features/07-subnet-gateway.md) | Reaches machines that cannot run MeshNet, through a Linux gateway; works in the Linux lab |
 | 8 | [TLS for the relay](features/08-relay-tls.md) | TLS 1.3 with a self-made certificate that every device knows; tested on Windows and Linux, attacked in the Linux lab |
 | 9 | [Asking the running agent](features/09-status-and-diagnose.md) | `meshnet status`, `peers`, `diagnose`, and a warning about networks with the same addresses; works in the Linux lab, a real agent on Windows is untested |
+| 10 | [Joining a managed network](features/10-managed-connections.md) | One command, an approval, and rights that change while the device runs; tried with three real devices through a public domain |
 
 ## What is open
 
-The next step is to let the agent use the control server. Until then configs are still copied by hand. The server has everything for that since it knows networks behind [gateways](features/07-subnet-gateway.md). What is missing, in this order:
+Three devices can [join a network](features/10-managed-connections.md) that an admin runs. What is missing, in this order:
 
-1. An agent that registers, asks for its snapshot instead of reading a file, and stops when the lease has ended. The example `apps/control/examples/device.rs` shows the conversation. For networks behind gateways the [contract](../contracts/device-sync/README.md#networks-behind-a-gateway) asks for things that the agent does not do yet: a permission on the gateway itself, leaving out single networks instead of refusing everything, and adding new routes before it takes old ones away.
-2. A relay that hears from the server who may talk to whom, instead of a fixed list.
+1. **Real network cards on all three systems at once.** Windows has never created one. The [record](../records/acceptance/managed-trio.md) has a place for the result, and the owner has [four questions](TODO/17-三端组网待确认.md) to answer.
+2. **The first run of the installers**, with a restart of each computer.
+3. **A new version that does not interrupt everybody.** Today each change builds the engine anew, so all sessions start again and open conversations are forgotten.
+4. **Networks behind gateways for managed devices.** The [contract](../contracts/device-sync/README.md#networks-behind-a-gateway) asks for things that the agent does not do yet: a permission on the gateway itself, leaving out single networks instead of refusing everything, and adding new routes before it takes old ones away. Until then such networks need [config files](features/07-subnet-gateway.md).
+5. **A relay that hears from the server who may talk to whom.** Now `meshnet-admin` writes its list and restarts it.
 
 Smaller things, each explained on its page:
 
@@ -43,8 +49,11 @@ Smaller things, each explained on its page:
 | Strangers can take all places of the control server for up to 15 seconds at a time, again and again. One member can take a quarter of them | [06](features/06-control-server.md) |
 | An `unreachable` or `blackhole` route in the table `default` keeps the way to a published network closed, though the kernel would ask it last | [07](features/07-subnet-gateway.md) |
 | If the clocks of two devices were both set back, an attacker with recordings can keep them apart | [04](features/04-engine.md) |
-| No real network card yet on Windows, none at all on macOS; nothing tried on the real internet. The automatic tests ran on Windows again on 2026-12-31, with two failures (below) | [05](features/05-agent.md) |
-| No system service, no installer, no web page | [plan](TODO/12-开发顺序与验证计划.md) |
+| Any HTTP 403 ends a managed agent, also one that a proxy in front of the control server made | [10](features/10-managed-connections.md) |
+| `meshnet status` says "not running" while a managed agent waits for its approval, or after its lease has ended | [10](features/10-managed-connections.md) |
+| On macOS `meshnet` still advises that the agent does not run there | [09](features/09-status-and-diagnose.md) |
+| The automatic tests ran on Windows again on 2026-12-31, with two failures (below) | |
+| No web page | [plan](TODO/12-开发顺序与验证计划.md) |
 
 **On Windows two tests always fail**, seen when everything ran there again on 2026-12-31. Both pass on Linux. Both are about somebody who does not read, and expect the system to hold back whoever writes. Windows probably takes more into its own memory than they assume; we have not looked closer.
 
@@ -105,7 +114,7 @@ cargo test --workspace
 cargo test --release --workspace -- --ignored   # the slow ones, about four minutes
 ```
 
-On macOS nothing has ever been run. The compiler accepts everything for Apple Silicon. `meshnet-agent run` says that it is not supported there.
+On macOS only a part has run, on one Mac with Apple Silicon: the tests of the agent, the engine, the path finder and `control-domain`, and the agent itself with `connect`. The other tests, and `meshnet-agent run` with a config file, have never been tried there.
 
 ## The original plan
 

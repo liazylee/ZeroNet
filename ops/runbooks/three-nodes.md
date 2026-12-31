@@ -1,124 +1,225 @@
-# Windows、Linux 和 Mac 加入同一网络
+# 三台设备组网：一台服务器，Windows、Linux、Mac 加入
 
-适用于本次试验包。使用自有 VPS 的公网 IPv4、独立控制端、固定中继和三台设备。每个控制端目录对应一个网络。先用临时测试网络，勿承载敏感业务。程序未经过安全审计。
+管理员在一台公网服务器上建网，每台设备只用一行命令加入。原理见[功能说明（英文）](../../docs/features/10-managed-connections.md)，实测结果见[验收记录](../../records/acceptance/managed-trio.md)。
 
-## 1. 准备文件与端口
+**使用前须知**
 
-| 位置 | 使用的目录 | 要求 |
+- 程序未经安全审计，不要用来保护重要数据。
+- **安装脚本刚写好，还没有在任何一台机器上运行过。** 遇到问题先用第 4 节的前台方式。
+- Windows 系统网卡、三台同时使用系统网卡，都还没有验证。
+- 服务器这套文件已在一台 VPS 上运行过。第 1 节的命令按这些文件整理，没有逐条照抄重跑。
+
+文中 `mesh.example.org` 换成自己的域名，`VPS_IP` 换成服务器公网 IPv4，`10.214.87.0/24` 换成一个与所有设备现有网络都不重叠的私有网段。
+
+## 1. 准备服务器
+
+需要 Linux、systemd、nginx、Python 3.10 以上，以及指向该服务器的域名。以下命令都以 root 在仓库目录执行。
+
+| 端口 | 用途 | 外部可达 |
 |---|---|---|
-| Windows x64 | `windows-x64` | PowerShell。原生模式还需管理员终端及放在 exe 旁的可信 x64 Wintun DLL |
-| Linux x64 | `linux-x64` | 本次使用 Ubuntu 24.04 的 WSL2。原生模式需可用的 `/dev/net/tun` 和网卡管理权限 |
-| Mac Apple Silicon | `macos-arm64` | 原生模式需有权创建和配置 `utun90`。本次只验证了探测模式 |
-| VPS | `linux-x64` | Python 3.10+ 和非特权账户。测试时使用 Ubuntu 24.04 |
+| TCP 443 | nginx，只转发设备用的两个页面 | 是，可经 Cloudflare 等代理 |
+| TCP 80 | 签发证书，其余跳转到 443 | 是 |
+| TCP 28080 | 中继，TLS，设备核对证书指纹 | 是，直连 `VPS_IP` |
+| UDP 23478 | STUN | 是，直连 `VPS_IP` |
+| TCP 8070 | 控制端，只监听 127.0.0.1 | **否** |
 
-在每台机器各自的目录中执行。解压后 Linux 和 Mac 可能需要 `chmod +x meshnet-agent`。VPS 还需 `chmod +x meshnet-control meshnet-relay`。不要把自己的设备密钥、控制端目录或令牌复制给其他设备。Windows 应选只有本人和管理员能访问的目录。
+中继和 STUN 不是 HTTP，Cloudflare 这类网站代理不会转发，所以设备直接访问服务器 IP。同一网络的成员都会知道这个 IP。
 
-下文用 TCP 28443 提供 HTTPS 控制服务，TCP 28080 提供 TLS 中继，UDP 23478 提供 STUN。确认 VPS 这些端口空闲、三台设备可达，并将外部访问限制在测试所需范围。中继按设备对白名单转发。STUN 不查白名单。现有网站可继续使用 443。
-
-## 2. 管理员建网
-
-在 VPS 上用同一普通账户操作。在每个管理终端先进入 `linux-x64`，设置以下变量。
+### 1.1 程序、账户和网络
 
 ```sh
-umask 077
-export MESHNET_CONTROL=./meshnet-control
-export MESHNET_ADMIN_ADDRESS=127.0.0.1:28443
+cargo build --release --locked -p meshnet-control -p meshnet-relay
+
+useradd --system --user-group --home-dir /var/lib/meshnet --shell /usr/sbin/nologin meshnet
+install -d -o meshnet -g meshnet -m 700 /var/lib/meshnet
+install -d /opt/meshnet
+install -m 755 target/release/meshnet-control target/release/meshnet-relay /opt/meshnet/
+install -m 644 ops/mesh_admin.py /opt/meshnet/
+install -m 755 deploy/single-vps/meshnet-admin /usr/local/sbin/
+install -m 644 deploy/single-vps/meshnet-control.service deploy/single-vps/meshnet-relay.service /etc/systemd/system/
+systemctl daemon-reload
+
+meshnet-admin init home 10.214.87.0/24
 ```
 
-选择与三台机器现有路由都不重叠的私有网段。下面的初始化每个新网络只做一次。
+`init` 每个网络只做一次，网段以后不能改。管理令牌存在 `/var/lib/meshnet/control/admin.token`，不要外传。
+
+### 1.2 告诉设备中继在哪里
+
+先生成中继证书，再把它的指纹写进控制端设置。`name` 必须是 `meshnet-relay`，与 `meshnet-relay.service` 一致。
 
 ```sh
-python3 mesh_admin.py control init trio 10.214.87.0/24
-./meshnet-relay new-certificate relay
-```
-
-管理令牌保存在 `control/admin.token`。保留完整的 `control` 和 `relay` 目录，限制读取权限。管理脚本会在发出令牌前核对本机 `control/tls.crt`。中继命令单独打印的 `tls = [...]` 是公开信息。
-
-编辑新生成的 `control/control.toml`。把两处 `VPS_IP` 换为同一个实际公网 IPv4，将 `sha256:...` 换为上一步中继打印的完整指纹。中继名字要和第 4 步相同。
-
-```toml
-listen = "0.0.0.0:28443"
-lease_minutes = 5
+tls=$(runuser -u meshnet -- /opt/meshnet/meshnet-relay new-certificate /var/lib/meshnet/relay)
+cat >> /var/lib/meshnet/control/control.toml <<END
 stun_server = "VPS_IP:23478"
-relay = { address = "VPS_IP:28080", name = "mesh.example.org", tls = ["sha256:..."] }
+relay = { address = "VPS_IP:28080", name = "meshnet-relay", $tls }
+END
+systemctl enable --now meshnet-control meshnet-relay
+systemctl status meshnet-control meshnet-relay
 ```
 
-在第一个终端运行 `./meshnet-control run control` 并保持前台运行。复制 `devices join with` 后面的完整 HTTPS 行。若出现 `<address of this computer>`，只把这段替换为 VPS 公网 IPv4。保留端口、井号、服务端公钥和证书指纹。通过可信渠道发给设备所有者。此行使用控制端自己的证书。
+同一文件里的 `lease_minutes` 是租约，默认 1440 分钟。设备与控制端失联超过这个时间就停止通信。反过来，被移除的设备最多还能在这段时间里访问同样失联的设备。最小 5 分钟。改完执行 `systemctl restart meshnet-control`，几秒的重启不影响已连接的设备。
 
-## 3. 三台设备各自申请加入
+### 1.3 nginx
 
-每台新设备只需生成一次密钥。已有 `node` 目录就复用。保存输出中 `path_id` 的 64 位十六进制值，交给中继管理员。勿发送 `path.key` 或 `tunnel.key` 文件。
+控制端第一次启动后才有 `tls.crt`，所以这一步放在后面。
 
-Windows PowerShell
+```sh
+domain=mesh.example.org
+install -m 644 deploy/single-vps/nginx-upstream.conf /etc/nginx/snippets/meshnet-control.conf
+sed "s/mesh\.example\.org/$domain/g" deploy/single-vps/nginx.conf > /etc/nginx/sites-available/$domain
+```
+
+站点文件引用 `/etc/letsencrypt/live/<域名>/` 下的证书，没有证书时 nginx 不接受它。先按这台服务器已有的方式签发。若没有现成方式，可先只启用文件里 80 端口那一段，用 `certbot certonly --webroot -w /var/www/<域名> -d <域名>` 签发，再启用整份文件。然后：
+
+```sh
+ln -s /etc/nginx/sites-available/$domain /etc/nginx/sites-enabled/
+nginx -t && systemctl reload nginx
+```
+
+> **注意**　nginx 会读取 `/var/lib/meshnet/control/tls.crt`。站点启用期间如果删掉这个目录，下一次 nginx 重新加载会失败，**影响这台服务器上的所有网站**。先停用站点，再删目录，见第 6 节。
+
+若域名经过 Cloudflare 等代理，请让 `/v1/device/` 不受人机验证和防火墙规则影响。代理返回的任何 HTTP 403 都会被设备当作“被拒绝”而退出。
+
+### 1.4 检查并取得加入行
+
+在服务器以外的电脑上检查。应依次得到 `MeshNet control server`、`404`、连接失败：
+
+```sh
+curl https://mesh.example.org/
+curl -s -o /dev/null -w '%{http_code}\n' https://mesh.example.org/v1/admin/devices
+curl -m 5 https://VPS_IP:8070/
+```
+
+控制端日志里的那行只适用于本机。对外的加入行用同一个服务器公钥，换成域名和 `public-ca`，在服务器上生成：
+
+```sh
+journalctl -u meshnet-control -o cat |
+  sed -n 's/^devices join with .*#\([0-9a-f]\{64\}\),.*/https:\/\/mesh.example.org:443#\1,public-ca/p' | tail -n 1
+```
+
+把整行发给设备使用者。它不是密码，拿到的人只能申请，仍需批准。但要走可信渠道：行被人换掉，设备就会加入别人的网络。
+
+## 2. 每台设备加入
+
+解开对应系统的安装包，在它的目录里运行**一行命令**。脚本安装后台服务，开机自动连接，意外退出后会重启。加入行必须加单引号。最后的名称可以省略，默认取电脑名，只能用小写字母、数字和连字符。安装包里有安装脚本、`meshnet-agent` 和 `meshnet`，Windows 还需要 [wintun.net](https://www.wintun.net) 的 x64 `wintun.dll`。
+
+| 系统 | 命令 |
+|---|---|
+| Windows，管理员 PowerShell | `.\install.ps1 -Join '加入行' -Name windows` |
+| Linux | `sudo ./install.sh '加入行' linux` |
+| macOS | `sudo ./install.sh '加入行' mac` |
+
+脚本最后显示**指纹**，把它告诉管理员。批准后设备自动连接，不需要重跑。之后也能在日志里找到 `device fingerprint`：
+
+| 系统 | 看日志 | 密钥和设置 |
+|---|---|---|
+| Windows，计划任务 `MeshNet` | `Get-Content C:\ProgramData\MeshNet\agent.log -Tail 20` | `C:\ProgramData\MeshNet\node`，程序在 `C:\Program Files\MeshNet` |
+| Linux，服务 `meshnet-agent` | `journalctl -u meshnet-agent -n 20` | `/var/lib/meshnet-agent/node`，`/etc/meshnet-agent.env` |
+| macOS，LaunchDaemon `net.meshnet.agent` | `sudo tail -n 20 /Library/Logs/MeshNet/agent.log` | `/Library/Application Support/MeshNet` |
+
+`node` 目录里的两个密钥就是设备的身份。不要复制到别的设备，也不要发给任何人。
+
+Windows 安装脚本还会加一条防火墙规则 `MeshNet ping`，只允许虚拟网段 ping 本机。它要等连接成功才知道网段，所以如果批准得晚，脚本会提示再运行一次。其他服务仍受各系统自己的防火墙限制。
+
+## 3. 批准和授权
+
+在服务器上以 root 执行。设备编号和规则编号以命令输出为准。
+
+```sh
+meshnet-admin list
+```
+
+```text
+ID NAME STATE FINGERPRINT ADDRESS
+1 windows pending 8128-c9aa-e0c9-08d7-f006 -
+```
+
+**逐台核对指纹**，要和那台设备自己屏幕或日志上显示的完全一致。不一致就不要批准。
+
+```sh
+meshnet-admin approve 1 8128-c9aa-e0c9-08d7-f006
+```
+
+三台都批准后，允许它们互相 ping。没有规则时，成员之间什么都不能访问：
+
+```sh
+meshnet-admin allow-ping 1 2 3
+```
+
+| 命令 | 作用 |
+|---|---|
+| `meshnet-admin list` | 所有设备、状态、指纹、虚拟地址 |
+| `meshnet-admin approve 编号 指纹` | 批准设备并分配地址 |
+| `meshnet-admin allow-ping 1 2 3` | 列出的设备两两互相 ping，每个方向一条规则 |
+| `meshnet-admin allow 2 3 tcp/22` | 设备 2 可访问设备 3 的 TCP 22，**只有这个方向**。也可写 `udp/5000-5010`、`tcp`、`udp`、`ping` |
+| `meshnet-admin rules` | 所有规则及编号 |
+| `meshnet-admin remove-rule 编号` | 删除一条规则 |
+| `meshnet-admin remove 编号` | 移除设备并删除它的所有规则。它仍可能继续申请，只有再次 `approve` 才能回来，届时地址会变，规则要重新添加 |
+
+设备约五秒内收到变化。每次变化都会重建加密会话，可能丢几秒的包，正在进行的下载可能中断。`meshnet-admin` 随后更新中继的设备对名单，只有名单变了才重启中继。
+
+### 检查是否连通
+
+日志依次出现 `is approved`、`using signed snapshot`、`encrypted session ready`。`path is direct` 是直连，`path is relay` 是经服务器中继。然后 ping 对方的虚拟地址：
+
+```sh
+ping 10.214.87.3
+```
+
+还可以用 `meshnet status`、`meshnet peers`、`meshnet diagnose` 查看本机 Agent。Windows 上写 `& 'C:\Program Files\MeshNet\meshnet.exe' status`。
+
+## 4. 不安装，先在前台试
+
+在终端里运行，按 Ctrl-C 停止，不改动开机启动。第一次运行会在 `node` 目录生成密钥。
 
 ```powershell
-$join = '替换为完整的 HTTPS 行'
-.\meshnet-agent.exe keygen node
-.\meshnet-agent.exe join node $join windows
+.\meshnet-agent.exe connect node '加入行' windows
 ```
-
-Linux 和 Mac 分别执行，Mac 把 `name=linux` 改为 `name=mac`。
 
 ```sh
-join='替换为完整的 HTTPS 行'
-name=linux
-./meshnet-agent keygen node
-./meshnet-agent join node "$join" "$name"
+sudo ./meshnet-agent connect node '加入行' linux
 ```
 
-首次显示本机指纹、设备编号和 `pending`，退出码为 3。管理员须分别和这三台机器屏幕上的指纹核对。重复申请不会新增设备。
+- 创建网卡需要管理员权限。Windows 还需要 `wintun.dll` 在 exe 旁边。
+- **没有管理员权限**时在末尾加 `--probe`。Agent 自己收发加密的 ping，日志出现 `ping reply from`。系统里的其他程序不能使用这个网络。
+- `join` 代替 `connect` 只申请和预览，不连接。退出码 3 表示仍在等待批准。它要求先用 `meshnet-agent keygen node` 生成密钥。
+- 前台和已安装的服务不要同时运行，两者会争用同一块网卡。
 
-## 4. 审批、授权和启动中继
+## 5. 出问题时
 
-在 VPS 的第二个终端设置第 2 步的环境变量，执行 `python3 mesh_admin.py control list`。用实际编号和各设备显示的指纹替换示例参数。只批准核对一致的设备。
-
-```sh
-python3 mesh_admin.py control approve 1 WINDOWS_FP
-python3 mesh_admin.py control approve 2 MAC_FP
-python3 mesh_admin.py control approve 3 LINUX_FP
-python3 mesh_admin.py control allow-ping 1 2 3
-```
-
-最后一条命令建立六条单向 ping 规则，重复运行复用已有规则。记下输出的规则编号。这里只允许 ICMP Echo。SSH、文件共享等还需要相应的访问规则。
-
-把以下三个变量换成第 3 步收到的公开 `path_id`。保持中继前台运行。
-
-```sh
-w='WINDOWS_PATH_ID'
-m='MAC_PATH_ID'
-l='LINUX_PATH_ID'
-./meshnet-relay --tls relay --listen 0.0.0.0:28080 --stun 0.0.0.0:23478 --name mesh.example.org --allow "$w:$m" --allow "$w:$l" --allow "$m:$l"
-```
-
-## 5. 建立连接
-
-在设备各自的终端用相同参数重跑 `join` 可检查审批和地址。看到 `verified snapshot` 只表示预览成功。接下来使用 `connect`，保留前台进程。
-
-| 机器 | 本次试验的启动命令 |
+| 看到 | 含义和处理 |
 |---|---|
-| Windows | ` .\meshnet-agent.exe connect node $join windows --probe ` |
-| Mac | `./meshnet-agent connect node "$join" mac --probe` |
-| Linux 在有权限的终端 | `./meshnet-agent connect node "$join" linux` |
+| `is pending` | 等管理员批准，不用重跑 |
+| `cannot sign in yet, trying again` | 还连不上控制端，会一直重试。检查网络、域名和 nginx |
+| `no valid answer from the control server` | 控制端暂时不可用。**现有连接继续**，直到租约结束 |
+| `the lease ended. Nothing passes` | 失联超过租约，通信已停。网卡保留，控制端恢复后自动继续。此时 `meshnet status` 会说没有运行 |
+| `HTTP 403 Forbidden (removed)`、`is removed` 或 `is rejected` | 已被移除或拒绝，Agent 退出。要恢复，请管理员核对指纹后再次 `approve`，前台运行的需重新启动 |
+| `HTTP 403 Forbidden (unexpected_response)` | 403 不是控制端发的，多半来自前面的代理。检查它的防护规则 |
+| `HTTP 409 Conflict (other_tunnel_key)` | `node` 里的两个密钥不是原来的一对。恢复原文件，或换新目录重新申请 |
+| 批准时出现 `HTTP 409 (name_taken)` | 已有同名成员。先移除旧设备，或让新设备换一个密钥目录和名称重新申请 |
+| `relay: still not connected` | 检查 `VPS_IP`、TCP 28080 和 `control.toml` 里的证书指纹 |
+| 有会话但访问不了 | 缺规则，方向反了，或对方系统防火墙拦截 |
 
-带 `--probe` 时，Agent 自动发出、接收并检查加密的虚拟 ping。Windows 和 Mac 应各自看到来自另外两个虚拟地址的 `ping reply from`。该模式不创建系统网卡，系统里的其他程序无法经此模式访问对端。
+Agent 退出后网卡消失，发往虚拟网段的包会走普通路由，**没有加密**。先停止依赖虚拟地址的程序，再停 Agent。
 
-在 Linux 第二个终端，用实际获批地址执行以下命令。
+## 6. 卸载和拆除
 
-```sh
-ping -I meshnet0 -c 4 -W 1 10.214.87.2
-ping -I meshnet0 -c 4 -W 1 10.214.87.3
+设备上卸载。密钥会保留，再次安装仍是同一台设备。不再使用时，请管理员执行 `meshnet-admin remove`。
+
+```powershell
+.\install.ps1 -Uninstall
 ```
 
-等到 `encrypted session ready` 后再统计。日志中的 `path is direct` 指当前经 UDP 直连，`path is relay` 指经 VPS。更新规则时会重新握手，可能短暂丢包。
+```sh
+sudo ./install.sh --uninstall
+```
 
-如需系统网卡，停止探测进程，在有网卡管理权限的终端去掉 `--probe`。Windows 还需可信的 Wintun。Mac 可在设备所有者认可后从本机执行 `sudo ./meshnet-agent connect node "$join" mac`。本次两台设备的原生模式均未验收。关闭程序后系统恢复普通路由，先停止依赖虚拟地址的应用。
+拆除服务器时**顺序不能变**，最后一步删除整个网络且无法恢复：
 
-## 6. 撤权和停止
-
-在新的管理终端设置第 2 步的环境变量。只在一次性测试网络上做移除试验。
-
-* `python3 mesh_admin.py control remove-rule 6` 删除指定规则。核实编号对应的方向。其余方向仍应连通。再次执行 `allow-ping` 可以补回。
-* `python3 mesh_admin.py control remove 2` 移除指定设备。它在下次同步收到 403 后退出，该身份不能再加入。其他成员会同步更新。中继白名单仍需人工更新并重启中继。
-* 用 Ctrl-C 结束设备、中继和控制端。确认临时端口、Linux 网卡和路由已释放。程序不会自动安装后台服务。
-
-本次连接使用直接访问 VPS 的 IP 和证书指纹。域名用作中继逻辑名称。已有 HTTPS 网站、DNS 和反向代理均未变更。试验环境已撤除，重新运行请从第 1 步开始，不复用旧证书或临时地址。
+```sh
+rm /etc/nginx/sites-enabled/mesh.example.org
+nginx -t && systemctl reload nginx
+systemctl disable --now meshnet-control meshnet-relay
+rm -r /var/lib/meshnet
+```
