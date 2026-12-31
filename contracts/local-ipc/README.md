@@ -1,3 +1,7 @@
+# The agent and other programs on this computer
+
+Two places. At the first one everybody may read [how the agent is](#the-conversation). At the second one, the service [takes commands](#commands), such as joining a space. Only the service has both: `meshnet-agent run` with a config file has the first one alone.
+
 # The status document
 
 How a program on this computer asks the running agent how it is. Version 1.
@@ -19,7 +23,7 @@ A client that has not taken all of it after two seconds is cut off, and the docu
 | macOS | the same at `/var/run/meshnet/agent.sock` | every local user |
 | Windows | named pipe `\\.\pipe\ProtectedPrefix\Administrators\MeshNet\agent`, from server to client only | every local user; no other computer |
 
-`meshnet-agent run <config> --socket <place>` moves it. An agent started with `connect` always uses the usual place, and answers only while it has a system card and a valid lease.
+`meshnet-agent run <config> --socket <place>` moves it. An agent started with `connect` always uses the usual place, and answers only while it has a system card and a valid lease. For the service this is the same, and its second place always answers.
 
 On Windows, open the pipe **for reading only** (`GENERIC_READ`), or you get "access denied" (5). If all ends are busy (231), wait a moment and try again.
 "Not found", and on Linux also "connection refused", mean that no agent is running.
@@ -128,3 +132,68 @@ set back; `unreadable` not a proper IPv4 packet; `ipv6` not supported, and norma
 ## What may change in version 1
 
 New fields may appear; ignore those you do not know. Everything else gets a new version number.
+
+# Commands
+
+How a program tells the service to join, leave or pause, and asks for its state. The types are in `crates/telemetry/src/command.rs`. Background: [decision 0015](../../records/decisions/0015-service-and-app.md).
+
+1. Connect.
+2. Write one line of JSON in UTF-8, at most 4096 bytes with the line feed at its end, within two seconds.
+3. Read until the end. That is one JSON document.
+
+| System | Place | Who may look | Who may change something |
+|---|---|---|---|
+| Windows | named pipe `\\.\pipe\ProtectedPrefix\Administrators\MeshNet\control`, both directions, bytes | administrators, the system, and whoever is logged in at this computer or by remote desktop. Others cannot connect | the same |
+| macOS | Unix stream socket `/var/run/meshnet/control.sock`, mode 0666 | every local user | root, and whoever sits at the computer: the owner of `/dev/console` |
+| Linux | `/run/meshnet/control.sock`, mode 0666 | every local user | root |
+
+`meshnet-agent service <folder> --socket <place> --commands <place>` moves both. On Windows, connect with "identification" as the highest impersonation level, or whoever answers could act in your name.
+
+| Line | What happens |
+|---|---|
+| `{"do":"look"}` | Nothing |
+| `{"do":"join","key":"mesh.example.org/AQ...","name":"desk"}` | Joins the space, and leaves the one before. `key` can be a [space key](../device-sync/README.md#the-space-key) or a join line. Without `name`, the device takes the name of the computer. The answer comes when the key is written down, not when the device is in |
+| `{"do":"leave"}` | Forgets the space. The keys of the device stay |
+| `{"do":"pause"}` | Nothing passes until `resume`, or until the service starts again |
+| `{"do":"resume"}` | |
+
+The answer to each of them:
+
+```json
+{
+  "refused": null,
+  "state": {
+    "release": "0.2.0",
+    "may_change": true,
+    "phase": "waiting",
+    "for_seconds": 12,
+    "why": "the admin has to approve this device",
+    "space": { "name": null, "server": "mesh.example.org:443" },
+    "device": { "name": "desk", "fingerprint": "0bfc-3b74-63db-366b-49de" },
+    "status": null
+  }
+}
+```
+
+| Field | Meaning |
+|---|---|
+| `refused` | `null`, or `{"kind": "not_allowed", "text": "..."}` if nothing was changed. The kinds: `not_allowed`, `bad_key`, `bad_name`, `no_space`, `not_understood`, `failed` |
+| `may_change` | Whether whoever asked may do more than look |
+| `phase` | See below |
+| `why` | For people, may be `null`. The words may change |
+| `space` | `null` if there is none. `name` is `null` until the control server has answered |
+| `device.fingerprint` | For the admin to compare. `null` until the device has keys |
+| `status` | The [document above](#the-document) while the phase is `connected`, otherwise `null` |
+
+| `phase` | Meaning |
+|---|---|
+| `no_space` | Waits for `join` |
+| `connecting` | Asks the control server for the first time. If that fails, `why` says how, and it goes on trying |
+| `waiting` | The admin has to approve this device |
+| `connected` | Packets can pass. Whether others answer is in `status` |
+| `paused` | |
+| `cut_off` | The control server was silent until the lease ended. Nothing passes until it answers |
+| `refused` | The admin has rejected or removed this device. It asks again each minute |
+| `failed` | Something on this computer is in the way. It tries again by itself |
+
+The space key is a secret and is in no answer. Names come from other people, as in the document above. A reader must accept new fields, and treat a phase that it does not know as a problem with the text in `why`.

@@ -3,7 +3,7 @@
 
 use std::{fmt::Display, str::FromStr};
 
-use serde::{Deserialize, Deserializer, Serializer, de::Error};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 
 pub fn serialize<S: Serializer>(value: &impl Display, to: S) -> Result<S::Ok, S::Error> {
     to.collect_str(value)
@@ -96,6 +96,28 @@ pub mod list {
         let texts = Vec::<String>::deserialize(from)?;
         let values = texts.iter().map(|text| text.parse());
         values.collect::<Result<_, _>>().map_err(D::Error::custom)
+    }
+}
+
+/// A value that may be missing.
+pub mod option {
+    use super::{Deserialize, Deserializer, Display, Error, FromStr, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<impl Display>,
+        to: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.as_ref().map(ToString::to_string).serialize(to)
+    }
+
+    pub fn deserialize<'de, T, D>(from: D) -> Result<Option<T>, D::Error>
+    where
+        T: FromStr<Err: Display>,
+        D: Deserializer<'de>,
+    {
+        let text = Option::<String>::deserialize(from)?;
+        text.map(|text| text.parse().map_err(D::Error::custom))
+            .transpose()
     }
 }
 

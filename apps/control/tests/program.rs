@@ -783,6 +783,7 @@ fn join_directly(store: &mut LockedStore, name: &str) -> DeviceId {
     let wish = Registration {
         name: name.parse().unwrap(),
         tunnel_key,
+        admission: None,
     };
     let now = SystemTime::now();
     let device = store

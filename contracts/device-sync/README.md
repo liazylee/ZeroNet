@@ -22,6 +22,26 @@ Refuse every other form: `http` with a fingerprint, and above all `https` withou
 
 Only TLS 1.3 is spoken. **Each connection carries one request.** The server ends a connection if the handshake, the head of the request or its body takes longer than 5 seconds each, or everything together longer than 45 seconds. The head may have 16 KiB. There are 900 places. If one device asks many questions at once, each takes one, so ask one at a time. The server hangs up at once if all are taken: ask again a little later. Set `TCP_NODELAY`, or every request takes 40 milliseconds longer: the system would hold it back until the server has confirmed the end of the handshake.
 
+## The space key
+
+What the admin's page hands out: the same as a join line, and a secret that can let the device in. One word, without a character that a shell would change:
+
+```text
+mesh.example.org/AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAgICAgICAgICAgICAgICAquv2cs
+```
+
+Before the slash: the server, with `:port` unless that is 443. After it, base64url without padding of:
+
+| Bytes | Meaning |
+|---|---|
+| 1 | `1`: a public authority confirms the certificate. `0x10 + n`: it has one of the `n` fingerprints below, 1 to 4 |
+| 32 | The server key |
+| 16 | The secret |
+| 32 × n | SHA-256 of the certificates |
+| 4 | The first bytes of SHA-256 over `MeshNet space key v1`, a zero byte, `<host>:<port>` (also if it is 443), a zero byte, and all bytes before these four |
+
+Refuse a key whose last four bytes do not fit, or that has another length. The one above has a server key of 32 bytes `01` and a secret of 16 bytes `02`. Wherever a key is accepted, a join line is too.
+
 ## Every request is signed
 
 A device has an Ed25519 key, its path key. The public half is its **path id**, 64 hexadecimal digits. Each request carries one header:
@@ -66,6 +86,8 @@ The server does not remember the nonces of devices that are not registered. So a
 ```json
 { "device": 1, "state": "pending" }
 ```
+
+**With a space key**, the device adds `"admission"`: HMAC-SHA256 in 64 lowercase hexadecimal digits, with the 16 bytes of the secret as the key, about these four lines, with a line feed between them and none at the end: `MeshNet admission v1`, the server key, the path id, and the tunnel key, written as elsewhere. For the key above, a path id of 32 bytes `03` and a tunnel key of 32 bytes `04`, it is `a2fc5b68039ab1361f7a13c6d2e11b85ce8e04c54632f03520fb4986d5fce875`. **Never send the secret itself.** If the space lets in whoever has the key, a device that is new or waits is `approved` at once, perhaps with another name than it wished for. A code that does not fit is no error: the device waits for the admin. One that was rejected or removed stays so.
 
 `state` is `pending`, `approved`, `rejected` or `removed`. Asking again is safe and changes nothing. A device cannot replace its tunnel key: new keys mean a new device.
 

@@ -68,15 +68,22 @@ One server can have up to 32 networks. They know nothing of each other: the same
 | Request | Body | Answer |
 |---|---|---|
 | `GET /v1/admin/networks` | | `{ "networks": [ ... ], "left_out": [ ... ] }`: the status of each, the first network first, and a sentence for each file that the server cannot use |
-| `POST /v1/admin/networks` | `{ "name": "lab", "prefix": "10.78.0.0/24" }` | 201 and its status. It has the settings of `control.toml`, and is served at once |
+| `POST /v1/admin/networks` | `{ "name": "lab", "prefix": "10.78.0.0/24" }`, and if wanted the two fields of `PATCH` | 201 and its status. It has the settings of `control.toml`, and is served at once |
+| `PATCH /v1/admin/networks/{name}` | One or both of `{ "admission": "key", "members_may": ["ping"] }` | The status |
+| `POST /v1/admin/networks/{name}/key` | | The status, with a new key. With the old one, devices can only ask from now on. Members notice nothing |
+| `DELETE /v1/admin/networks/{name}` | | 204. Only for a network without members, and never for the first one. The file is moved aside to `networks/deleted/` |
 
-**All pages below exist for each network**, as `/v1/admin/networks/{name}/...`, for example `GET /v1/admin/networks/lab/devices`. As they stand here, without a name, they mean the first network, the one that `init` made. A network cannot be renamed, changed or deleted. If the file of one is damaged when the server starts, that network is in `left_out`.
+`admission` says what the [key](../device-sync/README.md#the-space-key) is good for: `"key"` lets in every device that has it, with `"approval"` the admin decides about each one. **A device that was rejected or removed does not come back with the key, but whoever has the key can make a new device.** To lock somebody out, remove the device *and* make a new key.
+
+`members_may` is what every member may do with every other one, without a rule for it: `[]`, `["ping"]` or `["ping", "tcp", "udp"]`. It is not listed among the rules, and says nothing about machines behind gateways. Without these fields, a new network has `"approval"` and `[]`, and so has every network from before.
+
+**All pages below exist for each network**, as `/v1/admin/networks/{name}/...`, for example `GET /v1/admin/networks/lab/devices`. As they stand here, without a name, they mean the first network, the one that `init` made. Its name and its addresses cannot be changed. If the file of one is damaged when the server starts, that network is in `left_out`.
 
 ## Pages
 
 | Request | Body | Answer |
 |---|---|---|
-| `GET /v1/admin/status` | | The network, its version, how many devices are in which state, how many rules and published networks there are, how many addresses cannot be given out yet, `devices_ahead`, and `join`, the [line for devices](../device-sync/README.md#the-join-line) |
+| `GET /v1/admin/status` | | The network, its version, how many devices are in which state, how many rules and published networks there are, how many addresses cannot be given out yet, `devices_ahead`, `admission`, `members_may`, `key`, the [space key](../device-sync/README.md#the-space-key) for devices, and `join`, the [line](../device-sync/README.md#the-join-line) without the secret. `key` is `null` if the server has no TLS |
 | `GET /v1/admin/devices` | | `{ "devices": [ ... ] }`. Also `?state=pending`, `approved`, `rejected`, `removed` |
 | `POST /v1/admin/devices/{id}/approve` | `{ "fingerprint": "0bfc-..." }` | The device, now with an address |
 | `POST /v1/admin/devices/{id}/reject` | | The device. Only for one that waits |
@@ -151,10 +158,10 @@ In a rule, `destination` is a number for a device, or an object for machines beh
 | 404 | `unknown_device`, `unknown_rule`, `unknown_network` (a published one), `no_such_network`, `no_such_page` |
 | 405 | `wrong_method` |
 | 408 | `too_slow`: the body did not come within 5 seconds |
-| 409 | `wrong_fingerprint`, `wrong_state`, `name_taken`, `too_many_networks`, `tunnel_key_taken`, `no_address`; for networks behind a gateway `overlap`, `not_published`, `hides_server` |
+| 409 | `wrong_fingerprint`, `wrong_state`, `name_taken`, `too_many_networks`, `has_members`, `first_network`, `tunnel_key_taken`, `no_address`; for networks behind a gateway `overlap`, `not_published`, `hides_server` |
 | 413 | `bad_request`: the body is larger than 16 KiB |
 | 500 | `internal`: the server's own log says more |
 
 ## Reserved for later
 
-Several admins with different rights, deleting a network, and whether a published network really works.
+Several admins with different rights, and whether a published network really works.
