@@ -16,9 +16,15 @@ pub trait Card: Send + Sync + 'static {
 }
 
 /// Name of the card. One agent per computer (or network namespace), so one name.
+#[cfg(not(target_os = "macos"))]
 pub const NAME: &str = "meshnet0";
 
-#[cfg(any(target_os = "linux", windows))]
+/// macOS takes a unit number. Request one particular unit so that a second agent
+/// cannot silently get a different card and compete for the same routes.
+#[cfg(target_os = "macos")]
+pub const NAME: &str = "utun90";
+
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod real {
     use std::{
         fmt::Display,
@@ -102,16 +108,28 @@ mod real {
         let started = Instant::now();
         let mut waiting = false;
         let (address, network) = (device.address, device.network);
+        #[cfg(target_os = "macos")]
+        {
+            if !device.publishes.is_empty() {
+                return Err(
+                    "a gateway needs Linux so far. Remove `publishes` from [device]".into(),
+                );
+            }
+            crate::local_networks::utun::preflight(network).map_err(|e| explain(&e))?;
+        }
         loop {
             let builder = DeviceBuilder::new().name(NAME).mtu(TUN_MTU);
             let builder = builder.ipv4(address, network.net().prefix_len(), None);
             match prepare(builder)?.build_async() {
                 Ok(device) => {
-                    return Ok(SystemCard {
+                    let card = SystemCard {
                         device,
                         address,
                         network,
-                    });
+                    };
+                    #[cfg(target_os = "macos")]
+                    card.check_utun().map_err(|e| explain(&e))?;
+                    return Ok(card);
                 }
                 Err(error)
                     if error.kind() == io::ErrorKind::ResourceBusy
@@ -134,6 +152,9 @@ mod real {
                 &". Creating a network card needs administrator rights: start the terminal with \"Run as administrator\""
             }
             io::ErrorKind::PermissionDenied => &". Creating a network card needs root: use sudo",
+            io::ErrorKind::AddrInUse if cfg!(target_os = "macos") => {
+                &". This utun is already in use. Stop the other agent or VPN first"
+            }
             io::ErrorKind::ResourceBusy => &". Another agent is running, stop that one first",
             io::ErrorKind::NotFound if cfg!(target_os = "linux") => {
                 &". Is the tun module loaded? /dev/net/tun must exist"
@@ -146,6 +167,26 @@ mod real {
     #[cfg(target_os = "linux")]
     fn prepare(builder: DeviceBuilder) -> Result<DeviceBuilder, String> {
         Ok(builder)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn prepare(builder: DeviceBuilder) -> Result<DeviceBuilder, String> {
+        // tun-rs otherwise logs a route error and still returns a working file
+        // descriptor. Manage just the virtual prefix and check it ourselves.
+        Ok(builder.associate_route(false).packet_information(false))
+    }
+
+    #[cfg(target_os = "macos")]
+    impl SystemCard {
+        fn check_utun(&self) -> io::Result<()> {
+            if self.device.name()? != NAME {
+                return Err(io::Error::other("macOS assigned a different utun"));
+            }
+            if self.addresses()?.first() != Some(&IpAddr::V4(self.address)) {
+                return Err(io::Error::other("macOS did not set the virtual address"));
+            }
+            crate::local_networks::utun::ensure_route(self.network, self.address)
+        }
     }
 
     /// The driver comes from a DLL that runs inside our process with all our
@@ -186,7 +227,7 @@ mod real {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod real {
     use std::{convert::Infallible, io};
 
@@ -214,7 +255,7 @@ mod real {
         _: &meshnet_engine::Device,
         _: impl Fn(String),
     ) -> Result<SystemCard, String> {
-        Err("`run` is not supported on this operating system yet, only on Linux and Windows".into())
+        Err("`run` is supported only on Linux, macOS and Windows".into())
     }
 }
 

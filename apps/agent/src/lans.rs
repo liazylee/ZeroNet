@@ -25,6 +25,7 @@ use meshnet_engine::{Config, DeviceId, Prefix};
 use meshnet_gateway::{Gateway, Lan, Mesh, Report, Settings, SystemNft};
 use meshnet_ipam::{Claim, NetworkId, User, conflicts};
 use meshnet_telemetry::{self as telemetry, Clash, LanState};
+#[cfg(not(target_os = "macos"))]
 use route_manager::{Route, RouteManager};
 use tokio::sync::{oneshot, watch};
 
@@ -530,7 +531,10 @@ pub fn range(prefix: Prefix) -> RangeInclusive<IpAddr> {
 /// The computer this program runs on.
 pub struct ThisComputer {
     restore_address: Box<dyn Fn() -> io::Result<bool> + Send>,
+    #[cfg(not(target_os = "macos"))]
     way_in: Route,
+    #[cfg(target_os = "macos")]
+    way_in: (Prefix, std::net::Ipv4Addr),
     excluder: Excluder,
     gateway: Option<Gateway<SystemNft>>,
 }
@@ -547,7 +551,10 @@ impl ThisComputer {
     ) -> Result<Self, meshnet_gateway::Error> {
         // With the best number of all, like the one that the system makes. If several
         // addresses are on the card by now, ours goes on the packets.
+        #[cfg(not(target_os = "macos"))]
         let way_in = into_card(config.device().network);
+        #[cfg(target_os = "macos")]
+        let way_in = (config.device().network, config.device().address);
         #[cfg(target_os = "linux")]
         let way_in = way_in.with_pref_source(config.device().address.into());
         let mut gateway = None;
@@ -578,10 +585,20 @@ impl System for ThisComputer {
     }
 
     fn restore_way_in(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        return crate::local_networks::utun::ensure_route(self.way_in.0, self.way_in.1);
+        #[cfg(not(target_os = "macos"))]
         RouteManager::new()?.add(&self.way_in)
     }
 
     fn local_networks(&mut self) -> io::Result<Vec<LocalNetwork>> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut networks = local_networks(card::NAME)?;
+            crate::local_networks::utun::without_self(&mut networks, self.way_in.1);
+            Ok(networks)
+        }
+        #[cfg(not(target_os = "macos"))]
         local_networks(card::NAME)
     }
 
@@ -589,10 +606,27 @@ impl System for ThisComputer {
         routes_into(card::NAME)
     }
 
+    // Darwin cannot delete by prefix and interface together. Don't add a
+    // gateway route that cannot be withdrawn safely while the card stays up.
+    #[cfg(target_os = "macos")]
+    fn add_route(&mut self, _: Prefix) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "routes behind a gateway are not supported on macOS",
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn remove_route(&mut self, to: Prefix) -> io::Result<()> {
+        self.add_route(to)
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn add_route(&mut self, to: Prefix) -> io::Result<()> {
         RouteManager::new()?.add(&route(to))
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn remove_route(&mut self, to: Prefix) -> io::Result<()> {
         // What the systems say when there is no such route.
         const GONE: i32 = if cfg!(windows) { 1168 } else { 3 };
@@ -629,11 +663,13 @@ impl System for ThisComputer {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn into_card(to: Prefix) -> Route {
     let net = to.net();
     Route::new(net.network().into(), net.prefix_len()).with_if_name(card::NAME.into())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn route(to: Prefix) -> Route {
     let route = into_card(to);
     #[cfg(any(target_os = "linux", windows))]

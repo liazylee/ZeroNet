@@ -6,6 +6,9 @@ use std::{collections::BTreeSet, io, net::IpAddr};
 use meshnet_engine::Prefix;
 use route_manager::{Route, RouteManager};
 
+#[cfg(any(test, target_os = "macos"))]
+pub(crate) mod utun;
+
 /// A block of addresses that the system sends somewhere specific.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalNetwork {
@@ -55,7 +58,17 @@ pub fn local_networks(own_card: &str) -> io::Result<Vec<LocalNetwork>> {
 
 /// What the system sends into the card `own_card`.
 pub fn routes_into(own_card: &str) -> io::Result<BTreeSet<Prefix>> {
+    #[cfg(not(target_os = "macos"))]
     let all = all_networks()?.into_iter();
+    // Darwin may have routes for sockets bound to one interface only. An
+    // ordinary application needs an unscoped, usable route.
+    #[cfg(target_os = "macos")]
+    let routes = RouteManager::new()?.list()?;
+    #[cfg(target_os = "macos")]
+    let all = routes
+        .iter()
+        .filter(|r| !r.if_scope() && r.kind() == route_manager::RouteKind::Unicast)
+        .filter_map(from_route);
     let ours = all.filter(|network| network.interface.as_deref() == Some(own_card));
     Ok(ours.map(|network| network.prefix).collect())
 }
@@ -260,9 +273,16 @@ mod tests {
                     .iter()
                     .all(|one| one.interface.as_ref() != Some(&card))
             );
+            #[cfg(not(target_os = "macos"))]
             let into = routes_into(&card).unwrap();
+            #[cfg(not(target_os = "macos"))]
             for one in &all {
                 assert!(one.interface.as_ref() != Some(&card) || into.contains(&one.prefix));
+            }
+            #[cfg(target_os = "macos")]
+            for prefix in routes_into(&card).unwrap() {
+                assert!(all.iter().any(|one| one.interface.as_ref() == Some(&card)
+                    && (one.prefix == prefix || one.prefix.net().contains(&prefix.net()))));
             }
         }
         println!("{all:#?}");
