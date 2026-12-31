@@ -6,7 +6,7 @@ use meshnet_control_domain::{Destination, DeviceId, DeviceState, PeerId, Service
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::{
-    Actor, Change, Error, Refusal, Store, devices,
+    Actor, Change, Error, MembersMay, Refusal, Store, access, devices,
     published::{self, numbers},
     settings, text,
 };
@@ -52,12 +52,21 @@ impl Store {
     }
 
     /// The path ids of all devices that share a rule, each pair once. Only they need the relay.
+    /// If members may do something with each other anyway, those are all of them.
     pub fn pairs(&self) -> Result<Vec<(PeerId, PeerId)>, Error> {
-        let mut query = self.db.prepare_cached(
+        let two = match access::read(&self.db)?.members_may {
+            MembersMay::Nothing => {
+                "rule JOIN device a ON a.id = source JOIN device b ON b.id = destination"
+            }
+            MembersMay::Ping | MembersMay::Everything => {
+                "device a JOIN device b ON a.id < b.id
+                 AND a.state = 'approved' AND b.state = 'approved'"
+            }
+        };
+        let mut query = self.db.prepare_cached(&format!(
             "SELECT DISTINCT min(a.path_id, b.path_id), max(a.path_id, b.path_id)
-             FROM rule JOIN device a ON a.id = source JOIN device b ON b.id = destination
-             ORDER BY 1, 2",
-        )?;
+             FROM {two} ORDER BY 1, 2"
+        ))?;
         let pairs = query.query_map([], |row| Ok((text(row, 0)?, text(row, 1)?)))?;
         Ok(pairs.collect::<Result<_, _>>()?)
     }

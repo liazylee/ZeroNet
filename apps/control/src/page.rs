@@ -44,8 +44,9 @@ fn answer(kind: &str, text: &'static str) -> impl IntoResponse + use<> {
         (CONTENT_TYPE, format!("{kind}; charset=utf-8")),
         (CONTENT_SECURITY_POLICY, POLICY.into()),
         (X_CONTENT_TYPE_OPTIONS, "nosniff".into()),
-        // Or a browser could go on with an old one after an update.
-        (CACHE_CONTROL, "no-cache".into()),
+        // Or a browser could go on with an old one after an update, and a proxy could put
+        // something of its own into it.
+        (CACHE_CONTROL, "no-cache, no-transform".into()),
     ];
     (headers, text)
 }

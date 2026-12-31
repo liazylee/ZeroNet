@@ -10,8 +10,8 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Request, body::Bytes, client::conn::http1, header::AUTHORIZATION};
 use hyper_util::rt::TokioIo;
 use meshnet_control_domain::{
-    ErrorAnswer, Identity, Join, Nonce, Position, PublicKey, Registration, RegistrationAnswer,
-    SignedSnapshot, Snapshot,
+    ErrorAnswer, Identity, Join, JoinSecret, Nonce, Position, PublicKey, Registration,
+    RegistrationAnswer, SignedSnapshot, Snapshot,
     request::{self, Asked},
     snapshot::snapshot_target,
 };
@@ -152,10 +152,20 @@ impl Device {
     }
 
     pub async fn register(&mut self, name: &str) -> Result<RegistrationAnswer, Error> {
+        self.register_with(name, None).await
+    }
+
+    /// Shows that this device has the secret of the space's key.
+    pub async fn register_with(
+        &mut self,
+        name: &str,
+        secret: Option<JoinSecret>,
+    ) -> Result<RegistrationAnswer, Error> {
+        let (server, path_id) = (self.server.server, self.path.id());
         let wish = Registration {
             name: name.parse()?,
             tunnel_key: self.tunnel_key,
-            admission: None,
+            admission: secret.map(|secret| secret.admission(server, path_id, self.tunnel_key)),
         };
         let body = serde_json::to_string(&wish)?;
         let (_, answer) = self.ask("POST", "/v1/device/register", &body).await?;

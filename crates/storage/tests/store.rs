@@ -12,12 +12,12 @@ use std::{
 };
 
 use meshnet_control_domain::{
-    ClientTls, Destination, DeviceId, DeviceState, Fingerprint, Identity, Nonce, Prefix,
-    Registration, Snapshot, snapshot::Relay,
+    ClientTls, Destination, DeviceId, DeviceState, Fingerprint, Identity, JoinSecret, Nonce,
+    PeerId, Prefix, Registration, Service, Snapshot, snapshot, snapshot::Relay,
 };
 use meshnet_storage::{
-    AuditEntry, Device, Error, MAX_PENDING, NewNetwork, Overview, Published, Refusal, Rule,
-    Settings, Store,
+    Access, Admission, AuditEntry, Device, Error, MAX_PENDING, MOST_BY_KEY, MembersMay, NewNetwork,
+    Overview, Published, Refusal, Rule, Settings, Store,
 };
 use meshnet_tunnel::PrivateKey;
 use rusqlite::Connection;
@@ -44,11 +44,16 @@ impl Folder {
     }
 
     fn create(&self, prefix: &str) -> Store {
+        self.create_with(prefix, Access::default())
+    }
+
+    fn create_with(&self, prefix: &str, access: Access) -> Store {
         let network = NewNetwork {
             name: &"home".parse().unwrap(),
             prefix: prefix.parse().unwrap(),
             server_key: &Identity::from_bytes([7; 32]),
             admin_token_hash: [1; 32],
+            access,
         };
         Store::create(&self.file(), network, at(0)).unwrap();
         Store::open(&self.file()).unwrap()
@@ -125,6 +130,7 @@ type Everything = (
     Vec<Published>,
     Vec<AuditEntry>,
     [u8; 32],
+    [u8; 16],
 );
 
 fn everything(store: &Store) -> Everything {
@@ -135,6 +141,7 @@ fn everything(store: &Store) -> Everything {
         store.published().unwrap(),
         store.audit(None, 10_000).unwrap(),
         store.admin_token_hash().unwrap(),
+        *store.join_secret().unwrap().expose(),
     )
 }
 
@@ -331,6 +338,7 @@ fn a_full_network_leaves_nothing_half_done() {
         prefix: "10.77.0.0/32".parse().unwrap(),
         server_key: &Identity::generate(),
         admin_token_hash: [1; 32],
+        access: Access::default(),
     };
     let file = folder.0.join("small.db");
     assert!(matches!(
@@ -437,6 +445,17 @@ fn without_an_audit_entry_nothing_changes() {
             "restored",
             Box::new(|s| s.declare_restored([9; 32], at(1)).is_err()),
         ),
+        (
+            "access",
+            Box::new(|s| s.set_access(Some(Admission::Key), None, at(1)).is_err()),
+        ),
+        (
+            "key",
+            Box::new(|s| {
+                let secret = JoinSecret::generate();
+                s.replace_join_secret(secret, at(1)).is_err()
+            }),
+        ),
     ];
     for (what, attempt) in &attempts {
         assert!(attempt(&mut store), "{what} should fail");
@@ -507,7 +526,14 @@ fn the_schema_itself_refuses_a_wrong_network() {
         "INSERT OR REPLACE INTO audit (id, at, actor, action, detail, version)
          VALUES (3, 0, 'nobody', 'nothing happened', '', 1)".into(),
         "REPLACE INTO audit SELECT * FROM audit".into(),
-        "INSERT INTO network SELECT 2, name, prefix, server_secret, admin_token_hash, version, generation, lease_seconds, older_leases_end, stun_server, relay FROM network".into(),
+        "INSERT INTO network SELECT 2, name, prefix, server_secret, admin_token_hash, version, generation, lease_seconds, older_leases_end, stun_server, relay, join_secret, admission, members_may FROM network".into(),
+        // A space without a secret, one with a short one, and rights that no program knows.
+        "UPDATE network SET join_secret = NULL".into(),
+        "UPDATE network SET join_secret = x'00'".into(),
+        "UPDATE network SET admission = 'anybody'".into(),
+        "UPDATE network SET members_may = 'tcp'".into(),
+        // The key does not let anybody in here.
+        format!("UPDATE device SET entered_by_key_at = 1 WHERE id = {c}"),
     ] {
         assert!(db.execute_batch(&wrong).is_err(), "{wrong}");
     }
@@ -686,8 +712,13 @@ fn settings_reach_every_device_and_a_restored_backup_starts_a_new_generation() {
         );
     }
 
+    let key = store.join_secret().unwrap();
     store.declare_restored([9; 32], at(0)).unwrap();
     assert_eq!(store.admin_token_hash().unwrap(), [9; 32]);
+    assert!(
+        store.join_secret().unwrap() != key,
+        "it may have been stolen since"
+    );
     let restored = snapshot(&mut store, &device);
     assert_ne!(restored.generation, new.generation);
     assert_eq!(restored.version, new.version + 1);
@@ -716,6 +747,7 @@ fn files_that_are_not_ours_are_left_alone() {
         prefix: "10.78.0.0/24".parse().unwrap(),
         server_key: &Identity::generate(),
         admin_token_hash: [2; 32],
+        access: Access::default(),
     };
     assert!(matches!(
         Store::create(&folder.file(), network, at(0)),
@@ -1219,4 +1251,427 @@ fn a_network_that_the_log_does_not_know_is_damage() {
     store.remove(factory.id, at(1)).unwrap();
     store.remove(laptop.id, at(1)).unwrap();
     Store::check(&folder.file()).unwrap();
+}
+
+/// A device that asks with what it makes out of the space's key.
+struct WithKey {
+    path_id: PeerId,
+    wish: Registration,
+}
+
+impl WithKey {
+    fn new(store: &Store, name: &str) -> Self {
+        let path_id = Identity::generate().id();
+        let mut with_key = Self {
+            path_id,
+            wish: wish(name),
+        };
+        with_key.show(store, store.join_secret().unwrap());
+        with_key
+    }
+
+    fn show(&mut self, store: &Store, secret: JoinSecret) {
+        let server = store.server_key().unwrap().id();
+        self.wish.admission = Some(secret.admission(server, self.path_id, self.wish.tunnel_key));
+    }
+
+    fn ask(&self, store: &mut Store, now: u64) -> Device {
+        store.register(self.path_id, &self.wish, at(now)).unwrap()
+    }
+}
+
+fn space(folder: &Folder, prefix: &str, members_may: MembersMay) -> Store {
+    let access = Access {
+        admission: Admission::Key,
+        members_may,
+    };
+    folder.create_with(prefix, access)
+}
+
+fn newest(store: &Store) -> AuditEntry {
+    store.audit(None, 1).unwrap().remove(0)
+}
+
+#[test]
+fn whoever_has_the_key_is_in_and_everybody_else_waits() {
+    let folder = Folder::new("key");
+    let mut store = space(&folder, "10.77.0.0/24", MembersMay::Ping);
+    let version = store.version().unwrap();
+    let laptop = WithKey::new(&store, "laptop").ask(&mut store, 5);
+    assert_eq!(
+        (laptop.state, laptop.address),
+        (DeviceState::Approved, ip(2))
+    );
+    assert_eq!(
+        store.version().unwrap(),
+        version + 1,
+        "the members hear of it"
+    );
+    let entry = newest(&store);
+    assert_eq!(entry.action, "device entered with the key");
+    assert_eq!(entry.actor, "device 1", "no admin has done this");
+    assert!(entry.detail.contains("laptop") && entry.detail.contains("10.77.0.2"));
+
+    // No code, one from another key, and one that somebody has seen and shows as their own.
+    let mut wrong = WithKey::new(&store, "wrong");
+    wrong.show(&store, JoinSecret::generate());
+    let mut copied = WithKey::new(&store, "copied");
+    copied.wish.admission = WithKey::new(&store, "copied").wish.admission;
+    assert_eq!(register(&mut store, "none").state, DeviceState::Pending);
+    for stranger in [&wrong, &copied] {
+        let waiting = stranger.ask(&mut store, 5);
+        assert_eq!(
+            (waiting.state, waiting.address),
+            (DeviceState::Pending, None)
+        );
+    }
+    assert_eq!(store.version().unwrap(), version + 1);
+
+    // One of them hears the right key later.
+    wrong.show(&store, store.join_secret().unwrap());
+    assert_eq!(wrong.ask(&mut store, 6).state, DeviceState::Approved);
+
+    // The admin decides alone from now on. Then no longer, but with another key.
+    let late = WithKey::new(&store, "late");
+    store
+        .set_access(Some(Admission::Approval), None, at(7))
+        .unwrap();
+    assert_eq!(late.ask(&mut store, 7).state, DeviceState::Pending);
+    let fresh = JoinSecret::generate();
+    store.replace_join_secret(fresh, at(7)).unwrap();
+    assert_eq!(newest(&store).action, "key replaced");
+    store.set_access(Some(Admission::Key), None, at(7)).unwrap();
+    assert_eq!(late.ask(&mut store, 7).state, DeviceState::Pending);
+    let mut again = WithKey { ..late };
+    again.show(&store, fresh);
+    assert_eq!(again.ask(&mut store, 7).state, DeviceState::Approved);
+    // Whoever was in has noticed nothing: neither of the key nor of who may enter.
+    let known = store.devices(Some(DeviceState::Approved)).unwrap();
+    assert_eq!(known.len(), 3);
+    assert_eq!(store.version().unwrap(), version + 3);
+    Store::check(&folder.file()).unwrap();
+}
+
+#[test]
+fn whoever_was_sent_away_does_not_come_back_with_the_key() {
+    let folder = Folder::new("sent-away");
+    let mut store = space(&folder, "10.77.0.0/24", MembersMay::Nothing);
+    let removed = WithKey::new(&store, "removed");
+    let device = removed.ask(&mut store, 0);
+    store.remove(device.id, at(0)).unwrap();
+    let mut rejected = WithKey::new(&store, "rejected");
+    let admission = rejected.wish.admission.take();
+    let device = rejected.ask(&mut store, 0);
+    store.reject(device.id, at(0)).unwrap();
+    rejected.wish.admission = admission;
+
+    let before = everything(&store);
+    assert_eq!(removed.ask(&mut store, 9999).state, DeviceState::Removed);
+    assert_eq!(rejected.ask(&mut store, 9999).state, DeviceState::Rejected);
+    assert_eq!(everything(&store), before);
+    // The schema says so too.
+    for id in [1, 2] {
+        let sql = format!(
+            "UPDATE device SET state = 'approved', address = '10.77.0.9', entered_by_key_at = 1
+             WHERE id = {id}"
+        );
+        assert!(folder.raw().execute_batch(&sql).is_err());
+    }
+}
+
+/// A stolen key must not use up the addresses in one night.
+#[test]
+fn only_some_enter_within_an_hour() {
+    let folder = Folder::new("hour");
+    let mut store = space(&folder, "10.77.0.0/24", MembersMay::Nothing);
+    // One a minute.
+    for n in 0..MOST_BY_KEY {
+        let device = WithKey::new(&store, "d").ask(&mut store, u64::from(n) * 60);
+        assert_eq!(device.state, DeviceState::Approved);
+    }
+    let late = WithKey::new(&store, "late");
+    assert_eq!(late.ask(&mut store, 3599).state, DeviceState::Pending);
+    assert!(
+        newest(&store)
+            .detail
+            .contains("It has the key, but 20 others")
+    );
+    let before = everything(&store);
+    assert_eq!(late.ask(&mut store, 3599).state, DeviceState::Pending);
+    assert_eq!(everything(&store), before);
+    // A clock that is set back opens nothing.
+    assert_eq!(late.ask(&mut store, 0).state, DeviceState::Pending);
+    // Removing one makes no place for the next: it would be a way around the limit.
+    store.remove(DeviceId(1), at(3599)).unwrap();
+    assert_eq!(late.ask(&mut store, 3599).state, DeviceState::Pending);
+    // The first one was an hour ago now, so there is one place. The admin has as many as ever.
+    assert_eq!(late.ask(&mut store, 3600).state, DeviceState::Approved);
+    let next = WithKey::new(&store, "next").ask(&mut store, 3600);
+    assert_eq!(next.state, DeviceState::Pending);
+    let approved = store.approve(next.id, next.fingerprint(), at(3600));
+    assert_eq!(approved.unwrap().state, DeviceState::Approved);
+}
+
+/// Strangers can fill the waiting list. That must not close the door for whoever has the key.
+#[test]
+fn a_full_waiting_list_keeps_nobody_out_who_has_the_key() {
+    let folder = Folder::new("full-list");
+    let mut store = space(&folder, "10.77.0.0/29", MembersMay::Nothing); // 5 devices
+    for n in 0..MAX_PENDING {
+        register(&mut store, &format!("stranger{n}"));
+    }
+    for _ in 0..5 {
+        let device = WithKey::new(&store, "mine").ask(&mut store, 0);
+        assert_eq!(device.state, DeviceState::Approved);
+    }
+    // Without an address there is nothing to give, and the list is still full.
+    let sixth = WithKey::new(&store, "sixth");
+    let before = everything(&store);
+    let refused = store.register(sixth.path_id, &sixth.wish, at(0));
+    assert_eq!(refusal(refused), Refusal::TooManyPending);
+    assert_eq!(everything(&store), before);
+    store.reject(DeviceId(1), at(0)).unwrap();
+    let sixth = sixth.ask(&mut store, 0);
+    assert_eq!((sixth.state, sixth.address), (DeviceState::Pending, None));
+    assert!(newest(&store).detail.contains("but no free address"));
+}
+
+#[test]
+fn a_name_that_is_taken_gets_a_number() {
+    let folder = Folder::new("names");
+    let mut store = space(&folder, "10.77.0.0/24", MembersMay::Nothing);
+    let longest = "a".repeat(63);
+    let mut enter = |name: &str| {
+        WithKey::new(&store, name)
+            .ask(&mut store, 0)
+            .name
+            .to_string()
+    };
+    let eleven: Vec<_> = (0..11).map(|_| enter("laptop")).collect();
+    assert_eq!(eleven[..3], ["laptop", "laptop-2", "laptop-3"]);
+    assert_eq!(eleven[10], "laptop-11");
+    // Somebody is called like that already.
+    assert_eq!(enter("laptop-3"), "laptop-3-2");
+    assert_eq!(enter(&longest), longest);
+    assert_eq!(enter(&longest), format!("{}-2", "a".repeat(61)));
+    assert_eq!(enter(&longest), format!("{}-3", "a".repeat(61)));
+    // A name that waits belongs to nobody, and what the admin has called a device stays.
+    let mut waiting = WithKey::new(&store, "desk");
+    let code = waiting.wish.admission.take();
+    let id = waiting.ask(&mut store, 0).id;
+    let name = WithKey::new(&store, "desk").ask(&mut store, 0).name;
+    assert_eq!(name.as_str(), "desk");
+    store
+        .rename(id, &"kitchen".parse().unwrap(), at(0))
+        .unwrap();
+    waiting.wish.admission = code;
+    assert_eq!(waiting.ask(&mut store, 0).name.as_str(), "kitchen");
+}
+
+/// The public half of a tunnel key is no secret. Whoever registers somebody else's gets nothing.
+#[test]
+fn a_key_does_not_bring_in_a_tunnel_key_that_a_member_has() {
+    let folder = Folder::new("same-tunnel");
+    let mut store = space(&folder, "10.77.0.0/24", MembersMay::Ping);
+    let first = WithKey::new(&store, "first");
+    first.ask(&mut store, 0);
+    let mut second = WithKey::new(&store, "second");
+    second.wish.tunnel_key = first.wish.tunnel_key;
+    second.show(&store, store.join_secret().unwrap());
+    assert_eq!(second.ask(&mut store, 0).state, DeviceState::Pending);
+    assert!(newest(&store).detail.contains("but device 1 already uses"));
+}
+
+/// **An agent refuses a snapshot with a rule in it twice, and then nothing passes.** All ways to
+/// mix the setting with rules made by hand, compared with a slow and simple way to do the same.
+#[test]
+fn what_members_may_do_is_added_to_the_rules_and_never_twice() {
+    let folder = Folder::new("defaults");
+    let mut store = folder.create("10.77.0.0/24");
+    let devices = ["a", "b", "c", "d"].map(|name| join(&mut store, name));
+    let waiting = register(&mut store, "waiting");
+    let gone = join(&mut store, "gone");
+    store.remove(gone.id, at(0)).unwrap();
+    let [a, b, c, _] = &devices;
+    store
+        .publish(b.id, prefix("192.168.10.0/24"), at(0))
+        .unwrap();
+    let service = |text: &str| text.parse::<Service>().unwrap();
+    // All that the defaults can say, more than they say, and machines behind a gateway.
+    for (source, destination, what) in [
+        (a, to(b), "ping"),
+        (b, to(a), "tcp"),
+        (a, to(b), "udp"),
+        (a, to(b), "tcp/22"),
+        (c, to(b), "tcp/1-65535"),
+        (a, behind(b, "192.168.10.50"), "ping"),
+        (a, behind(b, "192.168.10.50"), "tcp"),
+        (c, to(a), "ping"),
+    ] {
+        store
+            .add_rule(source.id, destination, service(what), at(0))
+            .unwrap();
+    }
+    let by_hand: Vec<_> = store.rules().unwrap();
+    type Seen = (DeviceId, Destination, String);
+    let mut rounds = 0;
+    for members_may in [
+        MembersMay::Nothing,
+        MembersMay::Ping,
+        MembersMay::Everything,
+        MembersMay::Nothing,
+    ] {
+        store.set_access(None, Some(members_may), at(0)).unwrap();
+        for me in &devices {
+            let mut expected: Vec<Seen> = Vec::new();
+            let mut add = |source, destination, service: &Service| {
+                let rule = (source, destination, service.to_string());
+                if !expected.contains(&rule) {
+                    expected.push(rule);
+                }
+            };
+            for rule in &by_hand {
+                if [rule.source, rule.destination.device()].contains(&me.id) {
+                    add(rule.source, rule.destination, &rule.service);
+                }
+            }
+            for other in devices.iter().filter(|other| other.id != me.id) {
+                for service in members_may.services() {
+                    add(me.id, to(other), service);
+                    add(other.id, to(me), service);
+                }
+            }
+            let news = snapshot(&mut store, me);
+            let key = |rule: &Seen| format!("{rule:?}");
+            let mut seen: Vec<Seen> = news
+                .rules
+                .iter()
+                .map(|rule| (rule.source, rule.destination, rule.service.to_string()))
+                .collect();
+            seen.sort_by_key(key);
+            expected.sort_by_key(key);
+            assert_eq!(seen, expected, "{members_may:?} for {}", me.name);
+
+            let ids: Vec<_> = news.peers.iter().map(|peer| peer.id).collect();
+            let mut others: Vec<_> = devices.iter().map(|device| device.id).collect();
+            others.retain(|id| *id != me.id);
+            if members_may == MembersMay::Nothing {
+                let shares = |id: &DeviceId| {
+                    let two = |rule: &Rule| [rule.source, rule.destination.device()];
+                    by_hand
+                        .iter()
+                        .any(|rule| two(rule).contains(id) && two(rule).contains(&me.id))
+                };
+                others.retain(shares);
+            }
+            assert_eq!(ids, others, "{members_may:?} for {}", me.name);
+            assert!(!ids.contains(&waiting.id) && !ids.contains(&gone.id));
+            rounds += 1;
+        }
+        // The relay lets exactly these meet.
+        let mut pairs = HashSet::new();
+        for me in &devices {
+            for peer in snapshot(&mut store, me).peers {
+                let mut pair = [me.path_id.to_string(), peer.path_id.to_string()];
+                pair.sort();
+                pairs.insert(pair);
+            }
+        }
+        let told = store.pairs().unwrap();
+        assert_eq!(told.len(), pairs.len(), "{members_may:?}");
+        let told = told.iter().map(|(a, b)| [a.to_string(), b.to_string()]);
+        assert_eq!(told.collect::<HashSet<_>>(), pairs, "{members_may:?}");
+    }
+    assert_eq!(rounds, 16);
+}
+
+/// A device builds its connections anew when its rules change. So a rule that says what is
+/// allowed already must change nothing, and the order must not depend on when it was made.
+#[test]
+fn a_rule_that_says_nothing_new_changes_nothing_for_devices() {
+    let folder = Folder::new("same-order");
+    let mut store = space(&folder, "10.77.0.0/24", MembersMay::Everything);
+    let [a, b, c] = ["a", "b", "c"].map(|name| join(&mut store, name));
+    let ssh = "tcp/22".parse().unwrap();
+    store.add_rule(c.id, to(&a), ssh, at(0)).unwrap();
+    let content = |news: Snapshot| (news.peers, news.rules);
+    let before = content(snapshot(&mut store, &a));
+    let first = &before.1[0];
+    let expected = snapshot::Rule {
+        source: a.id,
+        destination: to(&b),
+        service: "ping".parse().unwrap(),
+    };
+    assert_eq!(first, &expected);
+    for (source, destination, service) in [(&b, &a, "udp"), (&a, &c, "tcp"), (&a, &b, "ping")] {
+        let service = service.parse().unwrap();
+        let (rule, _) = store
+            .add_rule(source.id, to(destination), service, at(0))
+            .unwrap();
+        assert_eq!(content(snapshot(&mut store, &a)), before);
+        if source.id == b.id {
+            store.remove_rule(rule.id, at(0)).unwrap();
+            assert_eq!(content(snapshot(&mut store, &a)), before);
+        }
+    }
+    // The rules that the admin made are still there when the setting goes.
+    store
+        .set_access(None, Some(MembersMay::Nothing), at(0))
+        .unwrap();
+    assert_eq!(snapshot(&mut store, &a).rules.len(), 3);
+}
+
+/// The admin's settings, in the words of the interface. Everything else is refused.
+#[test]
+fn the_choices_are_the_documented_ones() {
+    for (services, choice) in [
+        (&[] as &[&str], MembersMay::Nothing),
+        (&["ping"], MembersMay::Ping),
+        (&["ping", "tcp", "udp"], MembersMay::Everything),
+    ] {
+        assert_eq!(MembersMay::from_services(services), Ok(choice));
+        assert_eq!(choice.to_string().parse(), Ok(choice));
+        let texts = choice.services().iter().map(ToString::to_string);
+        assert_eq!(texts.collect::<Vec<_>>(), services);
+    }
+    for bad in [
+        &["tcp"] as &[&str],
+        &["ping", "ping"],
+        &["udp", "tcp", "ping"],
+        &["ping,tcp,udp"],
+        &[""],
+    ] {
+        assert!(MembersMay::from_services(bad).is_err(), "{bad:?}");
+    }
+    assert_eq!("key".parse(), Ok(Admission::Key));
+    assert!("Key".parse::<Admission>().is_err());
+}
+
+#[test]
+fn a_database_that_is_moved_away_is_whole_and_leaves_nothing() {
+    let folder = Folder::new("aside");
+    let mut store = folder.create("10.77.0.0/24");
+    join(&mut store, "a");
+    // Somebody else has it open, so that the last changes stay in the -wal.
+    let other = folder.raw();
+    let _: u32 = other
+        .query_row("SELECT count(*) FROM device", [], |row| row.get(0))
+        .unwrap();
+    join(&mut store, "b");
+    let wal = folder.0.join("control.db-wal");
+    drop(store);
+    if cfg!(unix) {
+        assert!(wal.metadata().unwrap().len() > 0, "this is what is tested");
+    } else {
+        // Windows moves no file that somebody has open.
+        assert!(Store::set_aside(&folder.file(), &folder.0.join("no.db")).is_err());
+        Store::check(&folder.file()).unwrap();
+        drop(other);
+    }
+    fs::create_dir(folder.0.join("deleted")).unwrap();
+    let copy = folder.0.join("deleted").join("home.db");
+    Store::set_aside(&folder.file(), &copy).unwrap();
+    assert!(!folder.file().exists() && !wal.exists());
+    let copy = Store::open(&copy).unwrap();
+    assert_eq!(copy.devices(None).unwrap().len(), 2);
 }

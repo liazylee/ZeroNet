@@ -10,10 +10,11 @@ use std::{
 
 use meshnet_control::{
     admin::AdminToken,
-    connections::Limits,
+    connections::{Limits, Listener},
     folder::{Entrance, Folder, check_prefix, is_private, nobody},
     relay_pairs,
     server::{COMPLAINTS, Server},
+    stun,
 };
 use meshnet_control_domain::{ClientTls, DeviceName, DeviceState, PeerId, Prefix};
 use meshnet_storage::Store;
@@ -31,7 +32,7 @@ const USAGE: &str = "usage:
                                    the old token stops working at once
   meshnet-control restored <folder>
                                    after putting a backup back: devices will accept it, and
-                                   there is a new admin token";
+                                   there is a new admin token and a new key for each space";
 
 /// The dangerous option names the danger.
 const NO_ENCRYPTION: &str = "--listen-without-encryption";
@@ -132,12 +133,14 @@ async fn serve(path: &Path, without_encryption: bool, log: &Lines) -> Result<(),
         ));
     }
     let mut networks: Vec<(DeviceName, Prefix, PeerId)> = Vec::new();
+    let mut last_settings = Vec::new();
     for store in &stores {
         let overview = store
             .overview(SystemTime::now())
             .map_err(|error| error.to_string())?;
         let key = store.server_key().map_err(|error| error.to_string())?;
         networks.push((overview.name, overview.prefix, key.id()));
+        last_settings.push(overview.settings);
     }
     let file = folder.read_settings(networks[0].1)?;
     for (name, prefix, _) in &networks[1..] {
@@ -150,9 +153,9 @@ async fn serve(path: &Path, without_encryption: bool, log: &Lines) -> Result<(),
         Some(folder.certificate().map_err(|error| error.to_string())?)
     };
     let mut is_changed = false;
-    for (store, (name, ..)) in stores.iter_mut().zip(&networks) {
+    for ((store, last), (name, ..)) in stores.iter_mut().zip(&last_settings).zip(&networks) {
         is_changed |= store
-            .apply_settings(&file.settings, SystemTime::now())
+            .apply_settings(&file.settings_after(last), SystemTime::now())
             .map_err(|error| error.to_string())?;
         // Not a reason to stay away: after a power failure, nobody may be there to read why.
         let hiding = store
@@ -174,6 +177,12 @@ async fn serve(path: &Path, without_encryption: bool, log: &Lines) -> Result<(),
     let (listener, address) = listen(file.listen).await?;
     let page = match file.admin_listen {
         Some(address) => Some(listen(address).await?),
+        None => None,
+    };
+    // Refused before, where there are none.
+    #[cfg(unix)]
+    let socket = match &file.admin_socket {
+        Some(path) => Some((meshnet_control::socket::listen(path)?, path.display())),
         None => None,
     };
     let version = stores[0].version().map_err(|error| error.to_string())?;
@@ -210,7 +219,16 @@ async fn serve(path: &Path, without_encryption: bool, log: &Lines) -> Result<(),
     }
     if let Some((listener, address)) = page {
         log.say(format!("the admin's page is http://{address}"));
+        let listener = Listener::Tcp(listener, Acceptor::plain());
         tokio::spawn(server.clone().serve_page(listener));
+    }
+    #[cfg(unix)]
+    if let Some((listener, path)) = socket {
+        log.say(format!("a proxy finds the admin's page at {path}"));
+        tokio::spawn(server.clone().serve_page(Listener::Socket(listener)));
+    }
+    if let Some(name) = file.stun_name {
+        tokio::spawn(stun::keep(server.clone(), name));
     }
     if let Some(file) = file.relay_pairs {
         tokio::spawn(relay_pairs::keep(server.clone(), file));
@@ -309,7 +327,10 @@ fn restored(path: &Path) -> Result<(), String> {
             .declare_restored(token, SystemTime::now())
             .map_err(|error| error.to_string())?;
     }
-    note("No earlier admin token works any more, also not the one from the time of the backup.");
+    note(
+        "Each space has a new key. Whoever has an old one can only ask to join.\n\
+         No earlier admin token works any more, also not the one from the time of the backup.",
+    );
     show(&token, path)
 }
 

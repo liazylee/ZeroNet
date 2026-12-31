@@ -3,13 +3,13 @@
 mod common;
 #[path = "common/page.rs"]
 mod page;
+#[path = "common/running.rs"]
+mod running;
 
 use std::{
     collections::BTreeMap,
     fs,
-    io::{BufRead, BufReader},
     path::Path,
-    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -22,126 +22,12 @@ use meshnet_control::{
     folder::{Folder, LockedStore},
     seal,
 };
-use meshnet_control_domain::{ClientTls, Join, Nonce, request::Asked};
+use meshnet_control_domain::{Nonce, request::Asked};
 use page::{ask_page, page_time};
+use running::{NETWORKS, Running, init, new, program, set};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::{io::AsyncWriteExt, net::TcpStream, time::sleep};
-
-const NETWORKS: &str = "/v1/admin/networks";
-
-/// The program, with the admin's page. Killed at the end, so nothing is ever finished politely.
-struct Running {
-    child: Child,
-    join: Join,
-    /// The admin's listener. It has no TLS, and no key of its own.
-    page: Join,
-    token: String,
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn program(arguments: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_meshnet-control"));
-    command.args(arguments);
-    command
-}
-
-/// Returns the admin token.
-fn init(folder: &Path, more_settings: &str) -> String {
-    let made = program(&["init", folder.to_str().unwrap(), "home", "10.77.0.0/24"])
-        .output()
-        .unwrap();
-    assert!(made.status.success());
-    set(folder, more_settings);
-    String::from_utf8(made.stdout).unwrap().trim().to_owned()
-}
-
-fn set(folder: &Path, more: &str) {
-    let text = format!("listen = \"127.0.0.1:0\"\nadmin_listen = \"127.0.0.1:0\"\n{more}\n");
-    fs::write(folder.join("control.toml"), text).unwrap();
-}
-
-impl Running {
-    fn start(folder: &Path, token: &str) -> Self {
-        Self::start_with(folder, token, Stdio::inherit())
-    }
-
-    fn start_with(folder: &Path, token: &str, complaints: impl Into<Stdio>) -> Self {
-        let mut child = program(&["run", folder.to_str().unwrap()])
-            .stdout(Stdio::piped())
-            .stderr(complaints)
-            .spawn()
-            .unwrap();
-        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
-        let mut after = |begin: &str| loop {
-            let line = output.next().expect(begin).unwrap();
-            if let Some(rest) = line.strip_prefix(begin) {
-                break rest.to_owned();
-            }
-        };
-        let join: Join = after("devices join with ").parse().unwrap();
-        let page = Join {
-            address: after("the admin's page is http://"),
-            server: join.server,
-            tls: ClientTls::None,
-        };
-        Self {
-            child,
-            join,
-            page,
-            token: token.to_owned(),
-        }
-    }
-
-    async fn ask(&self, method: &str, target: &str, body: Value) -> (u16, Value) {
-        let body = if body.is_null() {
-            String::new()
-        } else {
-            body.to_string()
-        };
-        let answer = ask_page(&self.page, &self.token, method, target, &body).await;
-        (answer.status, value(&answer))
-    }
-
-    async fn add(&self, name: &str) -> (u16, Value) {
-        self.ask("POST", NETWORKS, new(name)).await
-    }
-
-    /// The status of each network, by its name.
-    async fn networks(&self) -> BTreeMap<String, Value> {
-        let (status, answer) = self.ask("GET", NETWORKS, Value::Null).await;
-        assert_eq!(status, 200, "{answer}");
-        let networks = answer["networks"].as_array().unwrap().iter();
-        networks
-            .map(|network| {
-                let name = network["network"].as_str().unwrap();
-                (name.to_owned(), network.clone())
-            })
-            .collect()
-    }
-
-    /// Registers the device in a network and approves it there.
-    async fn join(&self, network: &str, device: &TestDevice, name: &str) -> TestDevice {
-        let line = self.networks().await[network]["join"].clone();
-        let mut device = device.clone();
-        device.client.server = line.as_str().unwrap().parse().unwrap();
-        device.register(name).await;
-        let page = format!("{NETWORKS}/{network}/devices/{}/approve", device.id);
-        let body = json!({"fingerprint": device.fingerprint()});
-        assert_eq!(self.ask("POST", &page, body).await.0, 200);
-        device
-    }
-}
-
-fn new(name: &str) -> Value {
-    json!({"name": name, "prefix": "10.78.0.0/24"})
-}
 
 /// The networks in the folder that are complete.
 fn databases(folder: &Path) -> Vec<String> {

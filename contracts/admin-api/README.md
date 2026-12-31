@@ -72,7 +72,7 @@ One server can have up to 32 networks. They know nothing of each other: the same
 | `PATCH /v1/admin/networks/{name}` | One or both of `{ "admission": "key", "members_may": ["ping"] }` | The status |
 | `GET /v1/admin/networks/{name}/key` | | The [space key](#the-space-key) |
 | `POST /v1/admin/networks/{name}/key` | | The same, with a new secret. With the old key, devices can only ask from now on. Members notice nothing |
-| `DELETE /v1/admin/networks/{name}` | | 204. Only for a network without members, and never for the first one. The file is moved aside to `networks/deleted/` |
+| `DELETE /v1/admin/networks/{name}` | | 204. Only for a network without members, and never for the first one. The file is moved aside, to `networks/deleted/<name>-<time>.db` |
 
 `admission` says what the [key](../device-sync/README.md#the-space-key) is good for: `"key"` lets in every device that has it, with `"approval"` the admin decides about each one. **A device that was rejected or removed does not come back with the key, but whoever has the key can make a new device.** To lock somebody out, remove the device *and* make a new key.
 
@@ -82,9 +82,11 @@ One server can have up to 32 networks. They know nothing of each other: the same
 
 ## The space key
 
-[It](../device-sync/README.md#the-space-key) is a secret, so it is not a part of the status. With the token, over TLS, the answer is `{ "key": "mesh.example.org/AQ..." }`. If the server has no TLS there is no key: 409 `no_tls`.
+[It](../device-sync/README.md#the-space-key) is a secret, so it is not a part of the status. With the token, over TLS, the answer is `{ "key": "mesh.example.org/AQ..." }`. If the server has no TLS there is no key: 409 `no_tls`. Nor if it does not know at which address devices reach it, because it listens on all of them and `control.toml` has no `join`: 409 `no_join`.
 
 **For signed requests the answer is `{ "hidden": "<hexadecimal digits>" }`**, because a proxy may read along. These are the bytes of the key's text, each combined by XOR with one byte of a stream. The stream is one block of 32 bytes after the other, as many as needed: HMAC-SHA256, with the same key as for the codes, about `MeshNet hidden answer v1`, the nonce of the request and the number of the block, which begins with 0, with a line feed between them. A nonce is accepted once, so no stream is used twice.
+
+An example: with the token and the nonce of the [example above](#is-it-the-right-server), the key that the other contract shows is hidden as 176 digits that begin with `f8d02a2c0812f968` and end with `f551eb56c7826d`.
 
 ## Pages
 
@@ -146,7 +148,7 @@ In a rule, `destination` is a number for a device, or an object for machines beh
 
 ## What to rely on
 
-- When an answer says that something was changed, it is on the disk, together with its audit entry. If no answer comes, simply ask again: a repeated request changes nothing and returns what there is. (Two exceptions: a rule or a published network that is already deleted gives 404, and a network that exists already gives 409 `name_taken`.)
+- When an answer says that something was changed, it is on the disk, together with its audit entry. If no answer comes, simply ask again: a repeated request changes nothing and returns what there is. (Three exceptions: what is already deleted gives 404, a network that exists already gives 409 `name_taken`, and each `POST` for a new key makes another one. Ask with `GET` which one counts.)
 - **Approving needs the fingerprint**, as the device itself shows it. The server compares, so nobody can approve another device by mistake or because the list changed in the meantime.
 - Approving works from every state. A device that was removed comes back with a new address and without its old rules.
 - A rule allows `source` to use `service` on `destination`. Everything else is forbidden. Both must be members; `destination` can also be [machines behind one](#machines-behind-a-gateway).
@@ -165,7 +167,7 @@ In a rule, `destination` is a number for a device, or an object for machines beh
 | 404 | `unknown_device`, `unknown_rule`, `unknown_network` (a published one), `no_such_network`, `no_such_page` |
 | 405 | `wrong_method` |
 | 408 | `too_slow`: the body did not come within 5 seconds |
-| 409 | `wrong_fingerprint`, `wrong_state`, `name_taken`, `too_many_networks`, `has_members`, `first_network`, `no_tls`, `tunnel_key_taken`, `no_address`; for networks behind a gateway `overlap`, `not_published`, `hides_server` |
+| 409 | `wrong_fingerprint`, `wrong_state`, `name_taken`, `too_many_networks`, `has_members`, `first_network`, `no_tls`, `no_join`, `tunnel_key_taken`, `no_address`; for networks behind a gateway `overlap`, `not_published`, `hides_server` |
 | 413 | `bad_request`: the body is larger than 16 KiB |
 | 500 | `internal`: the server's own log says more |
 

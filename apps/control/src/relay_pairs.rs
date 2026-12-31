@@ -44,7 +44,11 @@ pub async fn keep(server: Shared, file: PathBuf) {
 async fn list(server: &Shared) -> Option<String> {
     let mut pairs = BTreeSet::new();
     for network in server.networks() {
-        let of_this = network.store(|store| store.pairs()).await.ok()?;
+        let of_this = match network.store(|store| store.pairs()).await {
+            Ok(of_this) => of_this,
+            Err(failure) if failure.is_gone() => continue,
+            Err(_) => return None,
+        };
         pairs.extend(of_this.iter().map(|(a, b)| format!("{a}:{b}\n")));
     }
     Some(pairs.into_iter().collect())
