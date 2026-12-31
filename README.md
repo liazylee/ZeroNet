@@ -4,7 +4,7 @@ A self-hosted mesh VPN, written in Rust and built from the ground up to learn ho
 
 MeshNet aims to let remote computers reach each other as if they shared one private network. Devices connect directly when they can and fall back to a relay you run yourself when they cannot. Every packet is encrypted and checked against explicit access rules.
 
-> **Status: work in progress.** On 2026-12-31 a Windows, a macOS and a Linux device [joined one network](docs/features/10-managed-connections.md) through a server on the internet and reached each other, directly and over the relay. Each has used a real network card, but not yet all three at the same time, and all were in one home network. The installers have not been run yet. The code has not had a security audit. Do not use it to protect anything real.
+> **Status: work in progress.** On 2026-12-31 a Windows, a macOS and a Linux device [joined one network](docs/features/10-managed-connections.md) through a server on the internet and reached each other, directly and over the relay, each with a real network card. The network is run from [a web page](docs/features/11-admin-page.md). All three were in one home network. The code has not had a security audit. Do not use it to protect anything real.
 
 ## What is built
 
@@ -14,14 +14,15 @@ MeshNet aims to let remote computers reach each other as if they shared one priv
 | [Finding a path](docs/features/02-finding-a-path.md) | STUN, UDP hole punching, and automatic fallback to a relay | Library and relay server; live demo on Linux with simulated routers |
 | [Addresses and access rules](docs/features/03-addresses-and-access.md) | Virtual address assignment, route conflict detection, default-deny firewall | Library |
 | [Engine](docs/features/04-engine.md) | Joins identity, access rules and tunnel, so no packet skips a check | Library, tested in memory |
-| [Agent](docs/features/05-agent.md) | The program that runs on each device: virtual network card, engine and path finder together | Works in the Linux lab, and with a real network card on Linux, macOS and Windows. With its card, Windows has not yet answered a ping from another device |
-| [Control server](docs/features/06-control-server.md) | One place that knows who is in the network: approval, addresses, rules, signed snapshots, audit log | Works on Linux, also on a real server behind nginx; on Windows only its automatic tests have run, and one of them fails |
+| [Agent](docs/features/05-agent.md) | The program that runs on each device: virtual network card, engine and path finder together | Works in the Linux lab, and with a real network card on Linux, macOS and Windows |
+| [Control server](docs/features/06-control-server.md) | One place that knows who is in each network: approval, addresses, rules, signed snapshots, audit log | Works on Linux, also on a real server behind nginx; on Windows only its automatic tests have run, and one of them fails |
 | [TLS for the relay](docs/features/08-relay-tls.md) | Protects the connection to the relay; devices recognise their relay by its certificate's fingerprint | Works in tests on Windows and Linux, and in the Linux lab |
 | [Subnet gateway](docs/features/07-subnet-gateway.md) | Reaches one service on a machine that cannot run MeshNet, through a Linux computer beside it | Works in the Linux lab; on Windows only in-memory tests have run |
 | [Status and diagnosis](docs/features/09-status-and-diagnose.md) | `meshnet status`, `peers` and `diagnose` ask the running agent; it warns when another network uses the same addresses | Works in the Linux lab; `status` and `peers` also on Windows, without administrator rights |
-| [Joining a managed network](docs/features/10-managed-connections.md) | One command joins a device; the admin approves it and decides what it may reach, also while it runs | Tried with three devices through a public domain. Not yet: real network cards on all three at once, and the installers |
+| [Joining a managed network](docs/features/10-managed-connections.md) | One command joins a device; the admin approves it and decides what it may reach, also while it runs | Tried with three devices through a public domain, installed as services. Not yet: a restart of the computers, and devices in different places |
+| [Admin page](docs/features/11-admin-page.md) | Create networks, approve devices and set their rights in a browser | Works on a real server, through an SSH tunnel |
 
-Next: network cards on all three systems at once, and the first run of the installers for Windows and macOS. Planned: networks behind gateways for managed devices, and a web admin interface.
+Next: restarting the computers, and devices behind different home routers. Planned: networks behind gateways for managed devices.
 
 ## How it fits together
 
@@ -61,7 +62,7 @@ See the engine allow and refuse packets between three simulated devices:
 cargo run -p meshnet-engine --example decisions
 ```
 
-Let two devices join a network on your own computer, with an admin who approves them: [four terminals, no special rights](docs/features/10-managed-connections.md#two-devices-on-one-computer). For real computers there is an [operator's guide](ops/runbooks/three-nodes.md), in Chinese.
+Let two devices join a network on your own computer, with an admin who approves them [on a web page](docs/features/11-admin-page.md#4-try-it-yourself): four terminals and a browser, no special rights. For real computers there is an [operator's guide](ops/runbooks/three-nodes.md), in Chinese.
 
 Follow a laptop reaching one machine on a factory network:
 
@@ -89,6 +90,7 @@ None of these changes a setting of your system. The live demos, including three 
 | `apps/agent` | The program that runs on each device |
 | `apps/cli` | The command `meshnet`, which asks the agent how things are |
 | `apps/control` | Control server |
+| `apps/web-admin` | The admin's web page, which is a part of the control server |
 | `contracts/` | The control server's interfaces and the agent's status, for other programs |
 | `db/migrations/` | The form of the control server's database, and the rules that always hold |
 | `deploy/single-vps/` | Control server and relay as services on one computer, behind nginx |

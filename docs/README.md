@@ -25,16 +25,16 @@ MeshNet is a learning project: build a mesh VPN to understand the technology and
 | 8 | [TLS for the relay](features/08-relay-tls.md) | TLS 1.3 with a self-made certificate that every device knows; tested on Windows and Linux, attacked in the Linux lab |
 | 9 | [Asking the running agent](features/09-status-and-diagnose.md) | `meshnet status`, `peers`, `diagnose`, and a warning about networks with the same addresses; works in the Linux lab, `status` and `peers` also on Windows |
 | 10 | [Joining a managed network](features/10-managed-connections.md) | One command, an approval, and rights that change while the device runs; tried with three devices through a public domain |
+| 11 | [The admin's web page](features/11-admin-page.md) | Create networks, approve devices and set their rights in a browser; several networks on one server; used on a real server |
 
 ## What is open
 
-Three devices can [join a network](features/10-managed-connections.md) that an admin runs. What is missing, in this order:
+Three devices, installed as services and with real network cards, reach each other in a [network](features/10-managed-connections.md) that an admin runs on [a web page](features/11-admin-page.md). What is missing, in this order:
 
-1. **Real network cards on all three systems at once.** Each has worked with one, but Windows did not answer pings from another device, probably because of its firewall. The [record](../records/acceptance/managed-trio.md) has a place for the result, and the owner has [four questions](TODO/17-三端组网待确认.md) to answer.
-2. **The first run of the installers on Windows and macOS**, and a restart of each computer. The one for Linux has run.
-3. **A new rule that interrupts nothing.** Today a change that concerns a device builds its engine anew, so all its sessions start again and open conversations are forgotten.
-4. **Networks behind gateways for managed devices.** The [contract](../contracts/device-sync/README.md#networks-behind-a-gateway) asks for things that the agent does not do yet: a permission on the gateway itself, leaving out single networks instead of refusing everything, and adding new routes before it takes old ones away. Until then such networks need [config files](features/07-subnet-gateway.md).
-5. **A relay that hears from the server who may talk to whom.** Now `meshnet-admin` writes its list and restarts it.
+1. **A restart of each computer**, and **devices in different places**. All three were in one home network. The owner has [some questions](TODO/17-三端组网待确认.md) to answer.
+2. **A new rule that interrupts nothing.** Today a change that concerns a device builds its engine anew, so all its sessions start again and open conversations are forgotten.
+3. **Networks behind gateways for managed devices.** The [contract](../contracts/device-sync/README.md#networks-behind-a-gateway) asks for things that the agent does not do yet: a permission on the gateway itself, leaving out single networks instead of refusing everything, and adding new routes before it takes old ones away. Until then such networks need [config files](features/07-subnet-gateway.md).
+4. **A relay on another computer than the control server.** It reads its list of pairs from a file, so today both must be on one.
 
 Smaller things, each explained on its page:
 
@@ -52,7 +52,7 @@ Smaller things, each explained on its page:
 | A refusal of the control server is not signed. Whoever controls the proxy in front of it can end managed agents | [10](features/10-managed-connections.md) |
 | `meshnet status` says "not running" while a managed agent waits for its approval, or after its lease has ended | [10](features/10-managed-connections.md) |
 | The automatic tests ran on Windows again on 2026-12-31, with two failures (below) | |
-| No web page | [plan](TODO/12-开发顺序与验证计划.md) |
+| The admin's page cannot delete a network, and there is one token for everybody and everything | [11](features/11-admin-page.md) |
 
 **On Windows two tests always fail**, seen when everything ran there again on 2026-12-31. Both pass on Linux. Both are about somebody who does not read, and expect the system to hold back whoever writes. Windows probably takes more into its own memory than they assume; we have not looked closer.
 

@@ -5,9 +5,9 @@
 **使用前须知**
 
 - 程序未经安全审计，不要用来保护重要数据。
-- **安装脚本只在 Linux 上实际运行过，Windows 和 macOS 的还没有。** 遇到问题先用第 4 节的前台方式。
+- 三个系统的安装脚本都实际运行过，但**重启电脑后能否自动连接还没有试过**。遇到问题先用第 4 节的前台方式。
 - **用 WSL2 当 Linux 设备时，保持一个 WSL 窗口打开。** 没有会话时 Windows 会关掉整个 WSL 系统，这台设备也随之离线。
-- 三个系统都单独用过系统网卡，但**三台同时使用还没有验证**。使用系统网卡的 Windows 能访问别人，但别人 ping 它没有回应，多半是 Windows 防火墙拦截，见第 5 节。
+- 三台已同时使用系统网卡互通。要让别人 ping 通 Windows，需要安装脚本添加的防火墙规则，见第 5 节。
 - 目前只在同一个家庭网络里试过，不同网络之间能否直连还不清楚。不能直连时会走中继。
 - 服务器这套文件已在一台 VPS 上运行过。第 1 节的命令按这些文件整理，没有逐条照抄重跑。
 
@@ -236,7 +236,7 @@ sudo ./meshnet-agent connect node '加入行' linux
 | `relay: still not connected` | 检查 `VPS_IP`、TCP 28080 和 `control.toml` 里的证书指纹。中继只接受名单里的设备，名单在 `/run/meshnet-pairs/pairs` |
 | 管理页面打不开 | SSH 隧道断了，或 `control.toml` 里没有 `admin_listen` |
 | 有会话但访问不了 | 缺规则，方向反了，或对方系统防火墙拦截 |
-| Windows 能 ping 别人，别人 ping 不到 Windows | 多半是 Windows 防火墙，原因尚未证实。安装脚本会添加规则 `MeshNet ping`；前台运行时没有这条规则 |
+| Windows 能 ping 别人，别人 ping 不到 Windows | 多半是 Windows 防火墙拦截。安装脚本会添加规则 `MeshNet ping`，有了它就能 ping 通；前台运行时没有这条规则 |
 
 Agent 退出后网卡消失，发往虚拟网段的包会走普通路由，**没有加密**。先停止依赖虚拟地址的程序，再停 Agent。
 

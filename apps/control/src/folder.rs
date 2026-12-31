@@ -41,7 +41,8 @@ admin_listen = "127.0.0.1:8071"
 # How devices reach this server, if a proxy with a certificate stands in front of it.
 # join = { address = "mesh.example.org:443", tls = "public-ca" }
 
-# Where to write which devices may use the relay, for its option --allow-from.
+# Where to write which devices may use the relay, for its option --allow-from. Without a folder,
+# it is this one.
 # relay_pairs = "/run/meshnet-pairs/pairs"
 
 # How long a device may go on without hearing from this server. Also: how long a removed
@@ -270,7 +271,11 @@ impl Folder {
         let path = self.settings_file();
         let text = fs::read_to_string(&path)
             .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        ControlFile::parse(&text, network).map_err(|error| format!("{}: {error}", path.display()))
+        let mut file = ControlFile::parse(&text, network)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        // Not from where somebody happened to start the server.
+        file.relay_pairs = file.relay_pairs.map(|pairs| self.0.join(pairs));
+        Ok(file)
     }
 
     fn database(&self) -> PathBuf {

@@ -1,6 +1,6 @@
 # 10: Joining a network that an admin runs
 
-> **Works between three real devices**: Windows, macOS and Linux joined one network through a public domain on 2026-12-31, and lost and regained rights while running. Each of the three systems has carried traffic of ordinary programs through a real network card, but **never all three at the same time**, and with its card Windows has not yet answered a ping from another device. All were in one home network. The installers are new and **have not been run yet**.
+> **Works between three real devices**: Windows, macOS and Linux joined one network through a public domain on 2026-12-31, each installed as a service and with a real network card, and reached each other in all six directions. All were in one home network. That they connect again after a restart of the computer has **not been tried yet**.
 
 ## 1. What problem does this solve?
 
@@ -75,7 +75,8 @@ The files in [`deploy/single-vps`](../../deploy/single-vps/) put everything on o
 
 - **nginx passes on two pages only**, those that devices need. The admin's pages can be reached from the server itself, and nowhere else.
 - **The relay and STUN are reached at the server's own IP address.** They do not speak HTTP, so a proxy for websites does not carry them. Everybody in the network therefore knows this address. Devices recognise the relay by its [fingerprint](08-relay-tls.md), which the snapshot contains.
-- **The relay has a list of pairs** that may use it. `meshnet-admin` writes it from the rules after each change, and restarts the relay only if the list is another one.
+- **The relay has a list of pairs** that may use it. The control server writes it into a file after each change, and the relay [follows it](02-finding-a-path.md) without a restart.
+- **The admin has a [web page](11-admin-page.md)**, which can be reached through an SSH tunnel only.
 
 ## 3. What did we choose, and what did we reject?
 
@@ -121,6 +122,7 @@ export MESHNET_CONTROL=./target/debug/meshnet-control
 python3 ops/mesh_admin.py /tmp/mn-control init home 10.77.0.0/24
 tls=$(./target/debug/meshnet-relay new-certificate /tmp/mn-relay)
 cat >> /tmp/mn-control/control.toml <<EOF
+relay_pairs = "pairs"
 stun_server = "127.0.0.1:23478"
 relay = { address = "127.0.0.1:28080", name = "meshnet-relay", $tls }
 EOF
@@ -153,9 +155,8 @@ admin list
 admin approve 1 LAPTOP
 admin approve 2 DESK
 admin allow-ping 1 2
-pairs=$(admin relay-pairs)
 ./target/debug/meshnet-relay --tls /tmp/mn-relay --listen 127.0.0.1:28080 \
-  --stun 127.0.0.1:23478 --name meshnet-relay ${pairs#MESHNET_PAIRS=} > /dev/null &
+  --stun 127.0.0.1:23478 --name meshnet-relay --allow-from /tmp/mn-control/pairs > /dev/null &
 ```
 
 Now the laptop says:
@@ -183,7 +184,7 @@ The [operator's guide](../../ops/runbooks/three-nodes.md), in Chinese, has every
 
 | Command | What it does |
 |---|---|
-| `install.ps1 -Join '<line>'` in an administrator's PowerShell, or `sudo ./install.sh '<line>'` on Linux and macOS | The normal way: the agent starts with the computer, and starts again if it ends. **Not run yet** |
+| `install.ps1 -Join '<line>'` in an administrator's PowerShell, or `sudo ./install.sh '<line>'` on Linux and macOS | The normal way: the agent starts with the computer, and starts again if it ends |
 | `meshnet-agent connect <folder> <line> <name>` | The same in a terminal, until Ctrl-C. Needs administrator rights for the card, and on Windows [`wintun.dll`](05-agent.md#windows) |
 | the same with `--probe` | Only the agent's own pings. Needs no special rights |
 | `meshnet-agent join <folder> <line> <name>` | Asks once, shows what the device would get, and applies nothing. The keys must exist (`meshnet-agent keygen <folder>`) |
@@ -197,6 +198,7 @@ Exit codes: 0 good, 1 an error or a refusal, 2 wrong usage, 3 `join` is still wa
 | Claim | How it was tested |
 |---|---|
 | Three devices join through a public domain, behind Cloudflare and nginx | Trial, third run. All six directions answered |
+| All three devices use real cards at once, as installed services | Trial: `ping` of the system in all six directions, 4 of 4 each. A web page and an SSH login from Windows, only while there was a rule |
 | Ordinary programs use the network, through real cards | Trial. Second run: `ping` of the system on Linux and macOS, and TCP between the two only after its rule was added, and no longer once it was removed. Fourth run: on Windows `ping` to both others, and `curl` to a web server on Linux |
 | On Windows the card takes only the virtual network | Trial, fourth run: one route to it, and no default route |
 | `meshnet status` and `meshnet peers` ask an agent that joined this way, without administrator rights | Trial, fourth run, on Windows and Linux |
@@ -227,19 +229,16 @@ Exit codes: 0 good, 1 an error or a refusal, 2 wrong usage, 3 `join` is still wa
 - **Nothing is stored.** A device that starts while the server is away waits until it is back, also if its lease would still be good.
 - **`meshnet status` answers only while the engine runs.** While the device waits for approval, or after the end of the lease, it says that the agent is not running. With `--probe` it never answers.
 - **A new address for the device or the network** ends the agent. Start it again.
-- **A change restarts the relay** if the list of pairs is a new one, which interrupts every relayed connection for a moment.
-- **No web page.** `meshnet-admin` cannot rename or reject a device either; the server's [interface](../../contracts/admin-api/README.md) can.
+- **`meshnet-admin` cannot rename or reject a device.** The [web page](11-admin-page.md) can.
 - **IPv4 only**, and only private addresses.
 
 **Unproven:**
 
-- **All three devices with real cards at once.** The [record](../../records/acceptance/managed-trio.md#三台都用系统网卡) has a place for it.
-- **Windows as the one that is visited.** With its real card it did not answer pings from Linux. Probably its firewall drops them. The installer adds a rule for that, which has not been tried.
-- **The installers for Windows and macOS**, and on all three systems the start with the computer. The one for Linux has run once.
+- **The start with the computer**, on all three systems. The services are set up for it, and nobody has restarted a computer since.
 - **That the card stays after the lease.** The test runs without a card.
 - **Sleep and wake** on real hardware. We only chose clocks that should be right.
 - **Different home routers.** All three devices were in one home network, and the Linux one is a virtual machine (WSL2) on the Windows computer. So the direct paths say little about two strangers' networks.
-- **`meshnet status` on macOS**, and `meshnet diagnose` with an agent that joined this way.
+- **`meshnet diagnose`** with an agent that joined this way.
 - Long runs, more than three devices, and changing from one Wi-Fi to another.
 
 ## 6. Where is the code?

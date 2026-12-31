@@ -410,11 +410,8 @@ async fn the_page_makes_a_network_that_stays() {
     let folder = TestFolder::new("page");
     let token = init(&folder.0);
     let pairs = folder.0.join("pairs");
-    let settings = format!(
-        "listen = \"127.0.0.1:0\"\nadmin_listen = \"127.0.0.1:0\"\nlease_minutes = 60\n\
-         relay_pairs = {:?}\njoin = {{ address = \"mesh.example.org:443\", tls = \"public-ca\" }}\n",
-        pairs.to_str().unwrap()
-    );
+    let settings = "listen = \"127.0.0.1:0\"\nadmin_listen = \"127.0.0.1:0\"\nlease_minutes = 60\n\
+         relay_pairs = \"pairs\"\njoin = { address = \"mesh.example.org:443\", tls = \"public-ca\" }\n";
     fs::write(folder.0.join("control.toml"), settings).unwrap();
     let path = folder.0.to_str().unwrap();
     let start = || {
