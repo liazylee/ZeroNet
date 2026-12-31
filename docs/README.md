@@ -18,18 +18,17 @@ MeshNet is a learning project: build a mesh VPN to understand the technology and
 | 3 | [Addresses and access rules](features/03-addresses-and-access.md) | Decision logic on Windows and Linux; access rules are applied by the engine |
 | 4 | [The engine](features/04-engine.md) | Joins identity, access rules and tunnel; tested in memory on Windows and Linux |
 | 5 | [The agent](features/05-agent.md) | The first program you can run; works in the Linux lab, its network card is untested on Windows |
-| 6 | [The control server](features/06-control-server.md) | Knows who is in the network, and is protected by TLS; runs on Linux (without TLS also tried on Windows), but only an example program talks to it so far |
+| 6 | [The control server](features/06-control-server.md) | Knows who is in the network, also behind gateways, and is protected by TLS; runs on Linux (on Windows only its tests have run), but only an example program talks to it so far |
 | 7 | [The subnet gateway](features/07-subnet-gateway.md) | Reaches machines that cannot run MeshNet, through a Linux gateway; works in the Linux lab |
 | 8 | [TLS for the relay](features/08-relay-tls.md) | TLS 1.3 with a self-made certificate that every device knows; tested on Windows and Linux, attacked in the Linux lab |
 | 9 | [Asking the running agent](features/09-status-and-diagnose.md) | `meshnet status`, `peers`, `diagnose`, and a warning about networks with the same addresses; works in the Linux lab, a real agent on Windows is untested |
 
 ## What is open
 
-The next step is to let the agent use the control server. Until then configs are still copied by hand. It needs, in this order:
+The next step is to let the agent use the control server. Until then configs are still copied by hand. The server has everything for that since it knows networks behind [gateways](features/07-subnet-gateway.md). What is missing, in this order:
 
-1. Networks behind a gateway in the server's rules and snapshots. It refuses them so far.
-2. An agent that registers, asks for its snapshot instead of reading a file, and stops when the lease has ended. The example `apps/control/examples/device.rs` shows the conversation.
-3. A relay that hears from the server who may talk to whom, instead of a fixed list.
+1. An agent that registers, asks for its snapshot instead of reading a file, and stops when the lease has ended. The example `apps/control/examples/device.rs` shows the conversation. For networks behind gateways the [contract](../contracts/device-sync/README.md#networks-behind-a-gateway) asks for things that the agent does not do yet: a permission on the gateway itself, leaving out single networks instead of refusing everything, and adding new routes before it takes old ones away.
+2. A relay that hears from the server who may talk to whom, instead of a fixed list.
 
 Smaller things, each explained on its page:
 
@@ -44,10 +43,15 @@ Smaller things, each explained on its page:
 | Strangers can take all places of the control server for up to 15 seconds at a time, again and again. One member can take a quarter of them | [06](features/06-control-server.md) |
 | An `unreachable` or `blackhole` route in the table `default` keeps the way to a published network closed, though the kernel would ask it last | [07](features/07-subnet-gateway.md) |
 | If the clocks of two devices were both set back, an attacker with recordings can keep them apart | [04](features/04-engine.md) |
-| No real network card yet on Windows, none at all on macOS; nothing tried on the real internet. Since the move to Linux at the end of 2026, new code is only compiled for Windows, not run there | [05](features/05-agent.md) |
+| No real network card yet on Windows, none at all on macOS; nothing tried on the real internet. The automatic tests ran on Windows again on 2026-12-31, with two failures (below) | [05](features/05-agent.md) |
 | No system service, no installer, no web page | [plan](TODO/12-开发顺序与验证计划.md) |
 
-One test has an unexplained failure in its past: `an_edited_file_takes_access_away_and_a_broken_one_changes_nothing` in `apps/agent` failed 12 times in one series of 1,500 runs under load ("no packet arrived"), and never in more than 4,000 runs since. If you see it, keep the output.
+**On Windows two tests always fail**, seen when everything ran there again on 2026-12-31. Both pass on Linux. Both are about somebody who does not read, and expect the system to hold back whoever writes. Windows probably takes more into its own memory than they assume; we have not looked closer.
+
+- `whoever_never_reads_the_answer_loses_the_place` in `apps/control`: the server is done with 50 MB that nobody read.
+- `it_serves_everybody_while_nobody_reads_its_output` in `apps/relay`: "they were all kept", so more than three reports arrive.
+
+Two tests have an unexplained failure in their past. `approvals_at_the_same_time_never_share_an_address` in `crates/storage` failed four times within a minute, on Linux, while this computer compiled in six places and ran all tests on Windows too. The output was not kept. It passed 384 times since, also with a busy disk. And `an_edited_file_takes_access_away_and_a_broken_one_changes_nothing` in `apps/agent` failed 12 times in one series of 1,500 runs under load ("no packet arrived"), and never in more than 4,000 runs since. If you see one of them, keep the output.
 
 ## Every feature page answers
 
@@ -90,6 +94,7 @@ Traps we found:
 - The clock in WSL can jump. We measured 12.5 seconds ahead for a tenth of a second, every five seconds. Measure time with `/proc/uptime`, not the time of day, and suspect the clock when a test fails once in fifty runs.
 - Network namespaces do not separate processes: `pkill` in one also hits programs in the others.
 - Two fixed durations that should overlap will one day not, on a busy computer. Let one end the other.
+- The demos are about time. `control` and `control stress` each failed once while two full test runs and four compilers worked beside them, and passed four times since, also with the compilers alone. If a demo fails on a busy computer, run it again by itself first.
 
 ## Running the tests
 

@@ -12,7 +12,7 @@ pub mod join;
 pub mod registration;
 pub mod request;
 pub mod snapshot;
-mod text;
+pub mod text;
 
 pub use join::{InvalidJoin, Join};
 pub use registration::{DeviceName, DeviceState, Fingerprint, Registration, RegistrationAnswer};
@@ -20,7 +20,7 @@ pub use request::{Nonce, Proof, RequestError};
 pub use snapshot::{Generation, Position, SignedSnapshot, Snapshot, SnapshotError};
 
 pub use meshnet_connectivity::{ClientTls, Identity, PeerId};
-pub use meshnet_policy::{DeviceId, Prefix, Service};
+pub use meshnet_policy::{Destination, DeviceId, Prefix, Service};
 pub use meshnet_tunnel::PublicKey;
 
 use serde::{Deserialize, Serialize};

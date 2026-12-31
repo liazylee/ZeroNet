@@ -6,9 +6,10 @@ use crate::Error;
 
 /// In order, each one once. `PRAGMA user_version` counts how many have run. Never change
 /// one that has been released: add another.
-pub(crate) const MIGRATIONS: &[&str] = &[include_str!(
-    "../../../db/migrations/0001_control_server.sql"
-)];
+pub(crate) const MIGRATIONS: &[&str] = &[
+    include_str!("../../../db/migrations/0001_control_server.sql"),
+    include_str!("../../../db/migrations/0002_networks_behind_gateways.sql"),
+];
 
 /// Settings of a connection, not of the file. They cannot be changed inside a transaction.
 pub(crate) fn prepare(db: &Connection) -> rusqlite::Result<()> {
@@ -82,6 +83,78 @@ mod tests {
         assert_eq!(setting("foreign_keys"), 1.into());
         drop(db);
         std::fs::remove_file(&file).unwrap();
+    }
+
+    /// The second step replaces the table of rules. Nothing about them may change by that.
+    #[test]
+    fn a_database_from_before_the_gateways_keeps_its_rules() {
+        let device = |id: u8, state: &str, address: &str| {
+            let (path, key) = (format!("{id:064}"), format!("{id:044}"));
+            format!(
+                "INSERT INTO device (id, name, path_id, tunnel_key, state, address, registered_at)
+                 VALUES ({id}, 'd{id}', '{path}', '{key}', '{state}', {address}, 0);"
+            )
+        };
+        let rules = |db: &Connection| -> Vec<(i64, i64, i64, String)> {
+            let mut query = db
+                .prepare("SELECT id, source, destination, service FROM rule ORDER BY id")
+                .unwrap();
+            let read =
+                |row: &rusqlite::Row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?));
+            query
+                .query_map([], read)
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let add = "INSERT INTO rule (source, destination, service) VALUES";
+        // With some rules, with none left, and with none ever.
+        for (old_rules, next) in [
+            (
+                format!(
+                    "{add} (1, 2, 'tcp'); {add} (2, 1, 'tcp'); {add} (1, 2, 'udp'); DELETE FROM rule WHERE id = 3;"
+                ),
+                4,
+            ),
+            (
+                format!("{add} (1, 2, 'tcp'); {add} (2, 1, 'tcp'); DELETE FROM rule;"),
+                3,
+            ),
+            (String::new(), 1),
+        ] {
+            let mut db = Connection::open_in_memory().unwrap();
+            prepare(&db).unwrap();
+            migrate(&mut db, &MIGRATIONS[..1], |_| Ok(())).unwrap();
+            for sql in [
+                device(1, "approved", "'10.77.0.2'"),
+                device(2, "approved", "'10.77.0.3'"),
+                device(3, "pending", "NULL"),
+                old_rules,
+            ] {
+                db.execute_batch(&sql).unwrap();
+            }
+            let before = rules(&db);
+
+            migrate(&mut db, MIGRATIONS, |_| Ok(())).unwrap();
+            assert_eq!(rules(&db), before);
+            let problems = db
+                .prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .exists([])
+                .unwrap();
+            assert!(!problems);
+            // No number is given out again, and what the old triggers forbade still is.
+            db.execute_batch(&format!("{add} (1, 2, 'ping')")).unwrap();
+            assert_eq!(rules(&db).last().unwrap().0, next);
+            for wrong in [
+                format!("{add} (1, 2, 'ping')"),
+                format!("{add} (1, 3, 'ping')"),
+                format!("{add} (1, 1, 'ping')"),
+                "UPDATE device SET state = 'removed', address = NULL WHERE id = 1".into(),
+            ] {
+                assert!(db.execute_batch(&wrong).is_err(), "{wrong}");
+            }
+        }
     }
 
     #[test]

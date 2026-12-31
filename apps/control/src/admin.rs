@@ -10,10 +10,9 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
 };
-use meshnet_control_domain::{DeviceId, DeviceState, snapshot::Relay};
-use meshnet_storage::{AuditEntry, Device, Rule};
+use meshnet_control_domain::{Destination, DeviceId, DeviceState, Prefix, snapshot::Relay, text};
+use meshnet_storage::{AuditEntry, Device, Published, Rule};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::server::{Body, Failure, Id, Params, Shared};
@@ -56,6 +55,8 @@ pub(crate) fn routes(server: &Shared) -> Router<Shared> {
         .route("/v1/admin/devices/{id}", patch(rename).delete(remove))
         .route("/v1/admin/devices/{id}/approve", post(approve))
         .route("/v1/admin/devices/{id}/reject", post(reject))
+        .route("/v1/admin/published", get(published).post(publish))
+        .route("/v1/admin/published/{id}", delete(withdraw))
         .route("/v1/admin/rules", get(rules).post(add_rule))
         .route("/v1/admin/rules/{id}", delete(remove_rule))
         .route("/v1/admin/audit", get(audit))
@@ -97,6 +98,8 @@ struct StatusAnswer {
     version: u64,
     devices: BTreeMap<&'static str, u64>,
     rules: u64,
+    /// Networks behind gateways.
+    published: u64,
     resting_addresses: u64,
     lease_seconds: u32,
     stun_server: Option<String>,
@@ -121,6 +124,7 @@ async fn status(State(server): State<Shared>) -> Result<Json<StatusAnswer>, Fail
             .map(|(state, number)| (state.name(), number))
             .into(),
         rules: overview.rules,
+        published: overview.published,
         resting_addresses: overview.resting_addresses,
         lease_seconds: overview.settings.lease_seconds,
         stun_server: overview.settings.stun_server.map(|a| a.to_string()),
@@ -233,10 +237,89 @@ async fn rename(
 }
 
 #[derive(Serialize)]
+struct PublishedAnswer {
+    id: u64,
+    gateway: u64,
+    #[serde(with = "text")]
+    prefix: Prefix,
+}
+
+impl From<Published> for PublishedAnswer {
+    fn from(published: Published) -> Self {
+        Self {
+            id: published.id,
+            gateway: published.gateway.0,
+            prefix: published.prefix,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct AllPublished {
+    published: Vec<PublishedAnswer>,
+}
+
+async fn published(State(server): State<Shared>) -> Result<Json<AllPublished>, Failure> {
+    let published = server.store(|store| store.published()).await?;
+    Ok(Json(AllPublished {
+        published: published.into_iter().map(PublishedAnswer::from).collect(),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewPublished {
+    gateway: u64,
+    /// As text, so that a mistake is explained in our own words.
+    prefix: String,
+}
+
+async fn publish(
+    State(server): State<Shared>,
+    Body(new): Body<NewPublished>,
+) -> Result<Response, Failure> {
+    let prefix = Prefix::of_machines(&new.prefix).map_err(Failure::bad_request)?;
+    let (published, is_new) = server
+        .store(move |store| store.publish(DeviceId(new.gateway), prefix, SystemTime::now()))
+        .await?;
+    Ok(added(is_new, PublishedAnswer::from(published)))
+}
+
+#[derive(Serialize)]
+struct Withdrawn {
+    #[serde(flatten)]
+    published: PublishedAnswer,
+    /// They went with it. Whoever publishes the network again, elsewhere or wider, may want
+    /// to add them again.
+    rules: Vec<RuleAnswer>,
+}
+
+async fn withdraw(State(server): State<Shared>, Id(id): Id) -> Result<Json<Withdrawn>, Failure> {
+    let (published, rules) = server
+        .store(move |store| store.withdraw(id, SystemTime::now()))
+        .await?;
+    Ok(Json(Withdrawn {
+        published: published.into(),
+        rules: rules.into_iter().map(RuleAnswer::from).collect(),
+    }))
+}
+
+/// 201 for something new, 200 for what was there already.
+fn added(is_new: bool, answer: impl Serialize) -> Response {
+    let status = if is_new {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    (status, Json(answer)).into_response()
+}
+
+#[derive(Serialize)]
 struct RuleAnswer {
     id: u64,
     source: u64,
-    destination: u64,
+    #[serde(with = "text::destination")]
+    destination: Destination,
     service: String,
 }
 
@@ -245,7 +328,7 @@ impl From<Rule> for RuleAnswer {
         Self {
             id: rule.id,
             source: rule.source.0,
-            destination: rule.destination.0,
+            destination: rule.destination,
             service: rule.service.to_string(),
         }
     }
@@ -267,19 +350,9 @@ async fn rules(State(server): State<Shared>) -> Result<Json<Rules>, Failure> {
 #[serde(deny_unknown_fields)]
 struct NewRule {
     source: u64,
-    destination: Value,
+    #[serde(with = "text::destination")]
+    destination: Destination,
     service: String,
-}
-
-/// An agent's own config can also name a machine behind a gateway. A snapshot cannot carry
-/// that yet, so say it, instead of only "expected a number".
-fn device_number(destination: &Value) -> Result<DeviceId, Failure> {
-    destination.as_u64().map(DeviceId).ok_or_else(|| {
-        Failure::bad_request(
-            "destination must be the number of a device. This server does not know networks behind a \
-             gateway yet; rules about them are only possible in the agents' own config files",
-        )
-    })
 }
 
 async fn add_rule(
@@ -287,16 +360,11 @@ async fn add_rule(
     Body(new): Body<NewRule>,
 ) -> Result<Response, Failure> {
     let service = new.service.parse().map_err(Failure::bad_request)?;
-    let (source, destination) = (DeviceId(new.source), device_number(&new.destination)?);
+    let (source, destination) = (DeviceId(new.source), new.destination);
     let (rule, is_new) = server
         .store(move |store| store.add_rule(source, destination, service, SystemTime::now()))
         .await?;
-    let status = if is_new {
-        StatusCode::CREATED
-    } else {
-        StatusCode::OK
-    };
-    Ok((status, Json(RuleAnswer::from(rule))).into_response())
+    Ok(added(is_new, RuleAnswer::from(rule)))
 }
 
 async fn remove_rule(State(server): State<Shared>, Id(id): Id) -> Result<StatusCode, Failure> {

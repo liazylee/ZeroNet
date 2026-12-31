@@ -84,9 +84,9 @@ With `?after=<generation>.<version>` of the snapshot in use, the answer comes wh
 
 ```json
 {
-  "format": 1,
+  "format": 2,
   "network": { "name": "home", "prefix": "10.77.0.0/24" },
-  "device": { "id": 1, "name": "laptop", "path_id": "8139...b394", "address": "10.77.0.2" },
+  "device": { "id": 1, "name": "laptop", "path_id": "8139...b394", "address": "10.77.0.2", "publishes": [] },
   "generation": "9f3c5a0b7d21e846",
   "version": 5,
   "request": "5d0c1f7e3b9a48d2a6e4c0917b3f5d28",
@@ -97,11 +97,14 @@ With `?after=<generation>.<version>` of the snapshot in use, the answer comes wh
   "peers": [
     { "id": 2, "name": "desk", "tunnel_key": "3p7b...K08=", "path_id": "3315...0d9d", "address": "10.77.0.3" }
   ],
-  "rules": [ { "source": 1, "destination": 2, "service": "tcp/443" } ]
+  "rules": [
+    { "source": 1, "destination": 2, "service": "tcp/443" },
+    { "source": 1, "destination": { "gateway": 2, "prefix": "192.168.10.50/32" }, "service": "tcp/80" }
+  ]
 }
 ```
 
-`stun_server` and `relay` can be `null`. `relay.tls` says the same as in an [agent's config](../../docs/features/08-relay-tls.md): a list of one or more certificate fingerprints, or the text `"public-ca"`, or the text `"none"`. `peers` are only the devices that share a rule with this one. `service` is `tcp`, `udp`, `ping`, `tcp/443` or `udp/5000-5010`.
+`stun_server` and `relay` can be `null`. `relay.tls` says the same as in an [agent's config](../../docs/features/08-relay-tls.md): a list of one or more certificate fingerprints, or the text `"public-ca"`, or the text `"none"`. `peers` are only the devices that share a rule with this one. `service` is `tcp`, `udp`, `ping`, `tcp/443` or `udp/5000-5010`. `destination` is the number of a device, or an object for machines behind one, see [below](#networks-behind-a-gateway). `device.publishes` is not empty only on a gateway.
 
 ### Before using a snapshot
 
@@ -114,6 +117,33 @@ Refuse it, and keep the one in use, unless all of this holds:
 5. If `generation` is the one you have, `version` is not lower. Another generation is fine: the admin has restored a backup.
 
 `SignedSnapshot::open_answer` does all five. After a refusal, wait a few seconds before asking again.
+
+### Networks behind a gateway
+
+A [gateway](../../docs/features/07-subnet-gateway.md) is a member that leads others to machines without MeshNet. A `prefix` is a block of private IPv4 addresses; one machine is a `/32`.
+
+| Where | Meaning |
+|---|---|
+| `device.publishes` | This device is the gateway to these networks. That alone permits nothing |
+| `"destination": 2` in a rule | Device 2 itself, and nothing behind it |
+| `"destination": { "gateway": 2, "prefix": "..." }` | Only these machines, and **not device 2 itself**. If `source` is this device, it sends packets for them to device 2. If `gateway` is this device, it passes them on |
+
+A visitor is not told how large the network is. The machines in its own rules are all it needs. They can overlap: a rule for `192.168.10.50/32` and another one for `192.168.10.0/26`. `Snapshot::networks_behind` gives a list without overlaps that covers exactly them. Each address has at most one gateway.
+
+**The server alone must not be able to do the following. A device refuses it, or asks the person who runs it:**
+
+1. **Be a gateway.** Whoever controls the server could otherwise open the home network of every member. Pass packets on only into networks that somebody has allowed *on this device*. A permission for a network covers every part of it.
+2. **Send packets for public addresses to a gateway.** The server hands out only blocks inside `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16`.
+
+**Leave out what does not work, and use the rest.** That is the network or the prefix, with the rules about it, and never the whole snapshot: it may also say that somebody was removed. Do so, and tell the person at the device, if
+
+- one of the two points above is not fulfilled,
+- this computer has a network of its own with these addresses,
+- the prefix contains an address that the device needs to build the tunnel: that of the relay, of the STUN server, or **of this server**. Leave out such a *rule* before you make the list of networks, or a wide one that is no good hides a small one that is. The server refuses rules about the first two if it knows their addresses. It cannot know a name's, nor under which address devices find itself.
+
+**When rules change, the routes do too.** Add the new ones before you take old ones away, or packets go out unencrypted in between. And do not let packets for a machine leave by the ordinary way just because its rule is gone. Programs still have open connections, and would go on talking to whoever has that address in the local network. How long to hold them back is not settled yet.
+
+The server does not know what a device has left out. "Published" is what the admin wants, not what works.
 
 ### The lease
 
@@ -149,4 +179,6 @@ A snapshot stored on the device can be checked again with `SignedSnapshot::open_
 
 ## Reserved for later
 
-Networks behind a [gateway](../../docs/features/07-subnet-gateway.md). An agent's own config file can already say which networks a device publishes, and name an address in a rule. A snapshot cannot say either yet. Both change what a rule means, so with them `format` becomes 2.
+A report from the device: which snapshot it uses, and which networks it has left out and why.
+
+Format 1 had no networks behind gateways. No released program knows it.

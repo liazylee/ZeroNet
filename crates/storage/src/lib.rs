@@ -11,6 +11,7 @@
 
 mod audit;
 mod devices;
+mod published;
 mod rules;
 mod schema;
 mod settings;
@@ -19,6 +20,7 @@ mod snapshot;
 use std::{
     fs::{self, OpenOptions},
     io,
+    net::SocketAddr,
     path::Path,
     str::FromStr,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -36,6 +38,7 @@ use thiserror::Error;
 
 pub use audit::AuditEntry;
 pub use devices::{Device, MAX_PENDING};
+pub use published::Published;
 pub use rules::Rule;
 pub use settings::{LEASES, Settings};
 
@@ -61,6 +64,8 @@ pub struct Overview {
     /// How many devices are in each state, in the order of [`DeviceState::ALL`].
     pub devices: [(DeviceState, u64); 4],
     pub rules: u64,
+    /// Networks behind gateways.
+    pub published: u64,
     /// Addresses that were given back and cannot be given out yet.
     pub resting_addresses: u64,
 }
@@ -95,6 +100,8 @@ pub enum Refusal {
     UnknownDevice(DeviceId),
     #[error("there is no rule {0}")]
     UnknownRule(u64),
+    #[error("there is no published network {0}")]
+    UnknownPublished(u64),
     #[error("this device is not registered")]
     NotRegistered,
     #[error("this device is {0}, not approved")]
@@ -124,6 +131,26 @@ pub enum Refusal {
     NoAddress(Exhausted),
     #[error("a rule needs two different devices")]
     SourceIsDestination,
+    #[error(
+        "{0} is not a private network. Others on the internet have such addresses, and devices would \
+         send what is meant for them to the gateway. Private are 10.0.0.0/8, 172.16.0.0/12 and \
+         192.168.0.0/16"
+    )]
+    NotPrivate(Prefix),
+    #[error("{prefix} overlaps the virtual network {network}")]
+    OverlapsVirtualNetwork { prefix: Prefix, network: Prefix },
+    #[error(
+        "{prefix} overlaps {}, which {} publishes already. Each address can have only one gateway",
+        other.prefix, other.gateway
+    )]
+    OverlapsPublished { prefix: Prefix, other: Published },
+    #[error("{gateway} publishes no network with {prefix} in it. Publish that first")]
+    NotPublished { gateway: DeviceId, prefix: Prefix },
+    #[error(
+        "{prefix} includes {server}, which devices need to build the tunnel, so they cannot reach it \
+         through the tunnel. Name single machines instead"
+    )]
+    HidesServer { prefix: Prefix, server: SocketAddr },
     #[error("the lease must be from {} to {} seconds", LEASES.start(), LEASES.end())]
     LeaseOutOfRange,
 }
@@ -300,6 +327,9 @@ impl Store {
             rules: self
                 .db
                 .query_row("SELECT count(*) FROM rule", [], |row| row.get(0))?,
+            published: self
+                .db
+                .query_row("SELECT count(*) FROM published", [], |row| row.get(0))?,
             // An address whose rest has ended stays in the table until it is given out.
             resting_addresses: self.db.query_row(
                 "SELECT count(*) FROM resting_address WHERE free_at > ?1",
@@ -350,23 +380,25 @@ impl Store {
     }
 
     /// The only way to change anything. `work` returns no [`Change`] if there was nothing
-    /// to do, for example because the same request came twice.
-    fn change<T>(
+    /// to do, for example because the same request came twice. Several are one step for the
+    /// devices, and one entry each in the log.
+    fn change<T, C: IntoIterator<Item = Change>>(
         &mut self,
         now: SystemTime,
-        work: impl FnOnce(&Transaction<'_>) -> Result<(T, Option<Change>), Error>,
+        work: impl FnOnce(&Transaction<'_>) -> Result<(T, C), Error>,
     ) -> Result<T, Error> {
         // Immediate: from here on nobody else can write, so what `work` reads stays true.
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         // An error returns here, and dropping the transaction undoes it.
-        let (result, change) = work(&tx)?;
-        if let Some(change) = change {
-            if change.for_devices {
-                tx.execute("UPDATE network SET version = version + 1", [])?;
-            }
-            audit::write(&tx, &change, now)?;
+        let (result, changes) = work(&tx)?;
+        let changes: Vec<_> = changes.into_iter().collect();
+        if changes.iter().any(|change| change.for_devices) {
+            tx.execute("UPDATE network SET version = version + 1", [])?;
+        }
+        for change in &changes {
+            audit::write(&tx, change, now)?;
         }
         tx.commit()?;
         Ok(result)
@@ -410,18 +442,38 @@ fn look_for_damage(db: &Connection) -> Result<(), Error> {
         )));
     }
     // A short `-wal` can bring the whole log and leave other tables behind.
-    let (members, in_log): (i64, i64) = db.query_row(
-        "SELECT (SELECT count(*) FROM device WHERE state = 'approved'),
-                (SELECT sum((action = 'device approved') - (action = 'device removed')) FROM audit)",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
+    let in_log = |plus: &str, minus: &str| -> rusqlite::Result<i64> {
+        db.query_row(
+            "SELECT sum((action = ?1) - (action = ?2)) FROM audit",
+            [plus, minus],
+            |row| row.get(0),
+        )
+    };
+    let compare = |what: &str, there: i64, in_log: i64| {
+        if there == in_log {
+            return Ok(());
+        }
+        Err(Error::Damaged(format!(
+            "it has {there} {what}, but {in_log} according to the log"
+        )))
+    };
+    let count = |query: &str| db.query_row(query, [], |row| row.get(0));
+    compare(
+        "members",
+        count("SELECT count(*) FROM device WHERE state = 'approved'")?,
+        in_log("device approved", "device removed")?,
     )?;
-    if members != in_log {
-        return Err(Error::Damaged(format!(
-            "it has {members} members, but {in_log} according to the log"
-        )));
-    }
-    Ok(())
+    // A backup of an older version has no such table yet, and no such entries.
+    let has_networks = db.table_exists(None, "published")?;
+    let published = match has_networks {
+        true => count("SELECT count(*) FROM published")?,
+        false => 0,
+    };
+    compare(
+        "published networks",
+        published,
+        in_log("network published", "network withdrawn")?,
+    )
 }
 
 /// `column` is always one of our own words, never something from outside.

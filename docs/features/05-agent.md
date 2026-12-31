@@ -252,7 +252,7 @@ On Linux or Windows:
 cargo test -p meshnet-agent
 ```
 
-Expect 35 passes on Linux. On Windows we expect 36, but have not run them since the last four were added: two are about things that only Windows lacks, `wintun.dll` and the ability to be a gateway, and one is about routes that only Linux has.
+Expect 35 passes on Linux. On Windows it is 36: two are about things that only Windows lacks, `wintun.dll` and the ability to be a gateway, and one is about routes that only Linux has.
 
 ## 5. Two machines by hand
 

@@ -415,7 +415,7 @@ impl FromStr for Config {
             let destination = match devices.get(&raw.destination.0) {
                 Some(&id) => Destination::Device(id),
                 None if looks_like_address(&raw.destination.0) => {
-                    let prefix = one_address_or_block(&raw.destination.0)
+                    let prefix = Prefix::of_machines(&raw.destination.0)
                         .map_err(|error| entry.error(Problem::Network(error)))?;
                     let gateway = published
                         .gateway_to(prefix)
@@ -582,15 +582,6 @@ fn check_name(name: &str, entry: &Entry) -> Result<(), ConfigError> {
 fn looks_like_address(name: &str) -> bool {
     let address = name.split_once('/').map_or(name, |(address, _)| address);
     address.parse::<IpAddr>().is_ok()
-}
-
-/// `192.168.10.50` is one machine, `192.168.10.0/24` a network.
-fn one_address_or_block(text: &str) -> Result<Prefix, PrefixError> {
-    if text.contains('/') {
-        text.parse()
-    } else {
-        format!("{text}/32").parse()
-    }
 }
 
 /// `toml`'s own message quotes the offending line, which could hold a misplaced secret.
