@@ -171,7 +171,7 @@ The window asks for a key. Take one from a [server on your own computer](12-spac
 
 - **Both installers with real rights**: the real service, the real `launchd`, the question for the password, and taking over a real old installation.
 - The password dialog of the app on macOS.
-- Copying with a real mouse and a real clipboard.
+- **The "Copy" buttons.** A test would overwrite what you have copied yourself, so nobody has pressed them yet.
 - Other versions than Windows 11 and macOS 26.2.
 - Screen readers.
 
