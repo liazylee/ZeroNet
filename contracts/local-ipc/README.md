@@ -152,8 +152,9 @@ How a program tells the service to join, leave or pause, and asks for its state.
 | Line | What happens |
 |---|---|
 | `{"do":"look"}` | Nothing |
-| `{"do":"join","key":"mesh.example.org/AQ...","name":"desk"}` | Joins the space, and leaves the one before. `key` can be a [space key](../device-sync/README.md#the-space-key) or a join line. Without `name`, the device takes the name of the computer. The answer comes when the key is written down, not when the device is in |
-| `{"do":"leave"}` | Forgets the space. The keys of the device stay |
+| `{"do":"join","key":"mesh.example.org/AQ...","name":"desk"}` | Joins the space. One that is in use already stays until the new one lets this device in. `key` can be a [space key](../device-sync/README.md#the-space-key) or a join line. Without `name`, the device takes the name of the computer. The answer comes when the key is written down, not when the device is in |
+| `{"do":"use","space":"3f0a..."}` | The same with a space from the list `spaces` |
+| `{"do":"leave"}` | Forgets the space in use, or with `"space":"3f0a..."` another one from the list. The keys of the device stay |
 | `{"do":"pause"}` | Nothing passes until `resume`, or until the service starts again |
 | `{"do":"resume"}` | |
 
@@ -168,7 +169,9 @@ The answer to each of them:
     "phase": "waiting",
     "for_seconds": 12,
     "why": "the admin has to approve this device",
-    "space": { "name": null, "server": "mesh.example.org:443" },
+    "space": { "id": "0101010101010101", "name": null, "server": "mesh.example.org:443" },
+    "joining": null,
+    "spaces": [{ "id": "0101010101010101", "name": null, "server": "mesh.example.org:443" }],
     "device": { "name": "desk", "fingerprint": "0bfc-3b74-63db-366b-49de" },
     "status": null
   }
@@ -177,11 +180,13 @@ The answer to each of them:
 
 | Field | Meaning |
 |---|---|
-| `refused` | `null`, or `{"kind": "not_allowed", "text": "..."}` if nothing was changed. The kinds: `not_allowed`, `bad_key`, `bad_name`, `no_space`, `not_understood`, `failed` |
+| `refused` | `null`, or `{"kind": "not_allowed", "text": "..."}` if nothing was changed. The kinds: `not_allowed`, `bad_key`, `bad_name`, `no_space`, `unknown_space`, `not_understood`, `failed` |
 | `may_change` | Whether whoever asked may do more than look |
 | `phase` | See below |
 | `why` | For people, may be `null`. The words may change |
-| `space` | `null` if there is none. `name` is `null` until the control server has answered |
+| `space` | The one in use, `null` if there is none. `id`: the first 16 digits of its server key. `name` is `null` until the control server has answered |
+| `joining` | `null`, or `{"space": {...}, "phase": "waiting", "for_seconds": 3, "why": "..."}`: a space that takes the place of the one in use as soon as it lets this device in. Its phase is `connecting`, `waiting`, `refused` or `failed`. Without a space in use, the new one is `space` from the beginning |
+| `spaces` | All that this device remembers, also those two |
 | `device.fingerprint` | For the admin to compare. `null` until the device has keys |
 | `status` | The [document above](#the-document) while the phase is `connected`, otherwise `null` |
 

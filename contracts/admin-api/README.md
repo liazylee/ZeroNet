@@ -37,7 +37,7 @@ curl -K admin.curl https://meshnet/v1/admin/status
 
 **Do not leave out `pinnedpubkey`.** With `cacert` alone, curl also believes the authorities that your computer trusts anyway, for example one of your company, and each of them can make a certificate for `meshnet`. **Never use `-k` without it:** that sends the token to whoever answers. If the server gets a new certificate, do this again. Each connection carries one request, and the server ends slow ones, see [the other contract](../device-sync/README.md#the-join-line).
 
-**On the server itself there is a second way**, without TLS: the address `admin_listen` in `control.toml`, `127.0.0.1:8071` in a new folder. It serves the [web page](../../docs/features/11-admin-page.md) and everything below, and nothing for devices. The server refuses to start if other computers could reach that address. From elsewhere, use an SSH tunnel.
+**On the server itself there is a second way**, without TLS: the address `admin_listen` or the Unix socket `admin_socket` in `control.toml`, `127.0.0.1:8071` in a new folder. It serves the [web page](../../docs/features/11-admin-page.md) and everything below, and nothing for devices. The server refuses to start if other computers could reach that address. From elsewhere, use an SSH tunnel.
 
 **It does not accept the token**, because nothing there tells you who has the port. Both sides show that they know it instead. All codes are HMAC-SHA256 in 64 lowercase hexadecimal digits, and the key is the SHA-256 of the token, 32 bytes.
 
@@ -57,7 +57,7 @@ The time is in milliseconds since 1970, the nonce 32 lowercase hexadecimal digit
 | path and query exactly as sent | |
 | SHA-256 of the body, in hexadecimal digits, also if it is empty | |
 
-Believe no answer without the right code, not even a refusal. Only two kinds have none: the answer to a request without a readable header, and 404 `no_such_page` or 405 for a page that does not exist. If the refusal is `clock`, sign again with its `server_time` and a new nonce, as [devices do](../device-sync/README.md#every-request-is-signed).
+Believe no answer without the right code, not even a refusal. Only two kinds from the server have none: the answer to a request without a readable header, and 404 `no_such_page` or 405 for a page that does not exist. **A proxy in front of it has answers of its own**, such as 429, 502 or a page that looks for robots. They mean "no answer, try again". Only a 401 without the right code says that the token may be wrong. If the refusal is `clock`, sign again with its `server_time` and a new nonce, as [devices do](../device-sync/README.md#every-request-is-signed).
 
 An example: token `meshnet-admin-example`, time `1798628400000`, nonce `000102030405060708090a0b0c0d0e0f`, `POST /v1/admin/rules?x=1` with the body `{}`. The code of the request begins with `d7f2ef66`, and that of the answer `200` with the body `{}` with `f9562cc9`.
 
@@ -70,7 +70,8 @@ One server can have up to 32 networks. They know nothing of each other: the same
 | `GET /v1/admin/networks` | | `{ "networks": [ ... ], "left_out": [ ... ] }`: the status of each, the first network first, and a sentence for each file that the server cannot use |
 | `POST /v1/admin/networks` | `{ "name": "lab", "prefix": "10.78.0.0/24" }`, and if wanted the two fields of `PATCH` | 201 and its status. It has the settings of `control.toml`, and is served at once |
 | `PATCH /v1/admin/networks/{name}` | One or both of `{ "admission": "key", "members_may": ["ping"] }` | The status |
-| `POST /v1/admin/networks/{name}/key` | | The status, with a new key. With the old one, devices can only ask from now on. Members notice nothing |
+| `GET /v1/admin/networks/{name}/key` | | The [space key](#the-space-key) |
+| `POST /v1/admin/networks/{name}/key` | | The same, with a new secret. With the old key, devices can only ask from now on. Members notice nothing |
 | `DELETE /v1/admin/networks/{name}` | | 204. Only for a network without members, and never for the first one. The file is moved aside to `networks/deleted/` |
 
 `admission` says what the [key](../device-sync/README.md#the-space-key) is good for: `"key"` lets in every device that has it, with `"approval"` the admin decides about each one. **A device that was rejected or removed does not come back with the key, but whoever has the key can make a new device.** To lock somebody out, remove the device *and* make a new key.
@@ -79,11 +80,17 @@ One server can have up to 32 networks. They know nothing of each other: the same
 
 **All pages below exist for each network**, as `/v1/admin/networks/{name}/...`, for example `GET /v1/admin/networks/lab/devices`. As they stand here, without a name, they mean the first network, the one that `init` made. Its name and its addresses cannot be changed. If the file of one is damaged when the server starts, that network is in `left_out`.
 
+## The space key
+
+[It](../device-sync/README.md#the-space-key) is a secret, so it is not a part of the status. With the token, over TLS, the answer is `{ "key": "mesh.example.org/AQ..." }`. If the server has no TLS there is no key: 409 `no_tls`.
+
+**For signed requests the answer is `{ "hidden": "<hexadecimal digits>" }`**, because a proxy may read along. These are the bytes of the key's text, each combined by XOR with one byte of a stream. The stream is one block of 32 bytes after the other, as many as needed: HMAC-SHA256, with the same key as for the codes, about `MeshNet hidden answer v1`, the nonce of the request and the number of the block, which begins with 0, with a line feed between them. A nonce is accepted once, so no stream is used twice.
+
 ## Pages
 
 | Request | Body | Answer |
 |---|---|---|
-| `GET /v1/admin/status` | | The network, its version, how many devices are in which state, how many rules and published networks there are, how many addresses cannot be given out yet, `devices_ahead`, `admission`, `members_may`, `key`, the [space key](../device-sync/README.md#the-space-key) for devices, and `join`, the [line](../device-sync/README.md#the-join-line) without the secret. `key` is `null` if the server has no TLS |
+| `GET /v1/admin/status` | | The network, its version, how many devices are in which state, how many rules and published networks there are, how many addresses cannot be given out yet, `devices_ahead`, `admission`, `members_may`, and `join`, the [line](../device-sync/README.md#the-join-line) without the secret of the [key](#the-space-key) |
 | `GET /v1/admin/devices` | | `{ "devices": [ ... ] }`. Also `?state=pending`, `approved`, `rejected`, `removed` |
 | `POST /v1/admin/devices/{id}/approve` | `{ "fingerprint": "0bfc-..." }` | The device, now with an address |
 | `POST /v1/admin/devices/{id}/reject` | | The device. Only for one that waits |
@@ -158,7 +165,7 @@ In a rule, `destination` is a number for a device, or an object for machines beh
 | 404 | `unknown_device`, `unknown_rule`, `unknown_network` (a published one), `no_such_network`, `no_such_page` |
 | 405 | `wrong_method` |
 | 408 | `too_slow`: the body did not come within 5 seconds |
-| 409 | `wrong_fingerprint`, `wrong_state`, `name_taken`, `too_many_networks`, `has_members`, `first_network`, `tunnel_key_taken`, `no_address`; for networks behind a gateway `overlap`, `not_published`, `hides_server` |
+| 409 | `wrong_fingerprint`, `wrong_state`, `name_taken`, `too_many_networks`, `has_members`, `first_network`, `no_tls`, `tunnel_key_taken`, `no_address`; for networks behind a gateway `overlap`, `not_published`, `hides_server` |
 | 413 | `bad_request`: the body is larger than 16 KiB |
 | 500 | `internal`: the server's own log says more |
 

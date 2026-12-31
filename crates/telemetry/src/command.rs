@@ -13,7 +13,7 @@ use crate::{Status, Text};
 pub enum Command {
     /// Only tell me how things are.
     Look,
-    /// Takes the place of the space that this computer is in.
+    /// The space in use stays until the new one lets this device in.
     Join {
         /// A space key, or a join line from before there were keys.
         key: String,
@@ -21,8 +21,15 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
     },
-    /// Forgets the space. The device's own keys stay.
-    Leave,
+    /// The same with a space that this device remembers, by its [`Space::id`].
+    Use {
+        space: String,
+    },
+    /// Forgets a space, the one in use if none is named. The device's own keys stay.
+    Leave {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space: Option<String>,
+    },
     /// Nothing passes until `Resume`, or until the service starts again.
     Pause,
     Resume,
@@ -34,7 +41,8 @@ impl std::fmt::Debug for Command {
         f.write_str(match self {
             Self::Look => "Look",
             Self::Join { .. } => "Join(..)",
-            Self::Leave => "Leave",
+            Self::Use { .. } => "Use",
+            Self::Leave { .. } => "Leave",
             Self::Pause => "Pause",
             Self::Resume => "Resume",
         })
@@ -66,6 +74,8 @@ pub enum RefusedKind {
     BadName,
     /// `leave`, `pause` or `resume` without a space.
     NoSpace,
+    /// `use` or `leave` with a space that this device does not remember.
+    UnknownSpace,
     /// The line is no command that this service knows.
     NotUnderstood,
     /// It could not be written down, so nothing was changed.
@@ -83,8 +93,12 @@ pub struct State {
     pub for_seconds: u64,
     /// For people: what is wrong, or what it waits for.
     pub why: Option<Text>,
-    /// `None` if this computer is in no space.
+    /// The one in use. `None` if there is none.
     pub space: Option<Space>,
+    /// Takes the place of the one in use as soon as it lets this device in.
+    pub joining: Option<Joining>,
+    /// All that this device remembers.
+    pub spaces: Vec<Space>,
     pub device: ThisDevice,
     /// Only while the phase is `connected`, and shortly after its beginning still `None`.
     pub status: Option<Status>,
@@ -112,7 +126,18 @@ pub enum Phase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Joining {
+    pub space: Space,
+    /// Only `Connecting`, `Waiting`, `Refused` or `Failed`.
+    pub phase: Phase,
+    pub for_seconds: u64,
+    pub why: Option<Text>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Space {
+    /// The first 16 digits of the space's public key.
+    pub id: Text,
     /// Known after the first answer of the control server.
     pub name: Option<Text>,
     /// `host:port` of the control server.
@@ -129,6 +154,20 @@ pub struct ThisDevice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// So that the contract and this program cannot drift apart.
+    #[test]
+    fn the_example_in_the_contract_is_a_reply() {
+        let contract = include_str!("../../../contracts/local-ipc/README.md");
+        let (_, commands) = contract.split_once("\n# Commands\n").unwrap();
+        let (_, example) = commands.split_once("```json\n").unwrap();
+        let (example, _) = example.split_once("```").unwrap();
+        let reply: Reply = serde_json::from_str(example).unwrap();
+        assert_eq!(reply.state.phase, Phase::Waiting);
+        let again = serde_json::to_value(&reply).unwrap();
+        let example: serde_json::Value = serde_json::from_str(example).unwrap();
+        assert_eq!(again, example);
+    }
 
     #[test]
     fn a_command_is_one_short_line() {
@@ -148,6 +187,7 @@ mod tests {
                     name: Some("desk".into()),
                 },
             ),
+            (r#"{"do":"leave"}"#, Command::Leave { space: None }),
             (r#"{"do":"pause"}"#, Command::Pause),
         ] {
             assert_eq!(serde_json::to_string(&command).unwrap(), line);

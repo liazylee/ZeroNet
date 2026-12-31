@@ -49,17 +49,22 @@ The last four bytes find a key that lost its end or was changed by hand. They ar
 **Entering.** The registration has one more field, `admission`: HMAC-SHA256 with the secret as key, in 64 lowercase hexadecimal digits, about these lines with a line feed between them: `MeshNet admission v1`, the space's public key, the device's path id, its tunnel key. All three as they stand elsewhere in the interface. The request itself is signed with the path key as before, so nobody else can use the code.
 
 - If the space lets in whoever has the key, and the code is right, a new or waiting device becomes a member at once. If its name is taken, it gets `-2`, `-3` and so on.
+- The code is looked at first, before the limit for waiting devices. Otherwise strangers could fill that list and keep out whoever has the key.
+- **At most 20 devices an hour enter by themselves.** The next ones wait for the admin, and so does a device for which there is no address, or whose tunnel key a member has. So a leaked key cannot use up the addresses in one night.
 - A wrong or missing code is not an error: the device waits for an approval, as before.
 - **Rejected and removed devices stay out**, whatever they show. But whoever still has the key can make new device keys and enter as somebody new. So removing somebody you no longer trust takes two steps, and the page says so: remove the device, and replace the key.
-- Replacing the key changes only the secret. Members notice nothing.
+- Replacing the key changes only the secret. Members notice nothing. `meshnet-control restored` replaces the keys of all spaces, because the one in an old backup may have been replaced for a reason.
+- **On the page's address, the key is never sent in the clear.** The page asks for it with a request of its own, and the answer is covered with a stream made from the admin's key and the nonce of that request (see the [contract](../../contracts/admin-api/README.md#the-space-key)). Otherwise the proxy would read there what the code hides from it.
 
-**What members may do** is `[]`, `["ping"]` or `["ping", "tcp", "udp"]`. In a snapshot it looks like ordinary rules between this device and each member, so devices from before understand it. The relay's list has all pairs then.
+**What members may do** is `[]`, `["ping"]` or `["ping", "tcp", "udp"]`. In a snapshot it looks like ordinary rules between this device and each member, so devices from before understand it. **Each rule is there once, also if the admin made the same one by hand, and always in the same order.** An agent refuses a snapshot with a rule twice, and nothing passes then. The relay's list has all pairs.
 
 **Existing spaces do not change**: approval, no default access. In a new one, the page suggests the key and `ping`.
 
-**A space without members can be deleted**, except the first one, which knows the admin. Its file is moved aside, not destroyed.
+**A space without members can be deleted**, except the first one, which knows the admin. Looking for members and closing the space is one step, so that nobody is let into a file that is on its way out. The file is moved aside, not destroyed.
 
 ## What this does not solve
-- Every new member still starts the sessions of all others anew, if they may reach each other ([0012](0012-managed-connections.md)). With a key this happens more often.
-- A device is in one space at a time.
+- A device is connected to one space at a time. It can remember several.
 - There is one key for each space, and it does not end by itself.
+
+## What was revised
+A reviewer who had not written this read it before anything was built. Three things would have gone wrong. A default of `ping` beside the admin's own ping rules would have put the same rule into a snapshot twice, and every installed agent refuses that: switching it on would have cut off the network that is in use. The page would have fetched the key through the proxy in the clear, three times in ten seconds, while the device's HMAC carefully hid it. And strangers who fill the waiting list could have kept out whoever has the key.
