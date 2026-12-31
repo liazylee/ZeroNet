@@ -5,6 +5,7 @@
 .gitignore text eol=lf
 docs/source/PRD-v1.0.md -text
 *.sh text eol=lf
+*.ps1 text eol=lf
 *.rs text eol=lf
 *.sql text eol=lf
 *.toml text eol=lf
