@@ -10,7 +10,7 @@ Before the first contact a device needs one line from the admin. The server prin
 https://host:port#<server key>,sha256:<fingerprint>
 ```
 
-The server key is an Ed25519 public key in 64 hexadecimal digits. The device trusts nothing that this key has not signed. What follows it says how to recognise the server **before sending anything**:
+The server key is an Ed25519 public key in 64 hexadecimal digits. The device trusts nothing that this key has not signed. **Each network on a server has its own**, so the key also says which network is meant: the server looks for the network whose key the request was signed for. What follows it says how to recognise the server **before sending anything**:
 
 | Line | Meaning |
 |---|---|

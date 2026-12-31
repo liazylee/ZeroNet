@@ -1,6 +1,6 @@
 # Contract: admin and control server
 
-What the admin can do over HTTP. Built by [feature 06](../../docs/features/06-control-server.md). HTTP/1.1 with JSON, times in seconds since 1970.
+What the admin can do over HTTP. Built by [feature 06](../../docs/features/06-control-server.md) and [feature 11](../../docs/features/11-admin-page.md), the page that uses all of this. HTTP/1.1 with JSON, times in seconds since 1970.
 
 ## Who is the admin
 
@@ -37,11 +37,24 @@ curl -K admin.curl https://meshnet/v1/admin/status
 
 **Do not leave out `pinnedpubkey`.** With `cacert` alone, curl also believes the authorities that your computer trusts anyway, for example one of your company, and each of them can make a certificate for `meshnet`. **Never use `-k` without it:** that sends the token to whoever answers. If the server gets a new certificate, do this again. Each connection carries one request, and the server ends slow ones, see [the other contract](../device-sync/README.md#the-join-line).
 
+**On the server itself there is a second way**, without TLS: the address `admin_listen` in `control.toml`, `127.0.0.1:8071` in a new folder. It serves the [web page](../../docs/features/11-admin-page.md) and everything below, and nothing for devices. The server refuses to start if other computers could reach that address. From elsewhere, use an SSH tunnel.
+
+## Networks
+
+One server can have up to 32 networks. They know nothing of each other: the same keys, names and addresses can exist in two of them.
+
+| Request | Body | Answer |
+|---|---|---|
+| `GET /v1/admin/networks` | | `{ "networks": [ ... ] }`: the status of each, the first network first |
+| `POST /v1/admin/networks` | `{ "name": "lab", "prefix": "10.78.0.0/24" }` | 201 and its status. It has the settings of `control.toml`, and is served at once |
+
+**All pages below exist for each network**, as `/v1/admin/networks/{name}/...`, for example `GET /v1/admin/networks/lab/devices`. As they stand here, without a name, they mean the first network, the one that `init` made. A network cannot be renamed, changed or deleted.
+
 ## Pages
 
 | Request | Body | Answer |
 |---|---|---|
-| `GET /v1/admin/status` | | The network, its version, how many devices are in which state, how many rules and published networks there are, how many addresses cannot be given out yet, and `devices_ahead` |
+| `GET /v1/admin/status` | | The network, its version, how many devices are in which state, how many rules and published networks there are, how many addresses cannot be given out yet, `devices_ahead`, and `join`, the [line for devices](../device-sync/README.md#the-join-line) |
 | `GET /v1/admin/devices` | | `{ "devices": [ ... ] }`. Also `?state=pending`, `approved`, `rejected`, `removed` |
 | `POST /v1/admin/devices/{id}/approve` | `{ "fingerprint": "0bfc-..." }` | The device, now with an address |
 | `POST /v1/admin/devices/{id}/reject` | | The device. Only for one that waits |
@@ -61,9 +74,12 @@ A device:
 {
   "id": 1, "name": "laptop", "state": "approved", "address": "10.77.0.2",
   "fingerprint": "7b98-78ab-3ce2-68cc-c5d1",
-  "path_id": "8139...b394", "tunnel_key": "3p7b...K08=", "registered_at": 1798628400
+  "path_id": "8139...b394", "tunnel_key": "3p7b...K08=", "registered_at": 1798628400,
+  "seconds_since_asked": 3
 }
 ```
+
+`seconds_since_asked` says when this device last proved to the server who it is. `null`: not since the server started. An agent that follows the network asks every five seconds, other devices at least every 25. It says nothing about whether other devices can reach it.
 
 `devices_ahead` in the status is a list of device numbers, normally empty. These members have proved that they hold a newer version than the server knows: an old backup was put back, and `meshnet-control restored` was forgotten. The list starts empty whenever the server starts.
 
@@ -110,13 +126,13 @@ In a rule, `destination` is a number for a device, or an object for machines beh
 |---|---|
 | 400 | `bad_request` |
 | 401 | `not_admin` |
-| 404 | `unknown_device`, `unknown_rule`, `unknown_network`, `no_such_page` |
+| 404 | `unknown_device`, `unknown_rule`, `unknown_network` (a published one), `no_such_network`, `no_such_page` |
 | 405 | `wrong_method` |
 | 408 | `too_slow`: the body did not come within 5 seconds |
-| 409 | `wrong_fingerprint`, `wrong_state`, `name_taken`, `tunnel_key_taken`, `no_address`; for networks behind a gateway `overlap`, `not_published`, `hides_server` |
+| 409 | `wrong_fingerprint`, `wrong_state`, `name_taken`, `too_many_networks`, `tunnel_key_taken`, `no_address`; for networks behind a gateway `overlap`, `not_published`, `hides_server` |
 | 413 | `bad_request`: the body is larger than 16 KiB |
 | 500 | `internal`: the server's own log says more |
 
 ## Reserved for later
 
-Several networks, several admins with different rights, and whether a published network really works.
+Several admins with different rights, deleting a network, and whether a published network really works.

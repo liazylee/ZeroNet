@@ -1,6 +1,6 @@
 # 三台设备组网：一台服务器，Windows、Linux、Mac 加入
 
-管理员在一台公网服务器上建网，每台设备只用一行命令加入。原理见[功能说明（英文）](../../docs/features/10-managed-connections.md)，实测结果见[验收记录](../../records/acceptance/managed-trio.md)。
+管理员在一台公网服务器上建网，在网页里批准和授权，每台设备只用一行命令加入。原理见功能说明（英文）：[加入网络](../../docs/features/10-managed-connections.md)、[管理页面](../../docs/features/11-admin-page.md)，实测结果见[验收记录](../../records/acceptance/managed-trio.md)。
 
 **使用前须知**
 
@@ -48,15 +48,17 @@ meshnet-admin init home 10.214.87.0/24
 
 中继和控制端各用一个账户：直接面对公网的中继即使被攻破，也读不到管理令牌。
 
-`init` 每个网络只做一次，网段以后不能改。管理令牌存在 `/var/lib/meshnet/control/admin.token`，不要外传。
+`init` 只做一次，建立第一个网络。以后的网络可以在网页里创建。网段都不能再改。管理令牌存在 `/var/lib/meshnet/control/admin.token`，不要外传。
 
-### 1.2 告诉设备中继在哪里
+### 1.2 告诉设备服务器和中继在哪里
 
-先生成中继证书，再把它的指纹写进控制端设置。`name` 必须是 `meshnet-relay`，与 `meshnet-relay.service` 一致。
+先生成中继证书，再把它的指纹写进控制端设置。`name` 必须是 `meshnet-relay`，与 `meshnet-relay.service` 一致。`join` 是设备访问控制端的域名，网页用它生成加入行。`relay_pairs` 是控制端写给中继的设备对名单，规则一变就更新，中继不用重启。
 
 ```sh
 tls=$(runuser -u meshnet-relay -- /opt/meshnet/meshnet-relay new-certificate /var/lib/meshnet-relay/tls)
 cat >> /var/lib/meshnet/control/control.toml <<END
+join = { address = "mesh.example.org:443", tls = "public-ca" }
+relay_pairs = "/run/meshnet-pairs/pairs"
 stun_server = "VPS_IP:23478"
 relay = { address = "VPS_IP:28080", name = "meshnet-relay", $tls }
 END
@@ -87,7 +89,7 @@ nginx -t && systemctl reload nginx
 
 若域名经过 Cloudflare 等代理，请让 `/v1/device/` 不受人机验证和防火墙规则影响。设备把代理的拦截当作控制端失联，拦截时间超过租约，通信就会停止。
 
-### 1.4 检查并取得加入行
+### 1.4 检查
 
 在服务器以外的电脑上检查。应依次得到 `MeshNet control server`、`404`、连接失败：
 
@@ -97,14 +99,36 @@ curl -s -o /dev/null -w '%{http_code}\n' https://mesh.example.org/v1/admin/devic
 curl -m 5 https://VPS_IP:8070/
 ```
 
-控制端日志里的那行只适用于本机。对外的加入行用同一个服务器公钥，换成域名和 `public-ca`，在服务器上生成：
+### 1.5 打开管理页面
+
+页面只监听服务器自己的 `127.0.0.1:8071`，没有对公网开放。在自己的电脑上开一条 SSH 隧道，保持窗口打开：
 
 ```sh
-journalctl -u meshnet-control -o cat |
-  sed -n 's/^devices join with .*#\([0-9a-f]\{64\}\),.*/https:\/\/mesh.example.org:443#\1,public-ca/p' | tail -n 1
+ssh -L 8071:127.0.0.1:8071 root@VPS_IP
 ```
 
-把整行发给设备使用者。它不是密码，拿到的人只能申请，仍需批准。但要走可信渠道：行被人换掉，设备就会加入别人的网络。
+浏览器打开 `http://localhost:8071`，输入管理令牌。令牌只保存在当前标签页，关闭后要重新输入：
+
+```sh
+ssh root@VPS_IP cat /var/lib/meshnet/control/admin.token
+```
+
+`init` 建立的网络已经在里面。点“新建网络”可以再建，填名称和一个所有设备都没有在用的私有网段。每个网络有自己的加入行、设备和规则，互不相通。一台设备同一时间只能在一个网络里。
+
+在“添加设备”里复制命令或加入行，发给设备使用者。加入行不是密码，拿到的人只能申请，仍需批准。但要走可信渠道：行被人换掉，设备就会加入别人的网络。
+
+### 1.6 从没有管理页面的旧版本升级
+
+先备份 `/opt/meshnet`、`/var/lib/meshnet` 和两个 unit 文件。重新安装 1.1 里的程序、`meshnet-admin` 和 unit 文件，在 `control.toml` 里补上 1.2 的 `join`、`relay_pairs` 两行和下面一行，然后重启。设备端不用改动。
+
+```sh
+echo 'admin_listen = "127.0.0.1:8071"' >> /var/lib/meshnet/control/control.toml
+systemctl daemon-reload
+systemctl restart meshnet-control meshnet-relay
+rm -r /etc/meshnet
+```
+
+`/etc/meshnet` 只有旧版的中继名单，已经不用。退回旧版本时要同时恢复旧的 `control.toml`，旧程序不认识新加的几行。
 
 ## 2. 每台设备加入
 
@@ -130,7 +154,11 @@ Windows 安装脚本还会加一条防火墙规则 `MeshNet ping`，只允许虚
 
 ## 3. 批准和授权
 
-在服务器上以 root 执行。设备编号和规则编号以命令输出为准。
+**在管理页面里**，新设备出现在“等待批准”。**逐台核对指纹**，要和那台设备自己屏幕或日志上显示的完全一致，不一致就不要批准。一致时点“指纹一致，批准”。勾选“同时允许它与所有成员互相 ping”后，三台都批准完就能互相 ping，不用另加规则。没有规则时，成员之间什么都不能访问。
+
+其他访问在“访问规则”里添加：从哪台、访问哪台、什么服务，例如 `tcp` 端口 `22`。回应不需要单独的规则。
+
+**也可以用命令行**，在服务器上以 root 执行。设备编号和规则编号以命令输出为准。
 
 ```sh
 meshnet-admin list
@@ -141,13 +169,11 @@ ID NAME STATE FINGERPRINT ADDRESS
 1 windows pending 8128-c9aa-e0c9-08d7-f006 -
 ```
 
-**逐台核对指纹**，要和那台设备自己屏幕或日志上显示的完全一致。不一致就不要批准。
-
 ```sh
 meshnet-admin approve 1 8128-c9aa-e0c9-08d7-f006
 ```
 
-三台都批准后，允许它们互相 ping。没有规则时，成员之间什么都不能访问：
+三台都批准后，允许它们互相 ping：
 
 ```sh
 meshnet-admin allow-ping 1 2 3
@@ -155,6 +181,9 @@ meshnet-admin allow-ping 1 2 3
 
 | 命令 | 作用 |
 |---|---|
+| `meshnet-admin networks` | 所有网络和各自的加入行 |
+| `meshnet-admin add-network 名称 网段` | 再建一个网络 |
+| `meshnet-admin --network 名称 list` | `--network` 放在命令前面，表示哪个网络。省略时是第一个网络，下面各条也一样 |
 | `meshnet-admin list` | 所有设备、状态、指纹、虚拟地址 |
 | `meshnet-admin approve 编号 指纹` | 批准设备并分配地址 |
 | `meshnet-admin allow-ping 1 2 3` | 列出的设备两两互相 ping，每个方向一条规则 |
@@ -163,7 +192,7 @@ meshnet-admin allow-ping 1 2 3
 | `meshnet-admin remove-rule 编号` | 删除一条规则 |
 | `meshnet-admin remove 编号` | 移除设备并删除它的所有规则。它仍可能继续申请，只有再次 `approve` 才能回来，届时地址会变，规则要重新添加 |
 
-设备约五秒内收到变化。只有与某台设备有关的变化，例如它的规则或对端变了，才会让**这台设备**重建所有加密会话，可能丢几秒的包，正在进行的下载可能中断。其他设备不受影响。`meshnet-admin` 随后更新中继的设备对名单，只有名单变了才重启中继。
+设备约五秒内收到变化。只有与某台设备有关的变化，例如它的规则或对端变了，才会让**这台设备**重建所有加密会话，可能丢几秒的包，正在进行的下载可能中断。其他设备不受影响。中继约一秒后换用新的设备对名单，不重启，其他设备对的连接不中断。
 
 ### 检查是否连通
 
@@ -204,7 +233,8 @@ sudo ./meshnet-agent connect node '加入行' linux
 | `HTTP 403 Forbidden (unexpected_response)` | 403 不是控制端发的，多半来自前面的代理。Agent 会继续重试，租约内通信不断。检查代理的防护规则 |
 | `HTTP 409 Conflict (other_tunnel_key)` | `node` 里的两个密钥不是原来的一对。恢复原文件，或换新目录重新申请 |
 | 批准时出现 `HTTP 409 (name_taken)` | 已有同名成员。先移除旧设备，或让新设备换一个密钥目录和名称重新申请 |
-| `relay: still not connected` | 检查 `VPS_IP`、TCP 28080 和 `control.toml` 里的证书指纹 |
+| `relay: still not connected` | 检查 `VPS_IP`、TCP 28080 和 `control.toml` 里的证书指纹。中继只接受名单里的设备，名单在 `/run/meshnet-pairs/pairs` |
+| 管理页面打不开 | SSH 隧道断了，或 `control.toml` 里没有 `admin_listen` |
 | 有会话但访问不了 | 缺规则，方向反了，或对方系统防火墙拦截 |
 | Windows 能 ping 别人，别人 ping 不到 Windows | 多半是 Windows 防火墙，原因尚未证实。安装脚本会添加规则 `MeshNet ping`；前台运行时没有这条规则 |
 
