@@ -3,7 +3,8 @@
 
 MESHNET_CONTROL selects the executable for init. MESHNET_ADMIN_ADDRESS selects
 a local IP and port (default 127.0.0.1:8070). Keep the server folder private.
-Without --network, everything is about the first network.
+A network is what the admin's page calls a space. Without --network, everything
+is about the first one.
 """
 
 import argparse
@@ -19,6 +20,9 @@ import ssl
 import stat
 import subprocess
 import sys
+
+# What members may do with each other without a rule, and how the server calls it.
+MEMBERS_MAY = {"nothing": [], "ping": ["ping"], "everything": ["ping", "tcp", "udp"]}
 
 
 def init(folder, network, prefix):
@@ -63,7 +67,7 @@ class Admin:
         self.address = local_address()
         if network is not None and not re.fullmatch("[a-z0-9-]{1,63}", network):
             raise ValueError("a network's name has lowercase letters, digits and hyphens")
-        self.pages = "/v1/admin/" + (f"networks/{network}/" if network else "")
+        self.network = network
         path = folder / "admin.token"
         mode = path.lstat().st_mode
         if not stat.S_ISREG(mode) or (os.name == "posix" and mode & 0o077):
@@ -84,7 +88,15 @@ class Admin:
         # The exact local certificate is the sole trust anchor, checked below.
         self.tls.verify_mode = ssl.CERT_NONE
 
+    def about(self, page=""):
+        """A page of the chosen network that exists only with its name."""
+        name = self.network or self.request("GET", "/networks")["networks"][0]["network"]
+        return f"/networks/{name}{page}"
+
     def request(self, method, page, data=None):
+        """A page that begins with a slash is not about the chosen network."""
+        if not page.startswith("/"):
+            page = f"/networks/{self.network}/{page}" if self.network else f"/{page}"
         # http.client follows no redirects. Pin every connection before sending
         # even the request headers, and disallow an implicit second connection.
         conn = http.client.HTTPSConnection(*self.address, timeout=10, context=self.tls)
@@ -98,7 +110,7 @@ class Admin:
             if data is not None:
                 headers["Content-Type"] = "application/json"
                 body = json.dumps(data).encode()
-            conn.request(method, self.pages + page, body, headers)
+            conn.request(method, "/v1/admin" + page, body, headers)
             reply = conn.getresponse()
             if 300 <= reply.status < 400:
                 raise ValueError("control server redirect refused")
@@ -121,6 +133,19 @@ class Admin:
 def show(device):
     print(device["id"], device["name"], device["state"],
           device["fingerprint"], device["address"] or "-")
+
+
+def access(args):
+    """The two choices of a network, those of them that were made."""
+    chosen = {"admission": args.admission,
+              "members_may": args.members_may and MEMBERS_MAY[args.members_may]}
+    return {name: value for name, value in chosen.items() if value is not None}
+
+
+def show_network(network):
+    may = " ".join(network["members_may"]) or "nothing"
+    print(f"{network['network']} {network['prefix']}: admission by {network['admission']},"
+          f" members may: {may}")
 
 
 def allow(admin, source, destination, service):
@@ -151,9 +176,19 @@ def main():
     create.add_argument("network")
     create.add_argument("prefix")
     commands.add_parser("networks", help="all networks, and their join lines")
-    another = commands.add_parser("add-network", help="one more on the same server")
+    choices = argparse.ArgumentParser(add_help=False)
+    choices.add_argument("--admission", choices=["key", "approval"],
+                         help="whoever has the key is in, or you decide about each device")
+    choices.add_argument("--members-may", choices=list(MEMBERS_MAY),
+                         help="what devices may do with each other without a rule")
+    another = commands.add_parser("add-network", parents=[choices],
+                                  help="one more on the same server")
     another.add_argument("network_name")
     another.add_argument("prefix")
+    commands.add_parser("set", parents=[choices], help="change the choices of a network")
+    commands.add_parser("key", help="what devices join with. Treat it like a password")
+    commands.add_parser("new-key", help="replace it: with the old one, devices can only ask")
+    commands.add_parser("delete-network", help="only one without members").add_argument("network_name")
     commands.add_parser("list")
     approve = commands.add_parser("approve")
     approve.add_argument("id", type=int)
@@ -172,17 +207,25 @@ def main():
     if args.command == "init":
         init(args.folder, args.network, args.prefix)
         return
-    if args.command in ("networks", "add-network"):
-        args.network = None
-    admin = Admin(args.folder, args.network)
+    if args.command == "set" and not access(args):
+        parser.error("set needs --admission, --members-may, or both")
+    admin = Admin(args.folder, getattr(args, "network_name", args.network))
     if args.command == "networks":
-        for network in admin.request("GET", "networks")["networks"]:
-            print(network["network"], network["prefix"], network["join"])
+        for network in admin.request("GET", "/networks")["networks"]:
+            show_network(network)
+            print(" ", network["join"])
     elif args.command == "add-network":
-        network = admin.request("POST", "networks", {
-            "name": args.network_name, "prefix": args.prefix,
-        })
-        print(network["network"], network["prefix"], network["join"])
+        show_network(admin.request("POST", "/networks", {
+            "name": args.network_name, "prefix": args.prefix, **access(args),
+        }))
+    elif args.command == "set":
+        show_network(admin.request("PATCH", admin.about(), access(args)))
+    elif args.command in ("key", "new-key"):
+        method = "GET" if args.command == "key" else "POST"
+        print(admin.request(method, admin.about("/key"))["key"])
+    elif args.command == "delete-network":
+        admin.request("DELETE", admin.about())
+        print(f"deleted {args.network_name}")
     elif args.command == "list":
         print("ID NAME STATE FINGERPRINT ADDRESS")
         for device in admin.request("GET", "devices")["devices"]:
