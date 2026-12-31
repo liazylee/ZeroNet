@@ -99,6 +99,9 @@ function Get-Cards {
             ForEach-Object { "$($_.Name) ($($_.InterfaceDescription), $($_.Status))" }) -join ', '
 }
 function Get-Address { "$((Get-NetIPAddress -InterfaceAlias meshnet0 -AddressFamily IPv4 -ErrorAction SilentlyContinue).IPAddress)" }
+# Windows gives a new network its place in this list some seconds after the card is there.
+function Get-Networks { @((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\Profiles\*').ProfileName | Sort-Object) -join ', ' }
+function Get-Network { Get-NetConnectionProfile -InterfaceAlias meshnet0 -ErrorAction SilentlyContinue }
 function Get-MeshNetService { Get-CimInstance Win32_Service -Filter "Name = 'MeshNet'" }
 function Get-MachinePath { (Get-Item $settings).GetValue('Path', $null, 'DoNotExpandEnvironmentNames') }
 function Get-Hashes([string]$where) {
@@ -424,6 +427,10 @@ try {
     }
 
     Start-Part 'killed, stopped and started' {
+        # Whatever happens from here on, for Windows it must stay the same network.
+        Assert-That 'Windows knows the network' { $script:why = (Get-Network).Name; $script:why } 30
+        Set-NetConnectionProfile -InterfaceAlias meshnet0 -NetworkCategory Private
+        $script:networks = Get-Networks
         # After five seconds, and after 15 for the second time.
         foreach ($time in 'first', 'second') {
             $killed = Get-Agents
@@ -431,6 +438,19 @@ try {
             Assert-That "after the $time kill, Windows starts it again" { $script:why = Get-Agents; $script:why -and $script:why -ne $killed } 25
             Assert-Connected "after the $time kill" $desk
             Assert-Service "after the $time kill"
+        }
+        Assert-Ping 'it reaches another device' $laptop.lab
+        # Somebody starts it at once, while Windows still takes the old card away.
+        foreach ($i in 1..3) {
+            Stop-Process -Id (Get-Agents) -Force
+            Assert-That "killed, and started at once, $i" { (Invoke-Program sc.exe 'start', 'MeshNet').Code -eq 0 } 5
+            Assert-Connected "after that, $i" $desk 20
+        }
+        Assert-Service 'after that'
+        foreach ($i in 1..5) {
+            [void](Invoke-Meshnet pause)
+            Assert-That "paused and at once resumed, $i" { (Invoke-Meshnet resume).Code -eq 0 }
+            Assert-Connected "after that, $i" $desk 10
         }
         Assert-Ping 'it reaches another device' $laptop.lab
         Restart-Service MeshNet
@@ -481,6 +501,7 @@ try {
             [void](Invoke-Meshnet resume)
             Assert-Connected 'resumed, although nobody opens the door' $desk 60
             Assert-Ping 'it reaches another device' $laptop.lab
+            Assert-That 'the log says that the door is closed' { (Read-Log "$data\agent.log") -match 'the Windows firewall may keep others out of this computer: netsh.exe does not end' }
             [void](Invoke-Program sc.exe 'stop', 'MeshNet')
             Assert-That 'it stops' { $script:why = (Get-MeshNetService).State; $script:why -eq 'Stopped' } 35
         } finally {
@@ -650,7 +671,9 @@ public static extern bool LogonUserW(string user, string domain, string password
         Assert-That 'the log does not have the key' { -not $text.Contains($secret) }
         $files = Get-ChildItem $Logs -Filter '*.txt' | Where-Object { (Read-Log $_.FullName).Contains($secret) }
         Assert-That 'nor has any other' { $script:why = $files; -not $files }
-        Write-Host "note   networks that Windows remembers: $((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\Profiles\*').ProfileName -join ', ')"
+        # After all those starts, and an upgrade.
+        Assert-That 'Windows still knows the network, and what somebody chose for it' { $script:why = "$((Get-Network).Name) $((Get-Network).NetworkCategory)"; (Get-Network).NetworkCategory -eq 'Private' } 30
+        Assert-Same 'and no other one has come' (Get-Networks) $networks
     }
 
     Start-Part 'removing the new installation with everything' {
