@@ -29,7 +29,8 @@ const USAGE: &str = "usage:
   meshnet-agent join <folder> <join-line> <name>
                                    request approval and preview the signed snapshot
   meshnet-agent connect <folder> <join-line> <name> [--probe]
-                                   run with the approved rules until Ctrl-C
+                                   ask to join, wait for the admin's approval, and run until
+                                   Ctrl-C. Makes the keys in the folder if there are none
                                    --probe sends and answers pings without a system card
   meshnet-agent check <config>     look for mistakes, change nothing
   meshnet-agent run <config>       join the virtual network until Ctrl-C

@@ -19,7 +19,7 @@ use meshnet_agent::{
 };
 use meshnet_control_domain::{ClientTls, Destination, Snapshot};
 use meshnet_engine::{Config, Engine, PrivateKey};
-use meshnet_telemetry::Lines;
+use meshnet_telemetry::{Lines, Listener, Location, serve};
 use serde_json::json;
 use tokio::{
     net::lookup_host,
@@ -27,9 +27,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use super::{Client, Error, Grant, Mode, NotAMember, PATIENCE};
+use super::{Client, Error, Grant, Mode, PATIENCE, Refused};
 
-const ASK_EVERY: Duration = Duration::from_secs(5);
+pub(super) const ASK_EVERY: Duration = Duration::from_secs(5);
 
 // These clocks include sleep. A lease is measured from before the request,
 // independently of the wall clock and the answer's issued_at.
@@ -153,7 +153,7 @@ pub(super) async fn connect(
             Instant::now(),
         )?;
         let endpoint = crate::endpoint(&config, client.path.clone()).await?;
-        let (status, _) = Publisher::new(Sources {
+        let (status, latest_status) = Publisher::new(Sources {
             started,
             listening: endpoint.local_address(),
             public_address: endpoint.public_address(),
@@ -191,7 +191,24 @@ pub(super) async fn connect(
             config_changed: Box::new(|_| {}),
             status,
         };
+        // `meshnet status` asks here. A probe is no agent that others can use.
+        let server = match system
+            .as_ref()
+            .map(|_| Listener::bind(&Location::default()))
+        {
+            Some(Ok(listener)) => Some(tokio::spawn(serve(listener, latest_status))),
+            Some(Err(error)) => {
+                say(format!("`meshnet status` will not work: {error}"));
+                None
+            }
+            None => None,
+        };
         let (_, result) = agent::run_while(parts, &say, until_change, valid).await;
+        if let Some(server) = server {
+            server.abort();
+            // The place is free when this returns, so before the next round needs it.
+            let _ = server.await;
+        }
         grant = match (next, result) {
             (Some(update), _) => update?,
             (None, Ok(())) => break,
@@ -230,7 +247,7 @@ async fn follow(
 }
 
 /// Asks until there is a valid answer. A server that restarts or a lost connection takes
-/// nothing away: that is what the lease is for. Only "not a member" ends this.
+/// nothing away: that is what the lease is for. Only a refusal ends this.
 async fn renew(client: &Client, held: &Snapshot, say: &impl Fn(String)) -> Result<Grant, Error> {
     let mut failing = false;
     loop {
@@ -242,7 +259,7 @@ async fn renew(client: &Client, held: &Snapshot, say: &impl Fn(String)) -> Resul
                 }
                 return Ok(grant);
             }
-            Err(error) if error.is::<NotAMember>() => return Err(error),
+            Err(error) if error.is::<Refused>() => return Err(error),
             Err(error) => {
                 if !failing {
                     say(format!(

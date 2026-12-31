@@ -27,23 +27,30 @@ use meshnet_control_domain::{
     snapshot::snapshot_target,
 };
 use meshnet_engine::Keys;
+use meshnet_telemetry::printable;
 use meshnet_tls::Connector;
-use tokio::{net::TcpStream, runtime, task::JoinSet, time::timeout};
+use tokio::{
+    net::TcpStream,
+    runtime,
+    task::JoinSet,
+    time::{sleep, timeout},
+};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 
-/// The server says that this device is no member. Every other failed question can have
-/// passing causes, and then the lease decides how long the last answer holds.
+/// The server says no: this device is no member, or its keys do not fit together. Every other
+/// failed question can have passing causes, and then the lease decides how long the last
+/// answer holds.
 #[derive(Debug)]
-struct NotAMember(String);
+struct Refused(String);
 
-impl fmt::Display for NotAMember {
+impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
     }
 }
 
-impl std::error::Error for NotAMember {}
+impl std::error::Error for Refused {}
 
 const PATIENCE: Duration = Duration::from_secs(30);
 const SMALL_ANSWER: usize = 16 * 1024;
@@ -69,6 +76,10 @@ pub(super) fn join(
     let name: DeviceName = name.to_str().ok_or("invalid device name")?.parse()?;
     let files = [folder.join(TUNNEL_KEY_FILE), folder.join(PATH_KEY_FILE)];
     let [tunnel, path] = files.clone();
+    // Somebody who connects for the first time should need one command, not two.
+    if mode != Mode::Preview && !tunnel.exists() && !path.exists() {
+        keygen::keygen(folder)?;
+    }
     let keys = Keys::from_files(tunnel, path)?;
     super::warn_exposed(keygen::exposed(files));
     let wish = Registration {
@@ -85,19 +96,30 @@ pub(super) fn join(
         .enable_all()
         .build()?;
     let result = runtime.block_on(async {
-        let registration = timeout(PATIENCE, client.register(&wish)).await
-            .map_err(|_| "the control server took too long")??;
-        let device = registration.device;
-        let state = registration.state;
-        match state {
-            DeviceState::Pending => {
-                writeln!(io::stdout().lock(), "device fingerprint: {fingerprint}\n{device} is pending. Compare the fingerprint with the admin and repeat after approval.")?;
-                return Ok(ExitCode::from(3));
+        let mut said = String::new();
+        let (device, first) = loop {
+            let news = match client.sign_in(&wish).await {
+                Ok((device, Some(first))) => break (device, first),
+                Ok((device, None)) if mode == Mode::Preview => {
+                    writeln!(
+                        io::stdout().lock(),
+                        "device fingerprint: {fingerprint}\n{device} is pending. Compare the fingerprint with the admin and repeat after approval."
+                    )?;
+                    return Ok(ExitCode::from(3));
+                }
+                Ok((device, None)) => format!(
+                    "device fingerprint: {fingerprint}\n{device} is pending. Compare the fingerprint with the admin. Waiting for approval"
+                ),
+                Err(error) if mode == Mode::Preview || error.is::<Refused>() => return Err(error),
+                // After a start of the computer, the network may take a while.
+                Err(error) => format!("cannot sign in yet, trying again: {}", printable(&error.to_string())),
+            };
+            if news != said {
+                writeln!(io::stdout().lock(), "{news}")?;
+                said = news;
             }
-            DeviceState::Rejected | DeviceState::Removed => return Err(format!("{device} is {state}").into()),
-            DeviceState::Approved => {}
-        }
-        let first = client.snapshot(device, None).await?;
+            sleep(managed::ASK_EVERY).await;
+        };
         writeln!(io::stdout().lock(), "device fingerprint: {fingerprint}\n{device} is approved")?;
         if mode == Mode::Preview {
             writeln!(io::stdout().lock(), "{}", preview(&first.snapshot))?;
@@ -138,6 +160,21 @@ struct Client {
 }
 
 impl Client {
+    /// The device's number, and what it may do if it is a member already.
+    async fn sign_in(&self, wish: &Registration) -> Result<(DeviceId, Option<Grant>), Error> {
+        let RegistrationAnswer { device, state } =
+            timeout(PATIENCE, self.register(wish))
+                .await
+                .map_err(|_| "the control server took too long")??;
+        match state {
+            DeviceState::Pending => Ok((device, None)),
+            DeviceState::Approved => Ok((device, Some(self.snapshot(device, None).await?))),
+            DeviceState::Rejected | DeviceState::Removed => {
+                Err(Refused(format!("{device} is {state}")).into())
+            }
+        }
+    }
+
     async fn register(&self, wish: &Registration) -> Result<RegistrationAnswer, Error> {
         // Even a member registers again. A snapshot identifies only the path key.
         // Registration also checks that the tunnel key is still the same.
@@ -244,10 +281,9 @@ impl Client {
                 })
                 .unwrap_or("unexpected_response");
             let message = format!("{} returned HTTP {status} ({word})", asked.target);
-            return Err(if status == StatusCode::FORBIDDEN {
-                NotAMember(message).into()
-            } else {
-                message.into()
+            return Err(match status {
+                StatusCode::FORBIDDEN | StatusCode::CONFLICT => Refused(message).into(),
+                _ => message.into(),
             });
         }
     }
