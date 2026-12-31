@@ -33,7 +33,14 @@ fn main() {
     if std::env::args().any(|word| word == "--ignored" || word == "--list") {
         return;
     }
-    let event_loop = EventLoopBuilder::<Wish>::with_user_event().build();
+    #[cfg_attr(windows, allow(unused_mut))]
+    let mut event_loop = EventLoopBuilder::<Wish>::with_user_event().build();
+    #[cfg(target_os = "macos")]
+    {
+        use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+        event_loop.set_activation_policy(ActivationPolicy::Accessory);
+        event_loop.set_activate_ignoring_other_apps(false);
+    }
     let height: u32 = std::env::var("MESHNET_HEIGHT").map_or(700, |text| text.parse().unwrap());
     let window = WindowBuilder::new()
         .with_title("MeshNet")

@@ -2,7 +2,7 @@
 
 use std::{
     path::PathBuf,
-    sync::mpsc,
+    sync::mpsc::{self, RecvTimeoutError},
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -34,10 +34,41 @@ impl Page {
 
     /// The value of a JavaScript expression.
     pub fn evaluate(&self, expression: &str) -> Value {
-        let (sender, answer) = mpsc::channel();
-        self.wish(Wish::Evaluate(expression.into(), sender));
-        let answer = answer.recv_timeout(PATIENCE).expect("the window hangs");
-        serde_json::from_str(&answer).unwrap_or(Value::Null)
+        let start = Instant::now();
+        loop {
+            let (sender, answer) = mpsc::channel();
+            self.wish(Wish::Evaluate(expression.into(), sender));
+            match answer.recv_timeout(PATIENCE) {
+                Ok(answer) => return serde_json::from_str(&answer).unwrap_or(Value::Null),
+                // On macOS there is no answer while the page loads.
+                Err(RecvTimeoutError::Disconnected) if start.elapsed() < PATIENCE => {
+                    sleep(Duration::from_millis(50));
+                }
+                Err(error) => panic!("{error}: the window hangs at {expression}"),
+            }
+        }
+    }
+
+    /// As if the program were opened again.
+    pub fn reload(&self) {
+        self.evaluate("void (window.old = true, location.reload())");
+        while self.evaluate("window.old ?? false") != false {
+            sleep(Duration::from_millis(20));
+        }
+        self.believe_it_is_seen(true);
+    }
+
+    /// macOS knows that nobody sees this window, and tells the page. The page would ask for
+    /// nothing then.
+    pub fn believe_it_is_seen(&self, yes: bool) {
+        if cfg!(target_os = "macos") {
+            self.evaluate(&format!(
+                "(() => {{ if ({yes}) Object.defineProperty(document, 'hidden',
+                       {{ get: () => false, configurable: true }});
+                   else delete document.hidden;
+                   document.dispatchEvent(new Event('visibilitychange')); return true }})()"
+            ));
+        }
     }
 
     /// Everything that can be read, without what is hidden.

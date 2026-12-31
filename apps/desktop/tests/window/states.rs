@@ -22,6 +22,7 @@ pub fn all(page: &Page) {
     let test = Test { page, fake: &fake };
     // The first language is the one of whoever runs this.
     page.shows(&["MeshNet"]);
+    page.believe_it_is_seen(true);
     if page.evaluate("document.documentElement.lang") != "en" {
         page.press("English");
     }
@@ -143,13 +144,13 @@ fn without_a_service(test: &Test) {
             page.press("Start");
         } else {
             // It is not installed, and there is nothing to press. As if opened again.
-            page.evaluate("location.reload()");
+            page.reload();
         }
         test.both(picture, &[english], &[chinese]);
         if result == CannotStart::NotInstalled {
             page.shows_not(&["Press"]);
-            page.evaluate("location.reload()");
             *START.lock().unwrap() = Err(CannotStart::Cancelled);
+            page.reload();
             page.shows(&["Nobody gave the permission"]);
         }
     }
@@ -600,10 +601,13 @@ fn hidden(test: &Test) {
     };
     let visible = looks_in(5);
     assert!((3..=6).contains(&visible), "{visible} in 5 seconds");
+    page.believe_it_is_seen(false);
     page.wish(Wish::Minimize(true));
-    sleep(Duration::from_millis(1500));
+    // The web view of macOS needs more than a second to notice.
+    sleep(Duration::from_secs(3));
     let minimized = looks_in(4);
     page.wish(Wish::Minimize(false));
+    page.believe_it_is_seen(true);
     sleep(Duration::from_millis(1500));
     let again = looks_in(4);
     println!(
@@ -704,28 +708,40 @@ fn attacker(test: &Test) {
     ));
     page.shows(&["a\u{fffd}b\u{fffd}c\u{fffd}[2J"]);
 
-    // And if one of our own lines were wrong, the web view would still refuse: HTML from text,
-    // a script in the page, a script from elsewhere, another page, another window, the network.
-    let refused = page.evaluate(
-        "(() => { try { document.body.innerHTML = '<b>x</b>'; return false } catch { return true } })()",
-    );
-    assert_eq!(refused, true, "text can become HTML");
-    page.evaluate(
+    // And if one of our own lines were wrong, the web view would still refuse: HTML from a
+    // name, a script in the page, another page, another window, the network.
+    let not_even_html = page.evaluate(
         "(() => {
+           window.refused = [];
+           document.addEventListener('securitypolicyviolation',
+             (event) => window.refused.push(event.effectiveDirective));
+           const place = document.body.appendChild(document.createElement('div'));
+           let threw = false;
+           try { place.innerHTML = '<img src=nowhere onerror=\"window.hacked = 6\">' } catch { threw = true }
            const image = document.createElement('img');
-           try { image.setAttribute('onerror', 'window.hacked = 6'); image.src = 'nowhere'; document.body.append(image) } catch {}
-           const inline = document.createElement('script');
-           try { inline.text = 'window.hacked = 7'; document.body.append(inline) } catch {}
-           try { inline.append('window.hacked = 8') } catch {}
-           fetch('https://example.org/').then(() => { window.hacked = 9 }, () => { window.offline = true });
-           return 0 })()",
+           try { image.setAttribute('onerror', 'window.hacked = 7') } catch {}
+           image.src = 'nowhere';
+           const script = document.createElement('script');
+           try { script.append('window.hacked = 8') } catch {}
+           place.append(image, script);
+           // Later, because what a debugger runs may do this.
+           setTimeout(() => window.eval('window.hacked = 9'));
+           fetch('https://example.org/').then(() => { window.hacked = 10 }, () => { window.offline = true });
+           return threw })()",
     );
+    // The web view of macOS 26.2 makes HTML of it, but runs nothing in it.
+    assert_eq!(not_even_html, cfg!(windows));
     sleep(Duration::from_millis(1000));
     assert_eq!(
         page.evaluate("window.offline ?? false"),
         true,
         "the page reached the network"
     );
+    let refused = page.evaluate("window.refused.toSorted()");
+    println!("    refused: {refused}");
+    let refused = refused.to_string();
+    let script = ["script-src", "require-trusted-types-for"];
+    assert!(refused.contains("connect-src") && script.iter().any(|rule| refused.contains(rule)));
     assert_eq!(
         page.evaluate("window.open('https://example.org/') === null"),
         true
