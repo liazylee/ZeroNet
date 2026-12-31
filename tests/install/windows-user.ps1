@@ -39,10 +39,10 @@ function New-End([string]$name) {
     $pipe.Dispose()
 }
 
-Tell 'who' "$(& whoami.exe), session $((Get-Process -Id $PID).SessionId), profile $env:USERPROFILE"
+Tell 'who' "$(& "$env:SystemRoot\System32\whoami.exe"), session $((Get-Process -Id $PID).SessionId), profile $env:USERPROFILE"
 switch ($When) {
     'running' {
-        Tell 'groups' ((& whoami.exe /groups /fo csv | ConvertFrom-Csv).SID -join ' ')
+        Tell 'groups' ((& "$env:SystemRoot\System32\whoami.exe" /groups /fo csv | ConvertFrom-Csv).SID -join ' ')
         foreach ($order in 'status', 'spaces', 'pause', 'resume') { Try-Program "meshnet $order" "$programs\meshnet.exe" $order }
         Try-Program 'stop' 'sc.exe' 'stop', 'MeshNet'
         Try-Program 'delete' 'sc.exe' 'delete', 'MeshNet'

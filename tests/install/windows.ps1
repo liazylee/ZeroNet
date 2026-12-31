@@ -112,12 +112,19 @@ function Wait-Program([Diagnostics.Process]$process, [int]$seconds) {
     $process.ExitCode
 }
 
+# Also one that its program still has open.
+function Read-Log([string]$path) {
+    $file = New-Object IO.FileStream $path, 'Open', 'Read', 'ReadWrite, Delete'
+    $reader = New-Object IO.StreamReader $file
+    try { $reader.ReadToEnd() } finally { $reader.Dispose() }
+}
+
 # Returns its exit code. The logs are numbered in their order.
 function Invoke-Setup([string]$program, [string]$name, [string]$more = '') {
     $script:number++
     $log = "$Logs\setup-{0:00}-$name.txt" -f $number
     $code = Wait-Program (Start-Process $program "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$log`" $more" -PassThru) 240
-    $script:setupLog = [IO.File]::ReadAllText($log)
+    $script:setupLog = Read-Log $log
     $code
 }
 function Uninstall-MeshNet([string]$name, [string]$more = '') {
@@ -189,8 +196,8 @@ function Invoke-AsUser([string]$when) {
 
 # ---------------------------------------------------------------- everything around it
 
-$me = (whoami.exe /groups /fo csv | ConvertFrom-Csv).SID
-Write-Host "$((Get-CimInstance Win32_OperatingSystem).Caption) $([Environment]::OSVersion.Version), $(whoami.exe), session $((Get-Process -Id $PID).SessionId), interactive: $($me -contains 'S-1-5-4')"
+$me = (& "$env:SystemRoot\System32\whoami.exe" /groups /fo csv | ConvertFrom-Csv).SID
+Write-Host "$((Get-CimInstance Win32_OperatingSystem).Caption) $([Environment]::OSVersion.Version), $env:USERNAME, session $((Get-Process -Id $PID).SessionId), interactive: $($me -contains 'S-1-5-4')"
 Write-Host "addresses: $((Get-NetIPAddress -AddressFamily IPv4 | ForEach-Object { "$($_.IPAddress)/$($_.PrefixLength) ($($_.InterfaceAlias))" }) -join ', ')"
 Write-Host "firewall before: $((Get-NetFirewallProfile | ForEach-Object { "$($_.Name) $($_.Enabled) $($_.DefaultInboundAction)" }) -join ', ')"
 Set-NetFirewallProfile -All -Enabled True -DefaultInboundAction Block
@@ -374,10 +381,11 @@ try {
     }
 
     Start-Part 'killed, stopped and started' {
+        # After five seconds, and after 15 for the second time.
         foreach ($time in 'first', 'second') {
             $killed = Get-Agents
             Stop-Process -Id $killed -Force
-            Assert-That "after the $time kill, Windows starts it again" { $script:why = Get-Agents; $script:why -and $script:why -ne $killed } 60
+            Assert-That "after the $time kill, Windows starts it again" { $script:why = Get-Agents; $script:why -and $script:why -ne $killed } 25
             Assert-Connected "after the $time kill" $desk
             Assert-Service "after the $time kill"
         }
@@ -547,10 +555,10 @@ public static extern bool LogonUserW(string user, string domain, string password
     }
 
     Start-Part 'what was written down' {
-        $text = [IO.File]::ReadAllText("$data\agent.log")
+        $text = Read-Log "$data\agent.log"
         Assert-That 'the log says what happened, and when' { $text -match '(?m)^20\d\d-\d\d-\d\d.*the service runs' }
         Assert-That 'the log does not have the key' { -not $text.Contains($secret) }
-        $files = Get-ChildItem $Logs -Filter '*.txt' | Where-Object { [IO.File]::ReadAllText($_.FullName).Contains($secret) }
+        $files = Get-ChildItem $Logs -Filter '*.txt' | Where-Object { (Read-Log $_.FullName).Contains($secret) }
         Assert-That 'nor has any other' { $script:why = $files; -not $files }
         Write-Host "note   networks that Windows remembers: $((Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\NetworkList\Profiles\*').ProfileName -join ', ')"
     }
@@ -558,7 +566,23 @@ public static extern bool LogonUserW(string user, string domain, string password
     Start-Part 'removing the new installation with everything' {
         Assert-Same 'the uninstaller' (Uninstall-MeshNet 'last' '/FORGET') 0
         Assert-NothingLeft 'after it'
+        foreach ($user in 'trial', $env:USERNAME) {
+            $cache = "$env:SystemDrive\Users\$user\AppData\Local\MeshNet"
+            if (Test-Path $cache) { Write-Host ('note   it leaves behind: {0}, {1:n1} MB' -f $cache, ((Get-ChildItem $cache -Recurse -Force -File | Measure-Object Length -Sum).Sum / 1MB)) }
+        }
         Write-Host "note   devices that Windows remembers: $((Get-PnpDevice -Class Net | Where-Object FriendlyName -match 'wintun|meshnet' | ForEach-Object { "$($_.FriendlyName) $($_.Status)" }) -join ', ')"
+    }
+    Start-Part 'installed by the system itself, as programs that manage many computers do it' {
+        Set-Content "$public\system.cmd" "@start /wait `"`" `"$Setup`" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$Logs\setup-by-the-system.txt`"`r`n@echo %ERRORLEVEL% >`"$public\system.txt`""
+        [void](Register-ScheduledTask trial -Action (New-ScheduledTaskAction "$public\system.cmd") -User 'NT AUTHORITY\SYSTEM' -RunLevel Highest -Force)
+        Start-ScheduledTask trial
+        Assert-That 'the installer' { $script:why = Get-Content -Raw "$public\system.txt"; $script:why.Trim() -eq '0' } 60
+        Unregister-ScheduledTask trial -Confirm:$false
+        Assert-Same 'one agent, and it is the service' (Get-Agents) (Get-MeshNetService).ProcessId
+        Assert-Same 'the key is enough' (Invoke-Meshnet join $spaces.lab --name desk-2).Code 0
+        Assert-Connected 'after it' (Get-Device lab desk-2).address
+        Assert-Same 'the uninstaller' (Uninstall-MeshNet 'after-the-system' '/FORGET') 0
+        Assert-NothingLeft 'after it'
     }
 } finally {
     Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Service Control Manager'; StartTime = (Get-Date).AddHours(-1) } -ErrorAction SilentlyContinue |
