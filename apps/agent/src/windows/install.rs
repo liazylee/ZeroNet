@@ -267,21 +267,14 @@ fn state(service: &Service) -> Result<ServiceState, String> {
     Ok(service.query_status().map_err(explain)?.current_state)
 }
 
-fn wait_for(service: &Service, wanted: ServiceState) -> Result<(), String> {
-    let start = Instant::now();
-    loop {
-        let found = state(service)?;
-        if found == wanted {
-            return Ok(());
-        }
-        let ended_at_once = wanted == ServiceState::Running && found == ServiceState::Stopped;
-        if ended_at_once || start.elapsed() > PATIENCE {
-            return Err(format!(
-                "the service {SERVICE} is {found:?}, not {wanted:?}"
-            ));
-        }
-        sleep(Duration::from_millis(100));
-    }
+/// Between two states Windows tells a service nothing.
+fn hears_nothing(error: &io::Error) -> bool {
+    const ERROR_SERVICE_CANNOT_ACCEPT_CTRL: i32 = 1061;
+    const ERROR_SERVICE_NOT_ACTIVE: i32 = 1062;
+    matches!(
+        error.raw_os_error(),
+        Some(ERROR_SERVICE_CANNOT_ACCEPT_CTRL | ERROR_SERVICE_NOT_ACTIVE)
+    )
 }
 
 fn registration(program: &Path, data: &Path) -> ServiceInfo {
@@ -377,15 +370,18 @@ impl Computer for ThisComputer {
         let Some(service) = open_service(rights)? else {
             return Ok(());
         };
-        // Between two states it hears nothing, and Windows refuses to tell it.
+        // It is told once. After that it may go on saying that it runs, until it has the time to
+        // stop, and Windows would refuse to tell it again.
+        let mut is_told = false;
         let start = Instant::now();
         while state(&service)? != ServiceState::Stopped {
-            if state(&service)? == ServiceState::Running
-                && let Err(error) = service.stop()
-                // It may have ended, or begun to end, since we have looked.
-                && state(&service)? == ServiceState::Running
-            {
-                return Err(explain(error));
+            if !is_told {
+                match service.stop() {
+                    Ok(_) => is_told = true,
+                    // Somebody else has told it, it is only starting, or it has just ended.
+                    Err(windows_service::Error::Winapi(error)) if hears_nothing(&error) => {}
+                    Err(error) => return Err(explain(error)),
+                }
             }
             if start.elapsed() > PATIENCE {
                 return Err(format!("the service {SERVICE} does not stop"));
@@ -430,12 +426,32 @@ impl Computer for ThisComputer {
     }
 
     fn start_service(&self) -> Result<(), String> {
+        const ERROR_SERVICE_ALREADY_RUNNING: i32 = 1056;
         let rights = ServiceAccess::QUERY_STATUS | ServiceAccess::START;
         let service = open_service(rights)?.ok_or("there is no service")?;
-        if state(&service)? == ServiceState::Stopped {
-            service.start::<&str>(&[]).map_err(explain)?;
+        let mut is_started = false;
+        let start = Instant::now();
+        loop {
+            let found = state(&service)?;
+            if found == ServiceState::Running {
+                return Ok(());
+            }
+            let has_ended = is_started && found == ServiceState::Stopped;
+            if has_ended || start.elapsed() > PATIENCE {
+                return Err(format!("the service {SERVICE} is {found:?}, not Running"));
+            }
+            // Until now it may have been about to stop.
+            if found == ServiceState::Stopped {
+                match service.start::<&str>(&[]) {
+                    Ok(()) => is_started = true,
+                    // Windows itself starts it again after a failure.
+                    Err(windows_service::Error::Winapi(error))
+                        if error.raw_os_error() == Some(ERROR_SERVICE_ALREADY_RUNNING) => {}
+                    Err(error) => return Err(explain(error)),
+                }
+            }
+            sleep(Duration::from_millis(100));
         }
-        wait_for(&service, ServiceState::Running)
     }
 
     fn delete_service(&self) -> Result<(), String> {

@@ -371,7 +371,7 @@ try {
     Start-Part 'removing it, and the keys stay' {
         Assert-Same 'the uninstaller' (Uninstall-MeshNet 'uninstall') 0
         Assert-NothingRuns 'after it'
-        Assert-That 'the programs are gone' { $script:why = Get-ChildItem $folder; -not (Test-Path $folder) }
+        Assert-That 'the programs are gone' { $script:why = Get-ChildItem $folder -ErrorAction SilentlyContinue; -not (Test-Path $folder) }
         Assert-Same 'PATH is as before' (Get-MachinePath) $pathBefore.TrimEnd(';')
         Assert-Same 'what stays' ((Get-ChildItem $data).Name -join ' ') 'node spaces.json'
         Assert-Same 'the installer' (Invoke-Setup $Setup 'after-uninstall') 0
