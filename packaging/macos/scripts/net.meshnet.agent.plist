@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>net.meshnet.agent</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Library/Application Support/MeshNet/meshnet-agent</string>
+        <string>service</string>
+        <string>/Library/Application Support/MeshNet</string>
+        <string>--log</string>
+        <string>/Library/Logs/MeshNet/agent.log</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+</dict>
+</plist>

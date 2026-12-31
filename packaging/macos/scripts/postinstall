@@ -1,0 +1,102 @@
+#!/bin/sh
+# Runs when the programs are in place. Starts the service, and keeps the place of whoever had
+# MeshNet before there was one: their join line and name are in the old daemon's own file.
+# That file, and the old programs, go only when the new service has answered.
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+. "$here/common.sh"
+cd '/Library/Application Support/MeshNet'
+plist=/Library/LaunchDaemons/net.meshnet.agent.plist
+
+works_here() {
+    # Without arguments the agent only explains itself, and ends with 2.
+    code=0
+    said=$(./meshnet-agent 2>&1) || code=$?
+    [ "$code" = 2 ] || echo "MeshNet: the programs do not work on this Mac: $said" >&2
+    [ "$code" = 2 ]
+}
+
+# One of the words with which the old daemon was started.
+argument() {
+    /usr/libexec/PlistBuddy -c "Print :ProgramArguments:$1" "$plist.old" 2>/dev/null
+}
+
+adopt_old_place() {
+    [ -f "$plist.old" ] && [ "$(argument 1)" = connect ] && [ ! -e spaces.json ] || return 0
+    line=$(argument 3) && name=$(argument 4) || return 1
+    ./meshnet-agent adopt '/Library/Application Support/MeshNet' "$line" "$name" || return 1
+    adopted=yes
+}
+
+start_service() {
+    install -m 644 "$here/net.meshnet.agent.plist" "$plist" || return 1
+    chown root:wheel "$plist" || return 1
+    load_service || return 1
+    seconds=0
+    until answer=$(./meshnet spaces 2>&1); do
+        [ "$seconds" -lt 20 ] || {
+            echo "MeshNet: the service does not answer: $answer" >&2
+            return 1
+        }
+        sleep 1
+        seconds=$((seconds + 1))
+    done
+    [ -z "$adopted" ] || knows_its_space || {
+        echo "MeshNet: the service does not know the space from before" >&2
+        return 1
+    }
+}
+
+knows_its_space() {
+    ./meshnet spaces --json | plutil -extract space.id raw -o /dev/null -
+}
+
+go_back() {
+    stop_service || true
+    [ -z "$adopted" ] || rm -f '/Library/Application Support/MeshNet/spaces.json'
+    for program in meshnet meshnet-agent; do
+        [ ! -f "$program.old" ] || mv -f "$program.old" "$program"
+    done
+    if [ -f "$plist.old" ]; then
+        mv -f "$plist.old" "$plist"
+        load_service || true
+        fail "the new version does not work, and the old one runs again"
+    fi
+    rm -f /Library/LaunchDaemons/net.meshnet.agent.plist
+    fail "MeshNet does not work on this Mac. More of it: /Library/Logs/MeshNet/agent.log"
+}
+
+set_link() {
+    mkdir -p /usr/local/bin
+    if [ -L /usr/local/bin/meshnet ] || [ ! -e /usr/local/bin/meshnet ]; then
+        ln -sfn '/Library/Application Support/MeshNet/meshnet' /usr/local/bin/meshnet
+    else
+        echo "MeshNet: /usr/local/bin/meshnet is another program and stays"
+    fi
+}
+
+# For whoever has opened the package with a double click.
+open_window() {
+    [ -z "${COMMAND_LINE_INSTALL-}" ] || return 0
+    person=$(owner /dev/console)
+    [ "$person" != 0 ] || return 0
+    launchctl asuser "$person" sudo -u "#$person" open /Applications/MeshNet.app || true
+}
+
+adopted=''
+if ! works_here; then
+    # Nothing has been stopped yet, so only the programs go back.
+    for program in meshnet meshnet-agent; do
+        [ ! -f "$program.old" ] || mv -f "$program.old" "$program"
+    done
+    fail "nothing was changed"
+fi
+stop_service || fail "the service from before does not stop"
+# Not a copy: from here on, a restart of the Mac must not start the old one.
+[ ! -f "$plist" ] || mv -f "$plist" "$plist.old"
+adopt_old_place && start_service || go_back
+rm -f /Library/LaunchDaemons/net.meshnet.agent.plist.old \
+    '/Library/Application Support/MeshNet/meshnet.old' \
+    '/Library/Application Support/MeshNet/meshnet-agent.old'
+set_link
+echo "MeshNet: the service runs, and starts with this Mac"
+open_window

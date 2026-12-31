@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<installer-gui-script minSpecVersion="2">
+    <title>MeshNet</title>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <options customize="never" require-scripts="true" rootVolumeOnly="true" hostArchitectures="arm64"/>
+    <domains enable_localSystem="true" enable_anywhere="false" enable_currentUserHome="false"/>
+    <volume-check>
+        <allowed-os-versions><os-version min="13.0"/></allowed-os-versions>
+    </volume-check>
+    <choices-outline><line choice="meshnet"/></choices-outline>
+    <choice id="meshnet" title="MeshNet"><pkg-ref id="net.meshnet.pkg"/></choice>
+    <pkg-ref id="net.meshnet.pkg" version="VERSION">MeshNet-programs.pkg</pkg-ref>
+    <!-- An open window would go on with the old program. The Installer asks to close it. -->
+    <pkg-ref id="net.meshnet.pkg"><must-close><app id="net.meshnet.app"/></must-close></pkg-ref>
+</installer-gui-script>

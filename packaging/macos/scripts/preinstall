@@ -1,0 +1,14 @@
+#!/bin/sh
+# Runs before the Installer writes the programs. The service from before runs on until then.
+. "$(dirname "$0")/common.sh"
+
+own_folder '/Library/Application Support/MeshNet' 755
+own_folder /Library/Logs/MeshNet 755
+cd '/Library/Application Support/MeshNet'
+if [ -e node ] || [ -L node ]; then
+    own_folder '/Library/Application Support/MeshNet/node' 700
+fi
+# So that there is a way back.
+for program in meshnet meshnet-agent; do
+    [ ! -f "$program" ] || cp -p "$program" "$program.old"
+done
