@@ -72,6 +72,7 @@ fn wish(name: &str) -> Registration {
     Registration {
         name: name.parse().unwrap(),
         tunnel_key: PrivateKey::generate().public_key(),
+        admission: None,
     }
 }
 
@@ -539,6 +540,7 @@ fn asking_twice_changes_nothing() {
     let again = Registration {
         name: "other".parse().unwrap(),
         tunnel_key: a.tunnel_key,
+        admission: None,
     };
     assert_eq!(store.register(a.path_id, &again, at(9)).unwrap(), a);
     assert_eq!(store.approve(a.id, a.fingerprint(), at(9)).unwrap(), a);
@@ -594,6 +596,7 @@ fn the_admin_approves_only_what_was_compared() {
     let other = Registration {
         name: "x".parse().unwrap(),
         tunnel_key: PrivateKey::generate().public_key(),
+        admission: None,
     };
     assert_eq!(
         refusal(store.register(mallory, &other, at(0))),
@@ -602,6 +605,7 @@ fn the_admin_approves_only_what_was_compared() {
     let zero = Registration {
         name: "x".parse().unwrap(),
         tunnel_key: format!("{}=", "A".repeat(43)).parse().unwrap(),
+        admission: None,
     };
     assert_eq!(
         refusal(store.register(Identity::generate().id(), &zero, at(0))),
@@ -638,6 +642,7 @@ fn the_waiting_list_has_an_end() {
     let same = Registration {
         name: devices[0].name.clone(),
         tunnel_key: devices[0].tunnel_key,
+        admission: None,
     };
     store.register(devices[0].path_id, &same, at(0)).unwrap();
     assert_eq!(everything(&store), before);

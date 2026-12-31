@@ -1079,7 +1079,7 @@ dependencies = [
 
 [[package]]
 name = "meshnet-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "http-body-util",
  "hyper",
@@ -1104,7 +1104,7 @@ dependencies = [
 
 [[package]]
 name = "meshnet-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "meshnet-telemetry",
  "tokio",
@@ -1112,7 +1112,7 @@ dependencies = [
 
 [[package]]
 name = "meshnet-connectivity"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ed25519-dalek",
  "futures-util",
@@ -1128,7 +1128,7 @@ dependencies = [
 
 [[package]]
 name = "meshnet-control"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "getrandom 0.4.4",
@@ -1152,12 +1152,14 @@ dependencies = [
 
 [[package]]
 name = "meshnet-control-domain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.4.4",
+ "hmac 0.13.0",
  "meshnet-connectivity",
  "meshnet-policy",
+ "meshnet-tls",
  "meshnet-tunnel",
  "serde",
  "serde_json",
@@ -1167,7 +1169,7 @@ dependencies = [
 
 [[package]]
 name = "meshnet-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "meshnet-connectivity",
  "meshnet-policy",
@@ -1179,7 +1181,7 @@ dependencies = [
 
 [[package]]
 name = "meshnet-gateway"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "meshnet-ipam",
  "serde",
@@ -1189,14 +1191,14 @@ dependencies = [
 
 [[package]]
 name = "meshnet-ipam"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ipnet",
 ]
 
 [[package]]
 name = "meshnet-policy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ipnet",
  "meshnet-ipam",
@@ -1204,7 +1206,7 @@ dependencies = [
 
 [[package]]
 name = "meshnet-relay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "futures-util",
  "meshnet-connectivity",
@@ -1216,7 +1218,7 @@ dependencies = [
 
 [[package]]
 name = "meshnet-storage"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "meshnet-control-domain",
  "meshnet-ipam",
@@ -1228,7 +1230,7 @@ dependencies = [
 
 [[package]]
 name = "meshnet-telemetry"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1237,7 +1239,7 @@ dependencies = [
 
 [[package]]
 name = "meshnet-tls"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "meshnet-tls",
  "rcgen",
@@ -1252,7 +1254,7 @@ dependencies = [
 
 [[package]]
 name = "meshnet-tunnel"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "boringtun",

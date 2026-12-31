@@ -3,6 +3,7 @@
 //! - [`Status`]: the document. The agent fills it in, `meshnet` reads it.
 //! - [`Listener`] and [`serve`]: the agent's side of the local connection.
 //! - [`fetch`]: the other side.
+//! - [`Command`] and [`Reply`]: what the service can be told to do, on a connection of its own.
 //! - [`Text`]: words from elsewhere that are safe to print.
 //! - [`Lines`]: a log that never makes a program wait for its reader.
 //!
@@ -10,11 +11,13 @@
 //! connection closes. The agent never reads, so there is no input that could attack it.
 //! `contracts/local-ipc/README.md` describes the same for programs in other languages.
 
+mod command;
 mod document;
 mod lines;
 mod local;
 mod text;
 
+pub use command::{Command, Joining, Phase, Refused, RefusedKind, Reply, Space, State, ThisDevice};
 pub use document::{
     Agent, Clash, Device, Direction, Dropped, Lan, LanState, Overlap, Packets, Path, Peer, Relay,
     RelayProblem, RelayProblemKind, RelayState, SILENT_AFTER, Session, Status, Traffic, Version,

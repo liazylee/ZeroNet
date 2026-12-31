@@ -155,6 +155,7 @@ impl Device {
         let wish = Registration {
             name: name.parse()?,
             tunnel_key: self.tunnel_key,
+            admission: None,
         };
         let body = serde_json::to_string(&wish)?;
         let (_, answer) = self.ask("POST", "/v1/device/register", &body).await?;

@@ -86,6 +86,7 @@ pub(super) fn join(
     let wish = Registration {
         name,
         tunnel_key: keys.tunnel.public_key(),
+        admission: None,
     };
     let fingerprint = Fingerprint::of(keys.path.id(), wish.tunnel_key);
     let client = Client {

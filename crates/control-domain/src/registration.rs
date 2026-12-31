@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::text;
+use crate::{space::Admission, text};
 
 /// `POST /v1/device/register`. The path key is not in here: it is the one that signed
 /// the request.
@@ -21,6 +21,14 @@ pub struct Registration {
     pub name: DeviceName,
     #[serde(with = "text")]
     pub tunnel_key: PublicKey,
+    /// Shows that this device has the secret of the space's key. Servers from before do not
+    /// know this field, so it is there only if there is something to show.
+    #[serde(
+        default,
+        with = "text::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub admission: Option<Admission>,
 }
 
 /// What the server knows about the device now. Asking again changes nothing.
