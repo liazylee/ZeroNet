@@ -119,6 +119,11 @@ WHEN NEW.state <> 'pending'
      OR EXISTS (SELECT 1 FROM device WHERE id = NEW.id OR path_id = NEW.path_id)
 BEGIN SELECT RAISE(ABORT, 'a device is registered once, and then waits'); END;
 
+-- Rules and networks name a device by its number. Nobody may slip into another one's.
+CREATE TRIGGER a_device_stays_who_it_is
+BEFORE UPDATE OF id, path_id, tunnel_key ON device
+BEGIN SELECT RAISE(ABORT, 'new keys mean a new device'); END;
+
 -- Without this, a device that was removed and comes back would find its old rights.
 CREATE TRIGGER a_member_with_rules_stays
 BEFORE UPDATE OF state ON device

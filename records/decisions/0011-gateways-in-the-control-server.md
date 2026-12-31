@@ -29,7 +29,7 @@ The options in bold.
 
 - **In a rule, machines behind a gateway look different from a device**: `{"gateway": 2, "prefix": "192.168.10.50/32"}` where a device is just `2`. With one more field beside the number, a careless reader could overlook it and open the gateway itself. The snapshot has format 2.
 - **The database refuses** overlapping and public networks, rules outside the network of exactly this gateway, and any change of a row. (That a network does not overlap the virtual one is checked by the program, and again by each agent.) A rule keeps its network alive by a foreign key over both the network and its gateway. Withdraw and publish again, instead of changing.
-- **The answer to a withdrawal, and the log, contain every rule** that went with it. So does the log when a gateway is removed. It names devices with their numbers, because names change.
+- **The answer to a withdrawal, and the log, contain every rule** that went with it. So does the log for the networks of a gateway that is removed. It names devices with their numbers, because names change.
 - **Only private addresses** (RFC 1918). Else somebody who controls the server could lead a member's traffic for any place on the internet through a gateway of their own.
 - **Two people must agree, and the second one is at the device.** Whoever controls the server could otherwise turn a member into a door to its owner's home. The contract demands a permission on the gateway itself. The agent will have to keep to it.
 - **What a device cannot accept, it leaves out**: this network and the rules about it, never the whole snapshot. Else one bad line would keep it from hearing that somebody was removed.
@@ -40,7 +40,7 @@ The first plan refused to start the server if the relay had an address inside a 
 It also found that deleting only with a count in the log cannot be repaired, that `UNIQUE` counts two empty values as different, and that `INSERT OR REPLACE` could have put `10.0.0.0/8` under a rule that was checked for `192.168.10.0/24`. We had asked for consent only at the gateway. The limit to private addresses protects the visitor too.
 
 ## What the independent test changed
-It found no way through the program, but one into the database beside it: `INSERT OR REPLACE` turned a rule for one machine into a rule for the gateway itself. We had guarded the networks against that, and not the rules and devices. The removal of a gateway lost its rules without a trace. And a backup mixed with later changes could bring a withdrawn network back; now `restored` compares the networks with the log too.
+It found no way through the program, but one into the database beside it: `INSERT OR REPLACE` turned a rule for one machine into a rule for the gateway itself. We had guarded the networks against that, and not the rules and devices. The removal of a gateway lost its rules without a trace. And a backup mixed with later changes could bring a withdrawn network back; now `restored` compares their number with the log, as it does for members. If as many were published as withdrawn in between, only the last entry that it shows gives the mixture away.
 
 ## Left for the agent
 Written down in the [contract](../../contracts/device-sync/README.md#networks-behind-a-gateway): the permission on the gateway; adding new routes before taking old ones away; and that packets for a machine must not leave unencrypted when its rule is gone. Today the agent removes first.

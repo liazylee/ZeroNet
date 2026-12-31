@@ -90,7 +90,7 @@ The laptop does not hear that there are 255 more addresses. It has no use for th
 
 **The rule does not open the desk itself.** That sounds obvious, but this is where a small mistake would do the most harm. Imagine the rule said "device 2", with a note beside it: "only the machine .50". A program that overlooks the note reads: "the laptop may use device 2". So we write the two in different ways. A device is a number, `2`. Machines behind it are something else, `{"gateway": 2, "prefix": "192.168.10.50/32"}`. Whoever does not know that cannot misread it, only fail.
 
-**If you withdraw the network, its rules go too.** They could also wait until the network comes back. But perhaps somebody else publishes the same addresses next year, in another building. Then old rights would open a stranger's machine. The server's answer and its log show you every rule that went, so you can add them again. The log also does if you remove the gateway itself.
+**If you withdraw the network, its rules go too.** They could also wait until the network comes back. But perhaps somebody else publishes the same addresses next year, in another building. Then old rights would open a stranger's machine. The server's answer and its log show you every rule that went, so you can add them again. If you remove the gateway itself, look into the log: it has these rules too. (All other rules of a removed device are only counted there.)
 
 **The server alone must not decide this.** Whoever got hold of it could turn your laptop into a door to your home. So the contract says that somebody must allow it on the gateway itself as well. Keeping to that is the device's job, and the agent will learn it in the next step.
 
@@ -476,7 +476,7 @@ Everything the admin and the devices can ask is described in [the admin contract
 
 Whoever you removed since the backup **is a member again**. The devices notice that the version went back and refuse it, until you run `restored`. That command does five things:
 
-- It reads the whole database. If something is damaged, or missing in the log, or if the members or the published networks do not fit to the log, it refuses and changes nothing.
+- It reads the whole database. If something is damaged, or missing in the log, or if there are more or fewer members or published networks than the log says, it refuses and changes nothing.
 - It says **which state this is**: the version, and time and kind of the last entry in the log. It must be the last change before you made the backup. Is it a later one, or an older one? Then something was mixed in. Begin again with an empty folder.
 - Devices accept the older state from now on.
 - There is a **new admin token**, shown once. All earlier ones stop working. Perhaps you had replaced a stolen one after the backup, and the backup would bring it back.
@@ -537,8 +537,8 @@ Expect 97 passes: 18 for what travels, 25 for the database, 54 for the server. O
 | The contract is enough to write a device | A device in Python that shares no code with ours: twelve of them, four admins, and `kill -9` now and then, for half a minute |
 | A device hears nothing about devices it shares no rule with | Four devices, three rules |
 | A rule for one camera opens the camera, and not its neighbour, another port, or the gateway | Two engines built from two snapshots, also with a laptop that gives itself more rights |
-| Two published networks never overlap, and a rule never leads outside the network of its gateway | The database refuses each of 36 wrong entries. In the lab four admins publish, withdraw and remove at the same time, with `kill -9` now and then |
-| Nothing comes back when the same network is published again | After a withdrawal, and after the gateway was removed, also with a backup that was mixed with later changes |
+| Two published networks never overlap, and a rule never leads outside the network of its gateway | The database refuses each of 39 wrong entries. In the lab four admins publish, withdraw and remove at the same time, with `kill -9` now and then |
+| Nothing comes back when the same network is published again | After a withdrawal, and after the gateway was removed |
 | A visitor is not told how large the network is | The signed snapshot searched, also by the device in Python |
 | A database from before the gateways keeps its rules and their numbers | With rules, with none left, and with none ever |
 | The server starts although the relay is where a rule leads through a gateway, and says so | The real program |
@@ -546,7 +546,7 @@ Expect 97 passes: 18 for what travels, 25 for the database, 54 for the server. O
 | A snapshot is enough to run a device | Two [engines](04-engine.md) built from two snapshots pass a packet, and stop when the rule is gone |
 | What the admin writes about the relay reaches the device unchanged | Each of the three ways to write `tls`: the config made from a snapshot equals the one from a file |
 
-We also removed or changed 122 single checks in the code, one at a time, and ran the tests again. Each time at least one test failed. 19 of them are about TLS and the limits, 49 about networks behind gateways. For two the test had to be made stricter first.
+We also removed or changed 123 single checks in the code, one at a time, and ran the tests again. Each time at least one test failed. 19 of them are about TLS and the limits, 50 about networks behind gateways. For two the test had to be made stricter first.
 
 **What is not safe:**
 

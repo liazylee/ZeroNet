@@ -1145,6 +1145,10 @@ fn the_schema_itself_keeps_networks_and_their_rules_apart() {
         format!(
             "INSERT OR REPLACE INTO rule (id, source, destination, service) VALUES (2, {a}, {b}, 'udp')"
         ),
+        // A stranger would take over the number of the gateway, with its networks and rules.
+        format!("UPDATE OR REPLACE device SET id = {b} WHERE id = {waiting}"),
+        format!("UPDATE device SET path_id = '{:064}' WHERE id = {b}", 5),
+        format!("UPDATE device SET tunnel_key = '{:044}' WHERE id = {b}", 5),
         // A member would go or come without its rules, networks and address being looked at.
         format!(
             "INSERT OR REPLACE INTO device SELECT id, name, path_id, tunnel_key, 'removed', NULL, 0 FROM device WHERE id = {b}"
