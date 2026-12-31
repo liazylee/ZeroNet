@@ -53,6 +53,7 @@ pub fn all(page: &Page) {
     for (name, part) in parts {
         let start = Instant::now();
         part(&test);
+        page.leaves_the_keyboard_alone();
         println!("ok  {name}, {:.1} s", start.elapsed().as_secs_f32());
     }
 }
@@ -161,6 +162,10 @@ fn without_a_service(test: &Test) {
             page.reload();
         }
         test.both(picture, &[english], &[chinese]);
+        // Our own words for it are enough.
+        if result == CannotStart::Cancelled {
+            page.shows_not(&["The system says"]);
+        }
         if result == CannotStart::NotInstalled {
             page.shows_not(&["Press"]);
             *START.lock().unwrap() = Err(CannotStart::Cancelled);

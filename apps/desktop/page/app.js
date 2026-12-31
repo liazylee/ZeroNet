@@ -215,7 +215,7 @@ function troubleScreen({ kind, text, since }) {
         starting?.kind === "cancelled" && p(say("start_cancelled")),
         p(say("not_running_help")),
         MAC && starting?.kind !== "cancelled" && p(say("mac_switched_off")),
-        said(starting?.text, "start_failed"),
+        starting?.kind === "failed" && said(starting.text, "start_failed"),
         buttons(button(say("start"), start)),
       );
     case "silent":

@@ -29,6 +29,8 @@ impl Window {
         service: Service,
         data: PathBuf,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        // The web view would take the keyboard for a window that does not want it.
+        let focused = window.window.focused;
         let window = window.build(target)?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -43,6 +45,7 @@ impl Window {
                 handle.spawn(async move { responder.respond(answer.await) });
             })
             .with_url(PAGE)
+            .with_focused(focused)
             // A file that somebody drops on the window would be opened in it otherwise.
             .with_navigation_handler(|to| {
                 to.starts_with(PAGE) || to.starts_with(PAGE_ON_WINDOWS) || to == "about:blank"

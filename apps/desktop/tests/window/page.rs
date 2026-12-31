@@ -123,6 +123,18 @@ impl Page {
         ));
     }
 
+    /// Whoever works at this computer must not notice the test.
+    #[cfg(windows)]
+    #[allow(unsafe_code)]
+    pub fn leaves_the_keyboard_alone(&self) {
+        // SAFETY: it has no arguments.
+        let front = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+        assert_ne!(front as isize, self.window, "the test has the keyboard");
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn leaves_the_keyboard_alone(&self) {}
+
     pub fn picture(&self, name: &str) {
         let Some(folder) = &self.pictures else { return };
         // Until everything has been drawn, also what moves.

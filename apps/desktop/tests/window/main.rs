@@ -90,7 +90,7 @@ fn main() {
                     .evaluate_script_with_callback(&script, answer)
                     .unwrap();
             }
-            Event::UserEvent(Wish::Minimize(yes)) => window.window().set_minimized(yes),
+            Event::UserEvent(Wish::Minimize(yes)) => minimize(&window, yes),
             Event::UserEvent(Wish::Quit(code)) => *flow = ControlFlow::ExitWithCode(code),
             Event::WindowEvent {
                 event: WindowEvent::Resized(_),
@@ -99,6 +99,27 @@ fn main() {
             _ => {}
         }
     });
+
+    /// The usual way would give it the keyboard afterwards.
+    #[cfg(windows)]
+    #[allow(unsafe_code)]
+    fn minimize(window: &Window, yes: bool) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, ShowWindow,
+        };
+        let how = if yes {
+            SW_SHOWMINNOACTIVE
+        } else {
+            SW_SHOWNOACTIVATE
+        };
+        // SAFETY: the window is ours and open.
+        unsafe { ShowWindow(number(window) as _, how) };
+    }
+
+    #[cfg(target_os = "macos")]
+    fn minimize(window: &Window, yes: bool) {
+        window.window().set_minimized(yes);
+    }
 
     #[cfg(windows)]
     fn number(window: &Window) -> isize {
