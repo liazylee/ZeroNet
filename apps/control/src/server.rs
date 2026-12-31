@@ -698,6 +698,71 @@ pub(crate) mod tests {
         }
     }
 
+    /// Whoever waits for the database gets it in the order in which they asked. So a device that
+    /// asks to enter right behind the admin who deletes comes into every gap that there is.
+    #[tokio::test]
+    async fn looking_for_members_and_closing_is_one_step() {
+        let access = Access {
+            admission: meshnet_storage::Admission::Key,
+            ..Access::default()
+        };
+        let entrance = Entrance::direct("127.0.0.1:1".parse().unwrap(), ClientTls::None);
+        let (path, server) = server("closing", entrance);
+        for device_comes_first in [false, true] {
+            let prefix = "10.78.0.0/24".parse().unwrap();
+            let lab = server.add("lab".parse().unwrap(), prefix, access).await;
+            let lab = lab.unwrap();
+            let secret = lab.store(|store| store.join_secret()).await.unwrap();
+            let (path_id, tunnel_key) = (Identity::generate().id(), usable_key());
+            let wish = meshnet_control_domain::Registration {
+                name: "d".parse().unwrap(),
+                tunnel_key,
+                admission: Some(secret.admission(lab.key.id(), path_id, tunnel_key)),
+            };
+
+            let place = lab.store.clone().lock_owned().await;
+            let device = async {
+                let work =
+                    move |store: &mut Store| store.register(path_id, &wish, SystemTime::now());
+                lab.store(work).await
+            };
+            let deleting = server.delete("lab");
+            // The one that is asked first waits first.
+            let release = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(place);
+            };
+            let later = tokio::time::sleep(Duration::from_millis(50));
+            if device_comes_first {
+                let deleting = async {
+                    later.await;
+                    deleting.await
+                };
+                let (entered, deleted, ()) = tokio::join!(device, deleting, release);
+                assert!(entered.unwrap().address.is_some());
+                assert_eq!(deleted.unwrap_err().answer.error, "has_members");
+            } else {
+                let device = async {
+                    later.await;
+                    device.await
+                };
+                let (deleted, entered, ()) = tokio::join!(deleting, device, release);
+                deleted.unwrap();
+                assert!(
+                    entered.unwrap_err().is_gone(),
+                    "it is in a space that is gone"
+                );
+            }
+        }
+        drop(server);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    /// Any key that gives protection.
+    fn usable_key() -> meshnet_control_domain::PublicKey {
+        meshnet_engine::PrivateKey::generate().public_key()
+    }
+
     /// The page can be reached from the internet. Whoever sends anything there must not make us
     /// look into the database, which has one place for all.
     #[tokio::test]

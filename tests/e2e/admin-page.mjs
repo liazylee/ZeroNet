@@ -63,6 +63,8 @@ relay = { address = "127.0.0.1:18080", name = "r", ${tls} }
   const shot = (name) => shots && page.screenshot({ path: path.join(shots, `${name}.png`), fullPage: true });
 
   await page.goto("http://localhost:18071/");
+  await page.waitForSelector("input[type=password]");
+  assert.equal(await page.locator("input[type=checkbox]").count(), 0, "staying signed in is not offered at localhost");
   await page.fill("input[type=password]", "meshnet-admin-wrong");
   await page.click("button[type=submit]");
   await page.waitForSelector("text=令牌没有发出");
@@ -70,7 +72,6 @@ relay = { address = "127.0.0.1:18080", name = "r", ${tls} }
   await page.fill("input[type=password]", token);
   await page.click("button[type=submit]");
   await page.waitForSelector("h1:has-text('home')");
-  assert.equal(await page.locator("text=保持登录").count(), 0, "not offered at localhost");
   await page.click("text=新建空间");
   await page.fill("form input >> nth=0", "home");
   await page.click("button:has-text('创建')");

@@ -20,7 +20,7 @@ use meshnet_control_domain::{
     DeviceState, JoinSecret, Nonce, RegistrationAnswer, SpaceKey, request::Asked,
 };
 use page::{ask_page, page_time};
-use running::{NETWORKS, Running, init, program, set};
+use running::{NETWORKS, Running, init, program, refusal, set};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::sleep;
@@ -557,14 +557,8 @@ async fn a_key_needs_a_way_with_tls() {
 fn a_socket_is_refused_where_there_are_none() {
     let folder = TestFolder::new("space-socket");
     init(&folder.0, "lease_minutes = 60\nadmin_socket = \"page\"");
-    let run = program(&["run", folder.0.to_str().unwrap()])
-        .output()
-        .unwrap();
-    let message = String::from_utf8(run.stderr).unwrap();
-    assert!(
-        !run.status.success() && message.contains("Use admin_listen"),
-        "{message}"
-    );
+    let message = refusal(&["run", folder.0.to_str().unwrap()]);
+    assert!(message.contains("Use admin_listen"), "{message}");
 }
 
 #[cfg(unix)]
@@ -655,11 +649,7 @@ mod socket {
                 &folder.0,
                 &format!("lease_minutes = 60\nadmin_socket = \"{line}\""),
             );
-            let run = program(&["run", folder.0.to_str().unwrap()])
-                .output()
-                .unwrap();
-            assert!(!run.status.success());
-            String::from_utf8(run.stderr).unwrap()
+            refusal(&["run", folder.0.to_str().unwrap()])
         };
         let open = folder.0.join("open");
         fs::create_dir(&open).unwrap();

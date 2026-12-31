@@ -1621,6 +1621,38 @@ fn a_rule_that_says_nothing_new_changes_nothing_for_devices() {
     assert_eq!(snapshot(&mut store, &a).rules.len(), 3);
 }
 
+/// `meshnet-admin allow-ping 1 2 3` made these rules once. When the space allows the same to all,
+/// nobody's connections begin anew.
+#[test]
+fn a_setting_in_place_of_rules_for_all_changes_nothing_for_devices() {
+    let folder = Folder::new("in-place");
+    let mut store = folder.create("10.77.0.0/24");
+    let devices = ["a", "b", "c"].map(|name| join(&mut store, name));
+    let mut by_hand = Vec::new();
+    for source in &devices {
+        for other in devices.iter().filter(|other| other.id != source.id) {
+            let ping = "ping".parse().unwrap();
+            let (rule, _) = store.add_rule(source.id, to(other), ping, at(0)).unwrap();
+            by_hand.push(rule.id);
+        }
+    }
+    let content = |store: &mut Store| {
+        let news = |device| snapshot(store, device);
+        let news = devices.iter().map(news);
+        news.map(|news| (news.peers, news.rules))
+            .collect::<Vec<_>>()
+    };
+    let before = content(&mut store);
+    store
+        .set_access(None, Some(MembersMay::Ping), at(0))
+        .unwrap();
+    assert_eq!(content(&mut store), before);
+    for rule in by_hand {
+        store.remove_rule(rule, at(0)).unwrap();
+    }
+    assert_eq!(content(&mut store), before);
+}
+
 /// The admin's settings, in the words of the interface. Everything else is refused.
 #[test]
 fn the_choices_are_the_documented_ones() {

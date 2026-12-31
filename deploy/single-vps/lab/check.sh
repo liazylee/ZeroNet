@@ -1,7 +1,7 @@
 #!/bin/bash
 # Installs the control server and nginx as ops/runbooks/three-nodes.md says, and asks for
 # everything that must and must not be reachable. As root, on Linux with nginx:
-#   deploy/single-vps/lab/check.sh <folder with meshnet-control>
+#   bash deploy/single-vps/lab/check.sh <folder with meshnet-control>
 # It gets a network and copies of the system's folders of its own, so nothing on this computer
 # changes and nothing stays. No service is started.
 set -euo pipefail
@@ -9,7 +9,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 programs=$(cd "$1" && pwd)
 if [ "${MESHNET_LAB:-}" != inside ]; then
     MESHNET_LAB=inside exec unshare --net --mount --pid --fork --kill-child --mount-proc \
-        "$0" "$programs" "${@:2}"
+        bash "$0" "$programs"
 fi
 
 private=$(mktemp -d)
@@ -96,6 +96,11 @@ expect "admission by approval" meshnet-admin networks
 expect "first_network" meshnet-admin delete-network home
 expect "deleted friends" meshnet-admin delete-network friends
 expect "no_such_network" meshnet-admin --network friends list
+expect "ID NAME STATE" meshnet-admin list
+cp $token /run/old.token
+runuser -u meshnet -- sh -c 'umask 077; cd /var/lib/meshnet/control &&
+    /opt/meshnet/meshnet-control new-admin-token . > new.token && mv new.token admin.token' 2>/dev/null
+python3 -I "$here/check.py" "$certificates/fullchain.pem" /run/old.token old-token
 expect "ID NAME STATE" meshnet-admin list
 
 echo "-- while the control server is off"
