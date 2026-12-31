@@ -17,7 +17,7 @@ use meshnet_agent::{
     probe_card::ProbeCard,
     status::{Publisher, Sources},
 };
-use meshnet_control_domain::{ClientTls, Destination, Snapshot};
+use meshnet_control_domain::{ClientTls, Destination, DeviceId, Position, Snapshot};
 use meshnet_engine::{Config, Engine, PrivateKey};
 use meshnet_telemetry::{Lines, Listener, Location, serve};
 use serde_json::json;
@@ -118,6 +118,10 @@ pub(super) async fn connect(
     let stop = crate::stop_signal()?;
     tokio::pin!(stop);
     let initial = config(&grant.snapshot)?;
+    let (device, held) = (
+        grant.snapshot.device.id,
+        Cell::new(grant.snapshot.position()),
+    );
     let own = initial.device();
     let system = if mode == Mode::Card {
         let networks = local_networks(card::NAME)?;
@@ -168,7 +172,7 @@ pub(super) async fn connect(
         let until_change = async {
             tokio::select! {
                 _ = &mut stop => {},
-                update = follow(client, &grant.snapshot, &expires, &say) => next = Some(update),
+                update = follow(client, &config, (device, &held), &expires, &say) => next = Some(update),
             }
         };
         say(format!(
@@ -218,7 +222,7 @@ pub(super) async fn connect(
                 say("the lease ended. Nothing passes until the control server answers".into());
                 tokio::select! {
                     _ = &mut stop => break,
-                    update = renew(client, &grant.snapshot, &say) => update?,
+                    update = renew(client, device, &held, &say) => update?,
                 }
             }
             (None, Err(failure)) => return Err(failure.into()),
@@ -229,17 +233,19 @@ pub(super) async fn connect(
     Ok(())
 }
 
-/// Asks every five seconds, and returns when there is something new. The same position only
-/// renews the lease.
+/// Asks every five seconds, and returns when something changes for this device. Every change
+/// in the network gives everybody a new version. If ours says the same as before, it only
+/// renews the lease, because a new engine would interrupt every open connection.
 async fn follow(
     client: &Client,
-    held: &Snapshot,
+    current: &Config,
+    (device, held): (DeviceId, &Cell<Position>),
     expires: &Cell<Duration>,
     say: &impl Fn(String),
 ) -> Result<Grant, Error> {
     loop {
-        let next = renew(client, held, say).await?;
-        if next.snapshot.position() != held.position() {
+        let next = renew(client, device, held, say).await?;
+        if config(&next.snapshot)? != *current {
             return Ok(next);
         }
         expires.set(next.expires);
@@ -248,15 +254,23 @@ async fn follow(
 
 /// Asks until there is a valid answer. A server that restarts or a lost connection takes
 /// nothing away: that is what the lease is for. Only a refusal ends this.
-async fn renew(client: &Client, held: &Snapshot, say: &impl Fn(String)) -> Result<Grant, Error> {
+///
+/// `held` is the newest position seen. The server must never go back behind it.
+async fn renew(
+    client: &Client,
+    device: DeviceId,
+    held: &Cell<Position>,
+    say: &impl Fn(String),
+) -> Result<Grant, Error> {
     let mut failing = false;
     loop {
         sleep(ASK_EVERY).await;
-        match client.snapshot(held.device.id, Some(held.position())).await {
+        match client.snapshot(device, Some(held.get())).await {
             Ok(grant) => {
                 if failing {
                     say("the control server answers again".into());
                 }
+                held.set(grant.snapshot.position());
                 return Ok(grant);
             }
             Err(error) if error.is::<Refused>() => return Err(error),
@@ -297,7 +311,7 @@ impl card::Card for ManagedCard {
 mod tests {
     use super::*;
     use crate::control::Identity;
-    use meshnet_control_domain::{Nonce, Position, snapshot::FORMAT};
+    use meshnet_control_domain::{Nonce, snapshot::FORMAT};
 
     fn example(client: &Client) -> Snapshot {
         serde_json::from_value(json!({

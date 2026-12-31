@@ -65,12 +65,8 @@ pub fn not_running(place: &Location) -> Finding {
     let run = shell::meshnet_agent(&format!("run <config>{}", shell::socket_option(place)));
     let start = if cfg!(windows) {
         format!("start it in a terminal opened with \"Run as administrator\": {run}")
-    } else if cfg!(target_os = "linux") {
-        format!("start it: sudo {run}")
     } else {
-        let advice = "nothing: the agent does not run on this operating system yet, only on \
-                      Linux and Windows";
-        return problem("agent", seen, advice);
+        format!("start it: sudo {run}")
     };
     let advice = format!(
         "{start}. If it runs already, its log says why it does not answer, or it was started \

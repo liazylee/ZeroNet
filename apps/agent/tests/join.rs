@@ -147,6 +147,8 @@ async fn an_outage_is_survived_and_a_removal_is_not() {
     let line = Line::to(&server.join).await;
     let mut running = Running::connect(&laptop.0, &line.join);
     running.says("using signed snapshot").await;
+    // Somebody else joins. That gives us a new version, and is no reason to start again.
+    server.join("stranger").await;
     line.cut(true);
     running.says("asking again").await;
     line.cut(false);
@@ -158,6 +160,8 @@ async fn an_outage_is_survived_and_a_removal_is_not() {
     assert_eq!(status, 200);
     running.says("403 Forbidden (removed)").await;
     assert_eq!(running.child.wait().unwrap().code(), Some(1));
+    let log = running.log();
+    assert_eq!(log.matches("using signed snapshot").count(), 1, "{log}");
 }
 
 #[tokio::test]

@@ -16,9 +16,10 @@ A client that has not taken all of it after two seconds is cut off, and the docu
 | System | Usual place | Who may read |
 |---|---|---|
 | Linux | Unix stream socket `/run/meshnet/agent.sock`, mode 0666, in a folder that only root can change | every local user |
+| macOS | the same at `/var/run/meshnet/agent.sock` | every local user |
 | Windows | named pipe `\\.\pipe\ProtectedPrefix\Administrators\MeshNet\agent`, from server to client only | every local user; no other computer |
 
-`meshnet-agent run <config> --socket <place>` moves it. There is no agent for macOS yet; `meshnet` looks for it at `/var/run/meshnet/agent.sock`.
+`meshnet-agent run <config> --socket <place>` moves it. An agent started with `connect` always uses the usual place, and answers only while it has a system card and a valid lease.
 
 On Windows, open the pipe **for reading only** (`GENERIC_READ`), or you get "access denied" (5). If all ends are busy (231), wait a moment and try again.
 "Not found", and on Linux also "connection refused", mean that no agent is running.

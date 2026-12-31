@@ -79,6 +79,7 @@ pub(super) fn join(
     // Somebody who connects for the first time should need one command, not two.
     if mode != Mode::Preview && !tunnel.exists() && !path.exists() {
         keygen::keygen(folder)?;
+        super::say_where_keys_are(folder);
     }
     let keys = Keys::from_files(tunnel, path)?;
     super::warn_exposed(keygen::exposed(files));
@@ -147,6 +148,18 @@ fn preview(snapshot: &Snapshot) -> String {
         snapshot.device.publishes.len(),
         snapshot.lease_seconds
     )
+}
+
+/// A proxy in front of the server can answer 403 for reasons of its own. So the server's own
+/// word must be there too, or a guard against robots could end every agent at once.
+fn refuses(status: StatusCode, word: &str) -> bool {
+    match status {
+        StatusCode::FORBIDDEN => {
+            matches!(word, "not_registered" | "pending" | "rejected" | "removed")
+        }
+        StatusCode::CONFLICT => word == "other_tunnel_key",
+        _ => false,
+    }
 }
 
 struct Grant {
@@ -281,9 +294,10 @@ impl Client {
                 })
                 .unwrap_or("unexpected_response");
             let message = format!("{} returned HTTP {status} ({word})", asked.target);
-            return Err(match status {
-                StatusCode::FORBIDDEN | StatusCode::CONFLICT => Refused(message).into(),
-                _ => message.into(),
+            return Err(if refuses(status, word) {
+                Refused(message).into()
+            } else {
+                message.into()
             });
         }
     }
@@ -331,5 +345,19 @@ impl Client {
             bytes.extend_from_slice(&data);
         }
         Ok(Response::from_parts(head, bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_servers_own_words_end_a_membership() {
+        assert!(refuses(StatusCode::FORBIDDEN, "removed"));
+        assert!(refuses(StatusCode::CONFLICT, "other_tunnel_key"));
+        // Such as the page of a proxy that takes us for a robot.
+        assert!(!refuses(StatusCode::FORBIDDEN, "unexpected_response"));
+        assert!(!refuses(StatusCode::BAD_GATEWAY, "removed"));
     }
 }

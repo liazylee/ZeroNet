@@ -85,9 +85,14 @@ fn execute() -> Result<ExitCode, String> {
 fn keygen(folder: &Path) -> Result<(), String> {
     let (tunnel, path) = keygen::keygen(folder)?;
     println!("{}", keygen::peer_entry(tunnel, path));
-    // Not on standard output, so that the lines above can go straight to a file.
+    say_where_keys_are(folder);
+    Ok(())
+}
+
+/// Not on standard output, so that what `keygen` prints can go straight to a file.
+fn say_where_keys_are(folder: &Path) {
     eprintln!(
-        "Secret keys written to {}. Never share those files; the lines above are public.",
+        "Secret keys written to {}. Never share those files.",
         folder.display()
     );
     if !cfg!(unix) {
@@ -97,7 +102,6 @@ fn keygen(folder: &Path) -> Result<(), String> {
              your own user folder. Administrators can always read it."
         );
     }
-    Ok(())
 }
 
 /// A config that passed every check, with what was built from it.
