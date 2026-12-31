@@ -52,7 +52,7 @@ You run `sudo meshnet join <key>` on a computer that is in no space.
 
 Imagine you sit at home and paste a new key into your office computer, over remote desktop, through the old space. If the old one ended first, you would be locked out until the new admin wakes up.
 
-So the old space **stays until the new server has said yes** and the new network would work on this computer. Until then there are two parts: one carries traffic, the other only asks. Then the change takes about a second. The old space stays in the list, and `meshnet use <name>` goes back.
+So the old space **stays until the new server has said yes** and the new network would work on this computer. Until then there are two parts: one carries traffic, the other only asks. Then the change takes about a second. The old space stays in the list, and `meshnet use <name>` goes back. The same command with the space in use calls the new one off.
 
 ### What the service says about itself
 
@@ -62,7 +62,7 @@ So the old space **stays until the new server has said yes** and the new network
 | `connecting` | Asks the server. If that fails, it says why and goes on | None yet |
 | `waiting` | The admin has to approve this device | None yet, or as before |
 | `connected` | Packets can pass | There |
-| `paused` | Until `resume`, or the next start of the service | None |
+| `paused` | Until `resume`, or a restart of the computer | None |
 | `cut_off` | The server was silent until the lease ended | **Stays** |
 | `refused` | The admin has rejected or removed this device. It asks again each minute | **Stays** |
 | `failed` | Something here is in the way, such as a network with the same addresses | None, or as before |
@@ -75,10 +75,11 @@ Why does the card stay when nothing may pass? Because without it your programs w
 
 Each answer of the server names a version. If only members and rules are different, the new version goes **into the running engine**. It compares: conversations that both versions allow go on, and what was taken away stops with the next packet. A new member or a new rule costs the others nothing.
 
-Two things keep this as strict as before:
+Three things keep this strict:
 
 - **The new lease counts only when the new rules are in force.** Otherwise the old rules could live on under the new permission.
 - **If the engine cannot take the new version, it is thrown away**, and a new one is built. If that fails too, nothing passes. An old right never survives because a new version was difficult.
+- **No version is ever followed by an older one.** For as long as it runs, the service remembers the newest version of each space, also while it is in another one or paused. Otherwise an old copy of the server could bring back a right that was taken away. After a start of the service it knows nothing older, and believes the first answer.
 
 ### On Windows
 
@@ -88,11 +89,12 @@ Windows starts `meshnet-agent.exe` as the service `MeshNet`, before anybody logs
 - **Start arguments are ignored.** Everybody who may start a service can give it arguments. Ours takes its folder only from its registration.
 - **The firewall.** While there is a card, one rule lets in what comes from the virtual network to this device's own address there. The space's rules have already refused the rest. The rule goes with the card.
 - **The installer** copies the programs and leaves the rest to `meshnet-agent`: `stop` before the files are replaced, `install` afterwards, `start` if something went wrong in between, and later `uninstall [--forget]`. `install` refuses a program outside of `Program Files`, where others could replace it, and a data folder that others could have filled.
+- **A pause may survive "Shut down".** With its fast start, which most computers use, Windows does not end services then, but puts them to sleep and wakes them up at the next start. "Restart" ends them. So a restart ends the pause, and shutting down and switching on again may not. We have not tried it.
 - **The log** is `C:\ProgramData\MeshNet\agent.log`. At 1 MB it becomes `agent.old.log`, and the one before that is deleted.
 
 ### Whoever had the old version
 
-The old installation had a join line, a name and two keys. The keys stay where they are, so it remains the same device. The line and the name go into `spaces.json` (`meshnet-agent adopt`). The order matters: stop the old one, start the new one, **ask it**, and only then delete the old one. If anything fails before that, the old one runs again.
+The old installation had a join line, a name and two keys. The keys stay where they are, so it remains the same device. The line and the name go into `spaces.json` (`meshnet-agent adopt`). The order matters: stop the old one, start the new one, **ask it**, and only then delete the old one. If anything fails before that, the old one runs again. On Linux that is also so if the installation is cut off: at once after Ctrl-C, and after a power cut as soon as the installer runs again.
 
 ## 3. What did we choose, and what did we reject?
 
@@ -203,7 +205,7 @@ work  d0bfff7cd8d71ccd  127.0.0.1:8070  in use, connected
 home  bcfe76bd795e1a2a  127.0.0.1:8070  -
 This device is in the space home (127.0.0.1:8070), as laptop, with the address 10.77.0.2.
 Paused. Nothing passes until: meshnet resume --commands /tmp/mn-laptop-control
-After a restart of this computer it connects again.
+A restart of this computer ends the pause too.
 NOT connected for 0 s: paused
 
 space    home (127.0.0.1:8070): paused. Nothing passes
@@ -247,7 +249,11 @@ The [operator's guide](../../ops/runbooks/three-nodes.md), in Chinese, has the d
 cargo test -p meshnet-telemetry -p meshnet-agent -p meshnet-cli
 ```
 
-It takes about a minute and a half, because one test waits for a real minute. On Linux, run it as root once: two tests become an ordinary user, to see what that user cannot do. Without root they only say that they were left out.
+It takes about a minute and a half, because one test waits for a real minute. On Linux, run it as root once: two tests become an ordinary user, to see what that user cannot do, and one makes a real network card in a network of its own, which changes nothing for this computer. Without root they only say that they were left out. The installer has a test that needs no root and changes nothing:
+
+```sh
+packaging/linux/test.sh
+```
 
 ## 5. What works, what doesn't, what is unproven
 
@@ -258,10 +264,11 @@ It takes about a minute and a half, because one test waits for a real minute. On
 | `install.sh <key>` ends with the device in the space, or with the fingerprint to approve | Container, with a real card |
 | The old installation keeps its place, its keys and its address. If the new program does not start, the old one runs again, with every file as before | Container, with the programs that were installed on our Linux device until now, and with a broken new one |
 | The old space stays while the new server rejects, waits, cannot be reached, or offers something that does not work here | Tests on all three systems without a card. Waiting also in the container, with a card |
-| Another address means another card; two spaces may have the same addresses | Container |
-| The card stays after a removal, and takes what is sent to it | Container: the kernel still sends packets for the virtual network into it, and `ping` gets no answer |
-| When the lease ends, the card stays, and it goes on when the server answers | Container, with a lease of five minutes and a server that was stopped |
-| A clash with another network is reported, and goes away by itself | Container |
+| An installation that is cut off at any step goes back, and a second one does not lose the way | `packaging/linux/test.sh`: Ctrl-C, `kill` and `kill -9` before and after each of up to 28 steps, with played programs. With the real ones in the container, a few times |
+| Another address means another card; two spaces may have the same addresses | Container, and a test with a real card on Linux |
+| The card stays after a removal and when the lease ends. The kernel still sends packets for the space into it | The same |
+| A clash with another network is reported, and goes away by itself | The same |
+| An older version is refused, also after a change of space, a pause, or leaving and joining again | A test on all three systems |
 | A third device joins and leaves during a download, and the download does not notice | Container, two devices with real cards: 4.3 GB in 25 seconds, the longest silence 9 ms. Also a test on all three systems |
 | A right that is taken away ends the download, and `ping` goes on | The same |
 | After `kill -9` it is connected again within seven seconds | Container |

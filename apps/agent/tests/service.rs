@@ -28,7 +28,11 @@ use meshnet_telemetry::{
 };
 use meshnet_tls::{Acceptor, Certificate};
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, time::sleep};
+use tokio::{
+    io::copy_bidirectional,
+    net::{TcpListener, TcpStream},
+    time::sleep,
+};
 
 const AGENT: &str = env!("CARGO_BIN_EXE_meshnet-agent");
 /// Set only where a network card changes nothing for anybody else, see `mod card`.
@@ -541,15 +545,16 @@ async fn an_older_answer_is_refused_whatever_happened_in_between() {
 /// Such as a firewall that swallows everything.
 #[tokio::test]
 async fn a_server_that_never_answers_is_a_reason() {
+    let server = FakeServer::start(300, Default::default()).await;
     let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let join = Join {
         address: silent.local_addr().unwrap().to_string(),
-        server: Identity::generate().id(),
-        tls: ClientTls::PublicCa,
+        ..server.join.clone()
     };
     let service = Service::start("silent").await;
     service.join(&join).await;
     let start = Instant::now();
+    let _never_answered = silent.accept().await.unwrap();
     let state = service.until(|state| state.why.is_some()).await;
     // Long before `meshnet join` stops looking, which is after 20 seconds.
     assert!(
@@ -560,15 +565,23 @@ async fn a_server_that_never_answers_is_a_reason() {
     assert_eq!(state.phase, Phase::Connecting);
     let why = state.why.unwrap().to_string();
     assert!(why.contains("has not answered yet"), "{why}");
-    // Whoever brings the right key does not have to wait for this question to end.
-    let server = FakeServer::start(300, Default::default()).await;
-    service.join(&server.join).await;
-    service
-        .does(Command::Leave {
-            space: Some(state.space.unwrap().id.to_string()),
-        })
-        .await;
+
+    // Now the way is open. Whoever tries again does not wait until the first question ends.
+    tokio::spawn(async move {
+        loop {
+            let (mut device, _) = silent.accept().await.unwrap();
+            let mut there = TcpStream::connect(&server.join.address).await.unwrap();
+            tokio::spawn(async move { copy_bidirectional(&mut device, &mut there).await });
+        }
+    });
+    let start = Instant::now();
+    assert_eq!(service.join(&join).await.why, None);
     service.connected().await;
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 /// The space has moved to another address, and somebody decides to stay with the old one.

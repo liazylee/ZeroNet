@@ -166,9 +166,9 @@ packaging/linux/build.sh target/release
 |---|---|
 | `meshnet join 密钥 [--name 名称]` | 加入空间。最多等 20 秒，然后说明结果，需要批准时显示指纹。**正在使用的空间会保留，直到新空间放行** |
 | `meshnet spaces` | 这台设备记住的空间，哪个在用，哪个还在等 |
-| `meshnet use 空间` | 换回列表里的一个，写名称或 ID |
+| `meshnet use 空间` | 换回列表里的一个，写名称、ID 或服务器地址。写正在用的那个，就是取消正在加入的 |
 | `meshnet leave [空间]` | 忘掉正在用的或指定的空间。密钥对保留。管理员那边仍看得到这台设备，需要他自己移除 |
-| `meshnet pause`、`meshnet resume` | 暂停和恢复。暂停在电脑重启后自动结束 |
+| `meshnet pause`、`meshnet resume` | 暂停和恢复。重启电脑会结束暂停。Windows 上“关机”再开机可能不会，要用“重启” |
 | `meshnet status`、`meshnet peers`、`meshnet diagnose` | 现状、其他设备、问题和处理办法 |
 
 退出码：0 正常，1 有问题或被拒绝，2 用法错误，3 没有运行，4 在运行但没有连接，例如在等批准。
@@ -187,7 +187,7 @@ Windows 上服务在连接期间会加一条防火墙规则 `MeshNet network`，
 
 ### 2.5 从旧版本升级
 
-直接运行新的安装包，**不需要密钥**。它读出旧版本的加入行和名称，设备密钥不变，所以仍是同一台设备，地址和权限都保留。新服务能回答之后才删除旧版本；中途失败会恢复旧版本并重新启动。Linux 上：
+直接运行新的安装包，**不需要密钥**。它读出旧版本的加入行和名称，设备密钥不变，所以仍是同一台设备，地址和权限都保留。新服务能回答之后才删除旧版本；中途失败或按了 Ctrl-C 会恢复旧版本并重新启动。如果中途断电，再运行一次安装脚本，它会先恢复再继续。Linux 上：
 
 ```sh
 sudo ./meshnet/install.sh
@@ -281,10 +281,12 @@ sudo ./meshnet-agent connect node '密钥或加入行' linux
 | `not allowed. Use sudo` | Linux 上只有 root 能改变状态 |
 | `this is not a whole space key` | 密钥没有复制完整，或被改过。让管理员重新复制 |
 | `in no space` | 还没有加入，执行 `meshnet join 密钥` |
+| `the control server has not answered yet` | 控制端没有回应，多半是关机、网络不通或防火墙拦截。会一直重试 |
+| `spaces.json is damaged` | 空间列表损坏。修复或恢复这个文件；删掉它就从空列表开始，要重新加入 |
 | `is pending`、`waiting for the admin` | 等管理员批准，不用重跑。`meshnet status` 显示指纹 |
 | `cannot sign in yet, trying again` | 还连不上控制端，会一直重试。检查网络、域名和 nginx |
 | `HTTP 401 Unauthorized (signature)` | 控制端不认识这个空间：空间已被删除，或密钥不对 |
-| `virtual network conflicts with` | 这台电脑的另一个网络用了同样的地址。离开那个网络，服务会自己继续 |
+| `another network is in the way` | 这台电脑的另一个网络用了同样的地址。离开那个网络，服务会自己继续 |
 | `paused` | 有人暂停了，执行 `meshnet resume` |
 | `no valid answer from the control server` | 控制端暂时不可用。**现有连接继续**，直到租约结束 |
 | `the lease ended. Nothing passes` | 失联超过租约，通信已停。网卡保留，控制端恢复后自动继续 |
@@ -307,7 +309,7 @@ sudo ./meshnet-agent connect node '密钥或加入行' linux
 
 | 系统 | 卸载 | 连同密钥和空间一起删除 |
 |---|---|---|
-| Linux，在解开的安装包旁边 | `sudo ./meshnet/install.sh --uninstall` | `sudo ./meshnet/install.sh --uninstall --forget` |
+| Linux，在解开的安装包旁边 | `sudo ./meshnet/install.sh --uninstall` | `sudo ./meshnet/install.sh --uninstall --forget`，卸载之后也能执行 |
 | Windows | “设置”里的“应用” | 卸载时会询问 |
 | macOS | `sudo '/Library/Application Support/MeshNet/uninstall.sh'` | 末尾加 `--forget` |
 
