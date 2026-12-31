@@ -17,6 +17,6 @@ Each takes about a minute. They can run at the same time.
 - `admin-page.mjs` goes from a new space to three devices that ping each other: two enter with the key, one is approved. Then it removes one, replaces the key, and in the end deletes the space. It ends with `everything went as expected`. With a folder as another argument it leaves screenshots there.
 - `admin-page-mistakes.mjs` tries again what an independent test found, such as a double click. It prints six lines that begin with `ok`.
 - `admin-page-token.mjs` tries to get the admin token out of an open page, in five ways, and prints `ok` or `STOLEN` for each.
-- `admin-page-domain.mjs` puts a proxy with TLS in front of the page, as Cloudflare and nginx are on a real server. It stays signed in, meets a proxy that answers in place of the server, and looks for secrets in all that went through. Nine lines begin with `ok`.
+- `admin-page-domain.mjs` puts a proxy with TLS in front of the page, as Cloudflare and nginx are on a real server. It stays signed in, meets a proxy that answers in place of the server, and looks for secrets in all that went through. Eleven lines begin with `ok`.
 
 `enter.mjs` enters a space with its key as the [contract](../../contracts/device-sync/README.md) describes it, without our own program.

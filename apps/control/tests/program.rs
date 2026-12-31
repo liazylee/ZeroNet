@@ -3,13 +3,15 @@
 mod common;
 #[path = "common/page.rs"]
 mod page;
+#[path = "common/running.rs"]
+mod running;
 
 use std::{
     collections::HashSet,
     fs::{self, File},
     io::{BufRead, BufReader, Read, Write},
     path::Path,
-    process::{Child, Command, Output, Stdio},
+    process::{Child, Output, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU16, Ordering::Relaxed},
@@ -27,14 +29,9 @@ use meshnet_control_domain::{ClientTls, Destination, DeviceId, Identity, Join, R
 use meshnet_storage::Settings;
 use meshnet_tls::{CERTIFICATE_FILE, Certificate, KEY_FILE};
 use page::ask_page;
+use running::{program, refusal};
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
-
-fn program(arguments: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_meshnet-control"));
-    command.args(arguments);
-    command
-}
 
 fn output(arguments: &[&str]) -> Output {
     program(arguments).output().unwrap()
@@ -42,26 +39,6 @@ fn output(arguments: &[&str]) -> Output {
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
-}
-
-/// What the program says when it refuses to do something. If it does not refuse, a server
-/// would run for ever, so the time is limited.
-fn refusal(arguments: &[&str]) -> String {
-    let mut child = program(arguments)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    for _ in 0..200 {
-        if let Some(status) = child.try_wait().unwrap() {
-            assert!(!status.success(), "{arguments:?} should be refused");
-            return text(&child.wait_with_output().unwrap().stderr);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let _ = child.kill();
-    let _ = child.wait();
-    panic!("{arguments:?} should be refused, but it runs");
 }
 
 /// Makes a network that listens on any free port. Returns the admin token.
@@ -617,7 +594,9 @@ async fn a_reader_that_stops_holds_nobody_up() {
     #[cfg(unix)]
     {
         let id = server.child.id().to_string();
-        let asked = Command::new("kill").args(["-TERM", &id]).status();
+        let asked = std::process::Command::new("kill")
+            .args(["-TERM", &id])
+            .status();
         assert!(asked.unwrap().success());
         let end = Instant::now() + Duration::from_secs(20);
         while server.child.try_wait().unwrap().is_none() {

@@ -37,6 +37,10 @@ const WORDS = {
   new_network: ["New space", "新建空间"],
   name: ["Name", "名称"],
   name_help: ["Lowercase letters, digits and hyphens", "小写字母、数字和连字符"],
+  name_wrong: [
+    "\u201c{0}\u201d cannot be used. Only a-z, 0-9 and hyphens in between are allowed, for example my-home.",
+    "\u201c{0}\u201d不能用。只能用小写字母 a-z、数字 0-9 和中间的连字符 -，例如 my-home。",
+  ],
   who_enters: ["Who may enter", "谁可以加入"],
   suggested: [" (suggested)", "（推荐）"],
   by_key: ["Whoever has the key", "有密钥就能加入"],
@@ -99,6 +103,15 @@ const WORDS = {
     "Compare each fingerprint with the one that the device itself shows. If they differ, do not approve.",
     "逐台核对指纹，要和那台设备自己显示的完全一致。不一致就不要批准。",
   ],
+  waiting_key: [
+    "In this space, whoever has the key is in at once. These have shown no valid key, or 20 others came with it within the hour. The log says which.",
+    "这个空间有密钥就能直接加入。还在等待的设备，要么没有出示有效的密钥，要么是一小时内已有 20 台凭密钥加入。日志里有具体原因。",
+  ],
+  reject_all: ["Reject all", "全部拒绝"],
+  reject_all_ask: [
+    "Reject all {0} devices that wait? You can still let one in later, under \u201cRejected and removed\u201d.",
+    "拒绝全部 {0} 台等待的设备？以后仍可在“已拒绝和已移除”里批准其中的设备。",
+  ],
   approve: ["Same fingerprint, approve", "指纹一致，批准"],
   reject: ["Reject", "拒绝"],
   with_ping: ["Also allow ping between it and all members", "同时允许它与所有成员互相 ping"],
@@ -111,6 +124,7 @@ const WORDS = {
 
   add_device: ["Add a device", "添加设备"],
   space_key: ["The key of this space", "空间密钥"],
+  key_loading: ["Asking for the key.", "正在读取密钥。"],
   key_opens: [
     "Whoever has it is in. Treat it like a password: send it only on a way you trust.",
     "有它就能加入。请像密码一样保管，只通过可信渠道发送。",
@@ -210,6 +224,27 @@ const WORDS = {
   ],
 };
 
+// What the server refuses, by its word for programs. In English it says it itself.
+const REFUSALS = {
+  bad_name: "这个名称不能用。只能用小写字母 a-z、数字 0-9 和中间的连字符 -，最多 63 个字符。",
+  bad_prefix: "这个网段不能用。请填一个私有网段，例如 10.77.0.0/24，里面不能有中继或 STUN 服务器的地址。",
+  name_taken: "这个名称已经在用。请换一个，或者先给另一个改名。",
+  too_many_networks: "空间数量已到上限，一台服务器最多 32 个。",
+  has_members: "这个空间里还有设备，请先移除它们。",
+  first_network: "第一个空间不能删除，管理员信息在里面。",
+  no_such_network: "没有这个空间，可能刚被删除。",
+  unknown_device: "没有这台设备。",
+  unknown_rule: "没有这条规则，可能刚被删除。",
+  wrong_fingerprint: "指纹和这台设备的不一致，没有批准。",
+  wrong_state: "这台设备的状态已经变了，请看页面上的最新情况。",
+  tunnel_key_taken: "另一台成员设备正在使用相同的隧道密钥，不能批准。",
+  no_address: "这个空间没有空闲的虚拟地址了。移除的设备的地址要等租约结束才能再用。",
+  no_tls: "设备访问这台服务器时没有 TLS，所以没有密钥。",
+  no_join: "控制端不知道设备该用哪个地址，所以没有密钥。请在 control.toml 里设置 join。",
+  too_many_requests: "请求太多，请等一分钟再试。",
+  internal: "服务器出了问题，详情在它的日志里。",
+};
+
 const LANGUAGES = ["en", "zh"];
 let language = LANGUAGES.indexOf(localStorage.getItem("language"));
 use(language >= 0 ? language : navigator.language.startsWith("zh") ? 1 : 0);
@@ -221,6 +256,11 @@ function use(choice) {
 
 export function say(word, ...parts) {
   return WORDS[word][language].replace(/\{(\d)\}/g, (_, n) => parts[n]);
+}
+
+/// Unknown ones stay as the server says them.
+export function refusal(error, message) {
+  return (LANGUAGES[language] === "zh" && REFUSALS[error]) || message;
 }
 
 export function changeLanguage() {

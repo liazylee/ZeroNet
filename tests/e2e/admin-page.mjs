@@ -63,6 +63,8 @@ relay = { address = "127.0.0.1:18080", name = "r", ${tls} }
   const shot = (name) => shots && page.screenshot({ path: path.join(shots, `${name}.png`), fullPage: true });
 
   await page.goto("http://localhost:18071/");
+  await page.waitForSelector("input[type=password]");
+  assert.equal(await page.locator("input[type=checkbox]").count(), 0, "staying signed in is not offered at localhost");
   await page.fill("input[type=password]", "meshnet-admin-wrong");
   await page.click("button[type=submit]");
   await page.waitForSelector("text=令牌没有发出");
@@ -70,15 +72,26 @@ relay = { address = "127.0.0.1:18080", name = "r", ${tls} }
   await page.fill("input[type=password]", token);
   await page.click("button[type=submit]");
   await page.waitForSelector("h1:has-text('home')");
-  assert.equal(await page.locator("text=保持登录").count(), 0, "not offered at localhost");
   await page.click("text=新建空间");
-  await page.fill("form input >> nth=0", "home");
+  // What everybody tries first. The page explains it beside the field, before anything is sent.
+  await page.fill("form input >> nth=0", "我的家");
+  const hint = page.locator("form label small.bad");
+  assert.match(await hint.textContent(), /我的家.*不能用.*a-z.*0-9.*-/);
   await page.click("button:has-text('创建')");
-  await page.waitForSelector("#message:has-text('already')");
+  assert.ok((await hint.isVisible()) && (await page.isHidden("#message")));
+  await shot("2-wrong-name");
+  // The server's own refusals are in Chinese too.
+  await page.fill("form input >> nth=0", "home");
+  assert.equal(await hint.count(), 0);
+  await page.click("button:has-text('创建')");
+  await page.waitForSelector("#message:has-text('这个名称已经在用')");
   await page.fill("form input >> nth=0", "lab");
   // What a beginner should have is chosen already, and what nobody needs is out of the way.
   assert.deepEqual(await page.locator("input:checked").evaluateAll((all) => all.map((e) => e.value)), ["key", "ping"]);
   await page.click("summary:has-text('高级')");
+  await page.fill("details input", "8.8.8.0/24");
+  await page.click("button:has-text('创建')");
+  await page.waitForSelector("#message:has-text('这个网段不能用')");
   await page.fill("details input", "10.99.7.0/24");
   await shot("2-new-space");
   await page.click("button:has-text('创建')");
@@ -116,6 +129,7 @@ relay = { address = "127.0.0.1:18080", name = "r", ${tls} }
   const card = page.locator(".device", { hasText: "phone" });
   assert.equal(await card.locator(".fingerprint").textContent(), third.log.match(/fingerprint: (\S+)/)[1]);
   assert.equal(await card.locator("input").count(), 0, "all may ping anyway, so nobody is asked");
+  await page.waitForSelector(".waiting:has-text('没有出示有效的密钥')"); // or one would wonder why it waits
   await tap(card.locator("button", { hasText: "批准" }));
   await until("it pings", () => third.log.includes("ping reply from"), 40);
   assert.deepEqual((await api("rules")).rules, [], "that is a setting, and no rule");

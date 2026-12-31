@@ -58,6 +58,17 @@ impl JoinSecret {
         &self.0
     }
 
+    /// Another one for each secret, so that somebody can see that it was replaced. It says nothing
+    /// about the secret itself: nobody can try 2^128 of them.
+    pub fn id(&self) -> String {
+        let id = Hmac::<Sha256>::new_from_slice(&self.0)
+            .expect("HMAC accepts any key length")
+            .chain_update("MeshNet space key id v1")
+            .finalize()
+            .into_bytes();
+        id[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+
     /// Shows the server that this device has the secret, without saying it. A proxy that reads
     /// along cannot use the code for another device.
     pub fn admission(&self, server: PeerId, path_id: PeerId, tunnel_key: PublicKey) -> Admission {
@@ -327,6 +338,16 @@ mod tests {
             secret,
         };
         assert_eq!(key.to_string(), line);
+    }
+
+    #[test]
+    fn the_id_changes_with_the_secret_and_does_not_contain_it() {
+        let [a, b] = [(); 2].map(|()| JoinSecret::generate());
+        assert_eq!(a.id(), JoinSecret::from_bytes(*a.expose()).id());
+        assert_ne!(a.id(), b.id());
+        assert_eq!(a.id().len(), 16);
+        let digits: String = a.expose().iter().map(|b| format!("{b:02x}")).collect();
+        assert!(!digits.contains(&a.id()));
     }
 
     #[test]
