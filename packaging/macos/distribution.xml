@@ -9,8 +9,13 @@
         <allowed-os-versions><os-version min="13.0"/></allowed-os-versions>
     </volume-check>
     <choices-outline><line choice="meshnet"/></choices-outline>
-    <choice id="meshnet" title="MeshNet"><pkg-ref id="net.meshnet.pkg"/></choice>
+    <!-- In this order: the script of the second one opens the app. -->
+    <choice id="meshnet" title="MeshNet">
+        <pkg-ref id="net.meshnet.app.pkg"/>
+        <pkg-ref id="net.meshnet.pkg"/>
+    </choice>
+    <pkg-ref id="net.meshnet.app.pkg" version="VERSION">MeshNet-app.pkg</pkg-ref>
     <pkg-ref id="net.meshnet.pkg" version="VERSION">MeshNet-programs.pkg</pkg-ref>
     <!-- An open window would go on with the old program. The Installer asks to close it. -->
-    <pkg-ref id="net.meshnet.pkg"><must-close><app id="net.meshnet.app"/></must-close></pkg-ref>
+    <pkg-ref id="net.meshnet.app.pkg"><must-close><app id="net.meshnet.app"/></must-close></pkg-ref>
 </installer-gui-script>

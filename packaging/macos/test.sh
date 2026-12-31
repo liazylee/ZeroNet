@@ -211,7 +211,7 @@ for option in '' --forget; do
     : >"$fake/steps"
     # shellcheck disable=SC2086 # no option is no word
     sh "$data/uninstall.sh" $option >"$fake/said" 2>&1
-    is "the way" "$(steps)" "bootout forget net.meshnet.pkg "
+    is "the way" "$(steps)" "bootout forget net.meshnet.pkg forget net.meshnet.app.pkg "
     left='node node/tunnel.key spaces.json '
     [ -z "$option" ] || left=''
     is "what stays" "$(cd "$data" 2>/dev/null && find . -mindepth 1 | sed 's#^\./##' | sort | tr '\n' ' ')" "$left"

@@ -58,7 +58,7 @@ fn main() {
         commands: fake::place(),
         start: fake::start,
     };
-    let data = std::env::temp_dir().join(format!("meshnet-app-test-{}", std::process::id()));
+    let data = concat!(env!("CARGO_TARGET_TMPDIR"), "/window").into();
     let window = Window::open(&event_loop, window, service, data).unwrap();
     #[cfg(windows)]
     if std::env::var_os("MESHNET_DARK").is_some() {

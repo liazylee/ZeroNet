@@ -23,9 +23,21 @@ pub fn all(page: &Page) {
     // The first language is the one of whoever runs this.
     page.shows(&["MeshNet"]);
     page.believe_it_is_seen(true);
-    if page.evaluate("document.documentElement.lang") != "en" {
-        page.press("English");
+    let language = || page.evaluate("document.documentElement.lang");
+    while page.evaluate("document.getElementById('language')?.textContent || null") == Value::Null {
+        sleep(Duration::from_millis(50));
     }
+    println!(
+        "the language of this system is {}",
+        page.evaluate("navigator.language")
+    );
+    if language() != "zh" {
+        page.press("中文");
+    }
+    page.reload();
+    // It remembers what somebody has chosen.
+    page.shows(&["正在启动 MeshNet"]);
+    page.press("English");
     type Part = fn(&Test);
     let parts: [(&str, Part); 9] = [
         ("without a service", without_a_service),
@@ -100,6 +112,8 @@ fn some_devices() -> Vec<Value> {
 /// The first start of all: nothing is there, and the window tries to change that by itself.
 fn without_a_service(test: &Test) {
     let Test { page, fake } = test;
+    STARTS.store(0, Relaxed);
+    page.reload();
     test.both("01-starting", &["Starting MeshNet"], &["正在启动 MeshNet"]);
     assert_eq!(
         STARTS.load(Relaxed),

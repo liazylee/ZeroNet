@@ -27,7 +27,9 @@ rm -f '/Library/Application Support/MeshNet/meshnet' \
     '/Library/Application Support/MeshNet/meshnet-agent.old' \
     '/Library/Application Support/MeshNet/common.sh' \
     '/Library/Application Support/MeshNet/uninstall.sh'
-pkgutil --forget net.meshnet.pkg >/dev/null 2>&1 || true
+for part in net.meshnet.pkg net.meshnet.app.pkg; do
+    pkgutil --forget "$part" >/dev/null 2>&1 || true
+done
 if [ -n "$forget" ]; then
     rm -rf '/Library/Application Support/MeshNet/node'
     rm -f '/Library/Application Support/MeshNet/spaces.json'
