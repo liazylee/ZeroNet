@@ -225,7 +225,7 @@ The runs in Chrome are [four scripts](../../tests/e2e/README.md) with the real p
 - **The page does not know whether two devices reach each other**, or how. "Online" means that the device asks the server. For the rest, ask on the device: `meshnet peers`.
 - **Networks behind [gateways](07-subnet-gateway.md)** are shown in rules, but cannot be published here.
 - **An old backup is not noticed.** The page has a warning for it, but it appears only for devices that name the version they have, and our agent does not. The agents themselves notice, refuse the old state, and say so in their logs.
-- **Refusals are in English**, also on the Chinese page.
+- **Rare refusals are in English**, also on the Chinese page. Those that people meet, such as a name that is taken, are translated.
 - **At most 32 spaces**, because a stranger's request is compared with each of them.
 
 **Unproven:**
