@@ -186,7 +186,7 @@ A snapshot stored on the device can be checked again with `SignedSnapshot::open_
 | Status | `error` | What to do |
 |---|---|---|
 | 400 | `bad_request` | A mistake in the program |
-| 401 | `signature` | Wrong server key, or a proxy changes the path |
+| 401 | `signature` | Wrong server key, or a proxy changes the path, or the admin has deleted this space |
 | 401 | `clock` | Sign again with `server_time` |
 | 401 | `repeated` | Every request needs a new nonce |
 | 404 | `no_such_page` | A mistake in the program, or a proxy changes the path |

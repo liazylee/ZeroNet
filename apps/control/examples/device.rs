@@ -7,7 +7,7 @@
 //! device <folder> header <join>            one signed request, for use with curl
 //! ```
 //!
-//! `<join>` is the line that the server prints.
+//! `<join>` is the key of a space, or the line that the server prints.
 //! The last accepted snapshot is kept in the folder, with its signature beside it.
 
 #[path = "../tests/common/client.rs"]
@@ -22,7 +22,7 @@ use std::{
 };
 
 use client::{Device, Error, News};
-use meshnet_control_domain::{Destination, Fingerprint, Identity, PeerId, Snapshot};
+use meshnet_control_domain::{Destination, Fingerprint, Identity, PeerId, Snapshot, SpaceKey};
 use meshnet_engine::PrivateKey;
 use tokio::time::sleep;
 
@@ -55,7 +55,10 @@ async fn run() -> Result<(), Error> {
             Ok(())
         }
         ["register", join, name] => {
-            let answer = device(folder, join)?.register(name).await?;
+            let key: SpaceKey = join.parse()?;
+            let answer = device(folder, join)?
+                .register_with(name, key.secret)
+                .await?;
             println!("{} is {}", answer.device, answer.state);
             Ok(())
         }
@@ -139,8 +142,9 @@ fn describe(snapshot: &Snapshot) -> String {
 
 fn device(folder: &Path, join: &str) -> Result<Device, Error> {
     let (path, tunnel) = keys(folder)?;
+    let key: SpaceKey = join.parse()?;
     Ok(Device {
-        server: join.parse()?,
+        server: key.join,
         path,
         tunnel_key: tunnel.public_key(),
         clock_difference: 0,

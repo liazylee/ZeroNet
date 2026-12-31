@@ -504,12 +504,12 @@ async fn networks_on_one_server_know_nothing_of_each_other() {
     for (body, status, error) in [
         (new("lab", "10.78.0.0/24"), 409, "name_taken"),
         (new("home", "10.78.0.0/24"), 409, "name_taken"),
-        (new("Lab 2", "10.78.0.0/24"), 400, "bad_request"),
-        (new("../lab2", "10.78.0.0/24"), 400, "bad_request"),
-        (new("lab2", "10.78.0.1/24"), 400, "bad_request"),
-        (new("lab2", "10.78.0.0/32"), 400, "bad_request"),
+        (new("Lab 2", "10.78.0.0/24"), 400, "bad_name"),
+        (new("../lab2", "10.78.0.0/24"), 400, "bad_name"),
+        (new("lab2", "10.78.0.1/24"), 400, "bad_prefix"),
+        (new("lab2", "10.78.0.0/32"), 400, "bad_prefix"),
         // Agents refuse public addresses.
-        (new("lab2", "11.0.0.0/24"), 400, "bad_request"),
+        (new("lab2", "11.0.0.0/24"), 400, "bad_prefix"),
     ] {
         let (is, answer) = add(body.clone()).await;
         assert_eq!((is, &answer["error"]), (status, &json!(error)), "{body}");

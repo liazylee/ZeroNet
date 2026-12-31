@@ -1,7 +1,7 @@
 //! Accepts connections, and ends those that only cost us something. Anybody who can reach
 //! the server can open one, long before we know who it is.
 
-use std::{sync::Arc, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 use axum::Router;
 use hyper::server::conn::http1;
@@ -9,7 +9,7 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
-use meshnet_tls::Acceptor;
+use meshnet_tls::{Acceptor, Stream};
 use tokio::{
     net::{TcpListener, TcpStream},
     sync::Semaphore,
@@ -52,17 +52,54 @@ impl Limits {
     }
 }
 
+/// Where clients come from.
+pub enum Listener {
+    /// The network, or this computer's own. With TLS, or without.
+    Tcp(TcpListener, Acceptor),
+    /// A file on this computer. See [`socket`](crate::socket).
+    #[cfg(unix)]
+    Socket(tokio::net::UnixListener),
+}
+
+/// Somebody who has just connected, and has not said anything yet.
+enum Client {
+    Tcp(TcpStream, Acceptor),
+    #[cfg(unix)]
+    Socket(tokio::net::UnixStream),
+}
+
+impl Listener {
+    async fn accept(&self) -> io::Result<Client> {
+        Ok(match self {
+            Self::Tcp(listener, acceptor) => {
+                Client::Tcp(listener.accept().await?.0, acceptor.clone())
+            }
+            #[cfg(unix)]
+            Self::Socket(listener) => Client::Socket(listener.accept().await?.0),
+        })
+    }
+}
+
+impl Client {
+    /// Waits for the client's half of the TLS handshake, for ever if need be.
+    async fn stream(self) -> io::Result<Stream> {
+        match self {
+            Self::Tcp(tcp, acceptor) => {
+                let _ = tcp.set_nodelay(true);
+                acceptor.accept(tcp).await
+            }
+            #[cfg(unix)]
+            Self::Socket(stream) => Ok(Box::new(stream)),
+        }
+    }
+}
+
 /// Never ends.
-pub(crate) async fn serve(
-    listener: TcpListener,
-    acceptor: Acceptor,
-    router: Router,
-    limits: Limits,
-) -> ! {
+pub(crate) async fn serve(listener: Listener, router: Router, limits: Limits) -> ! {
     let places = Arc::new(Semaphore::new(limits.connections));
     loop {
-        let tcp = match listener.accept().await {
-            Ok((tcp, _)) => tcp,
+        let client = match listener.accept().await {
+            Ok(client) => client,
             // For example, too many open files: wait for some to close.
             Err(_) => {
                 sleep(Duration::from_millis(50)).await;
@@ -73,7 +110,7 @@ pub(crate) async fn serve(
         let Ok(place) = Arc::clone(&places).try_acquire_owned() else {
             continue;
         };
-        let answer = answer(tcp, acceptor.clone(), router.clone(), limits.patience);
+        let answer = answer(client, router.clone(), limits.patience);
         tokio::spawn(async move {
             let _place = place;
             let _ = timeout(limits.longest_connection(), answer).await;
@@ -82,9 +119,8 @@ pub(crate) async fn serve(
 }
 
 /// One request, one answer. Whatever goes wrong here is the client's own problem.
-async fn answer(tcp: TcpStream, acceptor: Acceptor, router: Router, patience: Duration) {
-    let _ = tcp.set_nodelay(true);
-    let Ok(Ok(stream)) = timeout(patience, acceptor.accept(tcp)).await else {
+async fn answer(client: Client, router: Router, patience: Duration) {
+    let Ok(Ok(stream)) = timeout(patience, client.stream()).await else {
         return;
     };
     let _ = http1::Builder::new()
@@ -125,7 +161,8 @@ mod tests {
                     "news"
                 }),
             );
-        tokio::spawn(serve(listener, Acceptor::plain(), router, LIMITS));
+        let listener = Listener::Tcp(listener, Acceptor::plain());
+        tokio::spawn(serve(listener, router, LIMITS));
         address
     }
 

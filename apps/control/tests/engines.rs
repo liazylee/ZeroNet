@@ -267,3 +267,47 @@ async fn every_way_to_protect_the_relay_reaches_the_agent_unchanged() {
         assert_eq!(config(&snapshot), own_file.parse().unwrap(), "{tls}");
     }
 }
+
+/// The admin once made rules by hand, and now also says what all members may do. An agent
+/// refuses a snapshot in which a rule is there twice, and installed ones cannot be changed from
+/// here. `config` reads it as they do.
+#[tokio::test]
+async fn an_agent_accepts_what_is_allowed_in_two_ways() {
+    let settings = settings(&relay(&format!("[\"{PIN}\"]")));
+    let server = TestServer::start_with("two-ways", "10.77.0.0/24", &settings);
+    let mut devices = [
+        server.join("laptop").await,
+        server.join("desk").await,
+        server.join("phone").await,
+    ];
+    for (source, destination, service) in [
+        (0, 1, "ping"),
+        (1, 0, "ping"),
+        (1, 0, "tcp"),
+        (0, 1, "tcp/443"),
+        (2, 0, "udp"),
+    ] {
+        let (source, destination) = (&devices[source], &devices[destination]);
+        server.allow(source, destination, service).await;
+    }
+    let target = "/v1/admin/networks/home";
+    for (members_may, rules, may_ssh) in [
+        // Of the three devices, the first has five rules by hand, and four or twelve by default.
+        (serde_json::json!(["ping"]), 4 + 3, false),
+        (serde_json::json!(["ping", "tcp", "udp"]), 12 + 1, true),
+        (serde_json::json!([]), 5, false),
+    ] {
+        let body = serde_json::json!({"members_may": members_may});
+        assert_eq!(server.admin("PATCH", target, body).await.0, 200);
+        for device in &mut devices {
+            // It would panic if the agent refused it.
+            config(&device.snapshot().await);
+        }
+        let first = devices[0].snapshot().await;
+        assert_eq!(config(&first).rules().len(), rules, "{members_may}");
+        let mut a = Node::new(&mut devices[0]).await;
+        let mut b = Node::new(&mut devices[1]).await;
+        let ssh = tcp(&a, &b, 22);
+        assert_eq!(send(&mut a, &mut b, &ssh).is_ok(), may_ssh, "{members_may}");
+    }
+}

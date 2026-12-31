@@ -1,6 +1,6 @@
 # The admin's page in a real browser
 
-Three scripts that click through the [page](../../docs/features/11-admin-page.md) with the real server, relay and agents, on this computer only and without special rights. They are not a part of `cargo test`, because they need Node.js and Chrome.
+Four scripts that click through the [page](../../docs/features/11-admin-page.md) with the real server, relay and agents, on this computer only and without special rights. They are not a part of `cargo test`, because they need Node.js and Chrome.
 
 ```sh
 cargo build -p meshnet-agent -p meshnet-control -p meshnet-relay
@@ -9,10 +9,14 @@ cp tests/e2e/*.mjs target/e2e/
 node target/e2e/admin-page.mjs target/debug
 node target/e2e/admin-page-mistakes.mjs target/debug
 node target/e2e/admin-page-token.mjs target/debug
+node target/e2e/admin-page-domain.mjs target/debug
 ```
 
-Each takes less than a minute. They can run at the same time.
+Each takes about a minute. They can run at the same time.
 
-- `admin-page.mjs` goes from a new network to two devices that ping each other, and ends with `everything went as expected`. With a folder as another argument it leaves screenshots there.
-- `admin-page-mistakes.mjs` tries again what an independent test found, such as a double click. It prints five lines that begin with `ok`.
+- `admin-page.mjs` goes from a new space to three devices that ping each other: two enter with the key, one is approved. Then it removes one, replaces the key, and in the end deletes the space. It ends with `everything went as expected`. With a folder as another argument it leaves screenshots there.
+- `admin-page-mistakes.mjs` tries again what an independent test found, such as a double click. It prints six lines that begin with `ok`.
 - `admin-page-token.mjs` tries to get the admin token out of an open page, in five ways, and prints `ok` or `STOLEN` for each.
+- `admin-page-domain.mjs` puts a proxy with TLS in front of the page, as Cloudflare and nginx are on a real server. It stays signed in, meets a proxy that answers in place of the server, and looks for secrets in all that went through. Eleven lines begin with `ok`.
+
+`enter.mjs` enters a space with its key as the [contract](../../contracts/device-sync/README.md) describes it, without our own program.

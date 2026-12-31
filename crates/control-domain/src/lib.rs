@@ -23,7 +23,7 @@ pub use snapshot::{Generation, Position, SignedSnapshot, Snapshot, SnapshotError
 pub use space::{Admission, InvalidSpaceKey, JoinSecret, SpaceKey};
 
 pub use meshnet_connectivity::{ClientTls, Identity, PeerId};
-pub use meshnet_policy::{Destination, DeviceId, Prefix, Service};
+pub use meshnet_policy::{Destination, DeviceId, Ports, Prefix, Service};
 pub use meshnet_tunnel::PublicKey;
 
 use serde::{Deserialize, Serialize};

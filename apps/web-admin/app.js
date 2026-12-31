@@ -1,23 +1,30 @@
 // The admin's page. It keeps no state of its own: it asks the server every few seconds and
-// draws what has changed. The interface is contracts/admin-api/README.md.
+// draws what has changed. The interface is contracts/admin-api/README.md. What people read as
+// "space" is a "network" there.
 //
 // Everything that comes from the server goes into the page as text, never as HTML.
-import { changeLanguage, say } from "./words.js";
+import { changeLanguage, refusal, say } from "./words.js";
 
 const ASK_EVERY = 3000;
 // A managed agent asks every 5 seconds, others can take 25.
 const ONLINE_SECONDS = 30;
 // After a part of the page was drawn again, for the second half of a double click.
 const SETTLE = 1000;
+// How long to wait, in seconds, each time a proxy says that we ask too often.
+const WAITS = [1, 2, 4, 8, 10, 10];
 
 const main = document.getElementById("main");
 const trouble = document.getElementById("trouble");
 const message = document.getElementById("message");
 const leaveButton = document.getElementById("leave");
 
-// Made from the admin token, which is forgotten after that. It is only in the memory of this
-// page: what a tab stores can be read by whoever has this address the next time.
+// Made from the admin token, which is forgotten after that. See also `kept`.
 let key = null;
+// Whether the browser shall keep the key, for somebody who has just signed in, or `null`. It
+// counts once the server has shown that this is the right one.
+let toKeep = null;
+// Whether it does already.
+let isKept = false;
 // What the server's clock shows more than ours, in milliseconds.
 let clockDifference = 0;
 let refresh = async () => {};
@@ -26,12 +33,17 @@ let latest = 0;
 
 // ---------------------------------------------------------------- asking the server
 
+/// The server says no, in its own words.
 class Refused extends Error {}
-/// Whoever answered does not know the token that was typed here.
-class NotOurs extends Error {}
+/// Nobody answered, or somebody who does not know the token: a proxy while the server starts
+/// anew, or a program that has its address.
+class NoAnswer extends Error {}
+/// The server knows another token than the one that was typed here, or this is not the server.
+class WrongToken extends Error {}
 /// Somebody signed out, or in again, while this was on its way.
 class Outdated extends Error {}
 
+const sleep = (seconds) => new Promise((wake) => setTimeout(wake, seconds * 1000));
 const bytes = (text) => new TextEncoder().encode(text);
 const hex = (data) =>
   Array.from(new Uint8Array(data), (byte) => byte.toString(16).padStart(2, "0")).join("");
@@ -43,46 +55,127 @@ const makeKey = async (token) =>
   crypto.subtle.importKey("raw", await sha256(bytes(token)), { name: "HMAC", hash: "SHA-256" },
     false, ["sign", "verify"]);
 
-async function ask(method, page, body) {
+/// Whoever is patient waits when a proxy says that we ask too often, and asks again.
+async function ask(method, page, body, isPatient = true) {
   const used = key;
   try {
-    return await askWith(used, method, `/v1/admin/${page}`, body ? JSON.stringify(body) : "");
+    const text = body ? JSON.stringify(body) : "";
+    return await askWith(used, method, `/v1/admin/${page}`, text, isPatient ? WAITS : []);
   } finally {
     // In place of whatever came out of it.
     if (used !== key) throw new Outdated();
   }
 }
 
-/// There is no TLS here, and another program can have this address, now or in a moment. So
-/// the token is never sent. The request has a code that only somebody who knows the token can
-/// calculate, and so must the answer.
-async function askWith(key, method, target, body) {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+/// Somebody can be in between: a proxy, or another program that has this address, now or in a
+/// moment. So the token is never sent. The request has a code that only somebody who knows the
+/// token can calculate, and so must the answer.
+async function askWith(key, method, target, body, waits) {
+  let [attempts, waited] = [0, 0];
+  while (attempts < 3) {
     const time = Date.now() + clockDifference;
     const nonce = hex(crypto.getRandomValues(new Uint8Array(16)));
     const request = ["MeshNet admin request v1", time, nonce, method, target,
       hex(await sha256(bytes(body)))].join("\n");
     const code = hex(await crypto.subtle.sign("HMAC", key, bytes(request)));
-    const answer = await fetch(target, {
-      method,
-      headers: { authorization: `MeshNetPage ${time}.${nonce}.${code}` },
-      body: body || undefined,
-      cache: "no-store",
-      redirect: "error",
-    });
-    const data = await answer.arrayBuffer();
+    let answer, data;
+    try {
+      answer = await fetch(target, {
+        method,
+        headers: { authorization: `MeshNetPage ${time}.${nonce}.${code}` },
+        body: body || undefined,
+        cache: "no-store",
+        redirect: "error",
+      });
+      data = await answer.arrayBuffer();
+    } catch {
+      throw new NoAnswer();
+    }
     const said = ["MeshNet admin answer v1", nonce, answer.status, hex(await sha256(data))].join("\n");
     const proof = fromHex(answer.headers.get("meshnet-proof") ?? "");
-    if (!(await crypto.subtle.verify("HMAC", key, proof, bytes(said)))) throw new NotOurs();
+    if (!(await crypto.subtle.verify("HMAC", key, proof, bytes(said)))) {
+      if (answer.status === 401) throw new WrongToken();
+      if (answer.status !== 429 || waited === waits.length) throw new NoAnswer();
+      // The server has not seen this request, so nothing is done twice.
+      await sleep(waits[waited]);
+      waited += 1;
+      continue;
+    }
     if (answer.status === 204) return null;
     const document = JSON.parse(new TextDecoder().decode(data));
-    if (answer.ok) return document;
-    if (document.server_time === undefined) throw new Refused(document.message);
+    if (answer.ok) return document.hidden === undefined ? document : uncover(key, nonce, document);
+    if (document.server_time === undefined) {
+      throw Object.assign(new Refused(refusal(document.error, document.message)), { word: document.error });
+    }
     // Our clock is wrong, or the server has just started. Sign again with its time.
     clockDifference = document.server_time - Date.now();
+    attempts += 1;
   }
-  throw new Error("the server keeps refusing our time");
+  throw new NoAnswer();
 }
+
+/// The key of a space comes covered, because a proxy may read along. Only somebody who knows the
+/// token can make the stream that it was combined with.
+async function uncover(key, nonce, { hidden }) {
+  const text = fromHex(hidden);
+  for (let block = 0; block * 32 < text.length; block += 1) {
+    const about = bytes(["MeshNet hidden answer v1", nonce, block].join("\n"));
+    const stream = new Uint8Array(await crypto.subtle.sign("HMAC", key, about));
+    stream.forEach((byte, place) => (text[block * 32 + place] ^= byte));
+  }
+  return { key: new TextDecoder().decode(text) };
+}
+
+// ---------------------------------------------------------------- staying signed in
+
+/// The browser's own store. It keeps the key as one that no script can read out, only use, also
+/// not one that somebody else puts at this address one day. Without TLS, the next program with
+/// this port could use it, so there it is not even offered.
+const kept = {
+  isPossible:
+    isSecureContext && !/^(localhost|.+\.localhost|127\..+|\[::1\])$/.test(location.hostname),
+
+  async use(mode, work) {
+    const opening = indexedDB.open("meshnet", 1);
+    opening.onupgradeneeded = () => opening.result.createObjectStore("keys");
+    const done = (request) =>
+      new Promise((resolve, reject) => {
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+    const database = await done(opening);
+    try {
+      return await done(work(database.transaction("keys", mode).objectStore("keys")));
+    } finally {
+      database.close();
+    }
+  },
+  load: () => (kept.isPossible ? kept.use("readonly", (keys) => keys.get("admin")) : null),
+  save: (key) => kept.use("readwrite", (keys) => keys.put(key, "admin")),
+  /// Only for whoever signs out. That the server does not answer, or does not know the key, may
+  /// pass.
+  forget: async () => kept.isPossible && kept.use("readwrite", (keys) => keys.delete("admin")),
+};
+// Whoever signs out means all tabs.
+const tabs = new BroadcastChannel("meshnet");
+tabs.onmessage = () => {
+  isKept = false;
+  signIn();
+};
+
+async function signOut() {
+  isKept = false;
+  signIn();
+  tabs.postMessage("signed out");
+  try {
+    await kept.forget();
+  } catch {
+    message.textContent = say("not_forgotten");
+    message.hidden = false;
+  }
+}
+
+// ---------------------------------------------------------------- buttons
 
 /// Runs what a button does. The button waits for it, and a refusal is shown.
 async function act(button, work) {
@@ -92,7 +185,7 @@ async function act(button, work) {
     await work();
   } catch (error) {
     if (error instanceof Outdated) return;
-    if (error instanceof NotOurs) return signIn(say("token_wrong"));
+    if (error instanceof WrongToken) return signIn(say("token_wrong"));
     message.textContent = error instanceof Refused ? error.message : say("unclear");
     message.hidden = false;
   }
@@ -146,17 +239,83 @@ const form = (work, ...children) => {
   return element;
 };
 
-const table = (heads, rows) =>
-  h(
-    "div",
-    { className: "scroll" },
-    h(
-      "table",
-      {},
-      h("thead", {}, h("tr", {}, heads.map((head) => h("th", {}, head)))),
-      h("tbody", {}, rows.map((cells) => h("tr", {}, cells.map((cell) => h("td", {}, cell))))),
-    ),
+/// For a name. The browser would only say that it does not match the format, and in its own
+/// words. This says beside the field what is allowed, as soon as something else is there.
+function nameField(input) {
+  Object.assign(input, {
+    required: true, maxLength: 63, pattern: "[a-z0-9]([a-z0-9\\-]*[a-z0-9])?", autocapitalize: "off",
+  });
+  const help = h("small", {}, say("name_help"));
+  const explain = () => {
+    const isWrong = input.value !== "" && !input.validity.valid;
+    help.textContent = isWrong ? say("name_wrong", input.value) : say("name_help");
+    help.className = isWrong ? "bad" : "";
+  };
+  input.oninput = explain;
+  input.oninvalid = (event) => {
+    event.preventDefault();
+    explain();
+    help.className = "bad";
+    input.focus();
+  };
+  return h("label", {}, h("span", {}, say("name")), input, help);
+}
+
+/// On a phone each row becomes a block, so each cell knows what it is about.
+const table = (heads, rows) => {
+  const cell = (content, place) => {
+    const element = h("td", {}, h("div", {}, content));
+    element.dataset.head = heads[place];
+    return element;
+  };
+  return h(
+    "table",
+    {},
+    h("thead", {}, h("tr", {}, heads.map((head) => h("th", {}, head)))),
+    h("tbody", {}, rows.map((cells) => h("tr", {}, cells.map(cell)))),
   );
+};
+
+let choices = 0;
+/// One of a few, each with a sentence about what it means. The second part says which.
+function choice(title, options, chosen) {
+  const name = `choice-${(choices += 1)}`;
+  const inputs = options.map(({ value }) =>
+    h("input", { type: "radio", name, value, checked: value === chosen }),
+  );
+  const labels = options.map(({ text, help }, place) =>
+    h("label", { className: "choice" }, inputs[place], h("span", {}, text, h("small", {}, help))),
+  );
+  const element = h("fieldset", {}, h("legend", {}, title), labels);
+  return [element, () => inputs.find((input) => input.checked).value];
+}
+
+/// Asks before something that cannot be taken back. Gives `null`, or whether the box was ticked.
+function askFirst(text, action, option) {
+  const box = h("input", { type: "checkbox" });
+  const answer = (word, value, className) => {
+    const element = h("button", { type: "button", className }, word);
+    element.onclick = () => dialog.close(value);
+    return element;
+  };
+  const dialog = h(
+    "dialog",
+    {},
+    h("p", {}, text),
+    option ? h("label", { className: "check" }, box, h("span", {}, option)) : null,
+    h("div", { className: "buttons" }, answer(say("cancel"), "", "quiet"), answer(action, "yes", "")),
+  );
+  main.append(dialog);
+  dialog.showModal();
+  // The second half of a double click must not answer.
+  settle();
+  return new Promise((resolve) => {
+    dialog.onclose = () => {
+      dialog.remove();
+      resolve(dialog.returnValue === "yes" ? { ticked: box.checked } : null);
+    };
+  });
+}
 
 /// A part of the page that is drawn again only if its data is not the same as before, so
 /// that a button does not vanish under the mouse.
@@ -198,19 +357,26 @@ function signIn(problem) {
   leaveButton.hidden = true;
   message.hidden = true;
   trouble.textContent = "";
+  toKeep = null;
   const input = h("input", { type: "password", required: true, autocomplete: "off" });
+  const stay = h("input", { type: "checkbox", checked: isKept });
   const box = h(
     "form",
     { className: "card narrow" },
     h("h1", {}, say("token_title")),
     field(say("token_title"), input, say("token_help")),
-    problem && h("p", { className: "bad" }, problem),
+    problem ? h("p", { className: "bad" }, problem) : null,
+    kept.isPossible
+      ? h("label", { className: "check" }, stay,
+          h("span", {}, say("stay"), h("small", {}, say("stay_help"))))
+      : null,
     h("button", { type: "submit" }, say("sign_in")),
   );
   box.onsubmit = async (event) => {
     event.preventDefault();
     // Without the spaces that are often copied with it.
     key = await makeKey(input.value.trim());
+    toKeep = stay.checked;
     start();
   };
   main.replaceChildren(box);
@@ -238,20 +404,34 @@ function start() {
   refresh = async () => {
     const turn = ++latest;
     try {
-      const { networks, left_out } = await ask("GET", "networks");
+      // Soon it will ask again anyway.
+      const look = (page) => ask("GET", page, undefined, false);
+      const { networks, left_out } = await look("networks");
       const names = networks.map((network) => network.network);
       const current = chosen() === "+" || names.includes(chosen()) ? chosen() : names[0];
       let data;
       if (current !== "+") {
         const [{ devices }, { rules }] = await Promise.all([
-          ask("GET", `networks/${current}/devices`),
-          ask("GET", `networks/${current}/rules`),
+          look(`networks/${current}/devices`),
+          look(`networks/${current}/rules`),
         ]);
         const status = networks.find((network) => network.network === current);
-        data = { status, devices, rules };
+        data = { status, devices, rules, isFirst: status === networks[0] };
       }
       // Meanwhile somebody may have chosen another network, or signed out.
       if (turn !== latest) return;
+      if (toKeep !== null) {
+        const wanted = toKeep;
+        toKeep = null;
+        // Without the check mark, one from before must go. It could be of another token.
+        (wanted ? kept.save(key) : kept.forget()).then(
+          () => (isKept = wanted),
+          () => {
+            message.textContent = say(wanted ? "not_kept" : "not_forgotten");
+            message.hidden = false;
+          },
+        );
+      }
       trouble.textContent = left_out.length > 0 ? say("left_out", left_out.join(" ")) : "";
       drawTabs({ names, current });
       if (shown !== current) {
@@ -263,26 +443,60 @@ function start() {
       update(data);
     } catch (error) {
       if (turn !== latest || error instanceof Outdated) return;
-      if (error instanceof NotOurs) signIn(say("token_wrong"));
+      if (error instanceof WrongToken) signIn(say("token_wrong"));
       else trouble.textContent = say("offline");
     }
   };
   refresh();
 }
 
+// What members may do with each other, as the interface says it.
+const MEMBERS_MAY = { nothing: [], ping: ["ping"], everything: ["ping", "tcp", "udp"] };
+const membersMay = (status) =>
+  Object.keys(MEMBERS_MAY).find((may) => String(MEMBERS_MAY[may]) === String(status.members_may));
+
+const whoMayEnter = (chosen, isNew) =>
+  choice(
+    say("who_enters"),
+    [
+      { value: "key", text: say("by_key") + (isNew ? say("suggested") : ""), help: say("by_key_help") },
+      { value: "approval", text: say("by_approval"), help: say("by_approval_help") },
+    ],
+    chosen,
+  );
+
+const whatMembersMay = (chosen, isNew) =>
+  choice(
+    say("members_may"),
+    [
+      { value: "nothing", text: say("may_nothing"), help: say("may_nothing_help") },
+      { value: "ping", text: say("may_ping") + (isNew ? say("suggested") : ""), help: say("may_ping_help") },
+      { value: "everything", text: say("may_everything"), help: say("may_everything_help") },
+    ],
+    chosen,
+  );
+
 function newNetworkPage(networks) {
-  const name = h("input", {
-    required: true, maxLength: 63, pattern: "[a-z0-9]([a-z0-9\\-]*[a-z0-9])?",
-  });
-  const prefix = h("input", { required: true, value: freePrefix(networks) });
+  const name = h("input");
+  const [who, admission] = whoMayEnter("key", true);
+  const [what, may] = whatMembersMay("ping", true);
+  // Not `required`: the browser cannot point at a field that is folded away.
+  const prefix = h("input", { value: freePrefix(networks) });
   const element = form(
     async () => {
-      const made = await ask("POST", "networks", { name: name.value, prefix: prefix.value.trim() });
+      const made = await ask("POST", "networks", {
+        name: name.value,
+        prefix: prefix.value.trim(),
+        admission: admission(),
+        members_may: MEMBERS_MAY[may()],
+      });
       location.hash = made.network;
     },
     h("h1", {}, say("new_network")),
-    field(say("name"), name, say("name_help")),
-    field(say("prefix"), prefix, say("prefix_help")),
+    nameField(name),
+    who,
+    what,
+    h("details", {}, h("summary", {}, say("advanced")), field(say("prefix"), prefix, say("prefix_help"))),
     h("button", { type: "submit" }, say("create")),
   );
   element.className = "card narrow";
@@ -303,49 +517,59 @@ function networkPage(network) {
   const page = (rest) => `networks/${network}/${rest}`;
   const [title, drawTitle] = part(({ prefix, ahead }) => [
     h("h1", {}, network, " ", h("small", {}, prefix)),
-    ahead && h("p", { className: "bad" }, say("went_back")),
-  ].filter(Boolean));
-  const [waiting, drawWaiting] = part((devices) => waitingCard(page, devices));
-  const [former, drawFormer] = part((devices) => formerMembers(page, devices));
-  const [members, drawMembers] = part((devices) => membersTable(page, devices));
+    ahead ? h("p", { className: "bad" }, say("went_back")) : [],
+  ]);
+  const [adding, updateAdding, replaceKey] = addDeviceCard(page);
+  const [waiting, drawWaiting] = part((data) => waitingCard(page, data));
+  const [former, drawFormer] = part((data) => formerMembers(page, data));
+  const [members, drawMembers] = part((data) => membersTable(page, data, replaceKey));
   const [rules, drawRules] = part((data) => rulesTable(page, data));
-  const [adding, updateForm] = ruleForm(page);
-  const [joining, drawJoining] = part(addDevice);
+  const [ruleMaking, updateForm] = ruleForm(page);
+  const [settings, drawSettings] = part((data) => settingsForm(network, data, replaceKey));
   const element = h(
     "div",
     {},
     title,
     waiting,
-    h("section", { className: "card" }, h("h2", {}, say("devices")), members, joining, former),
+    adding,
+    h("section", { className: "card" }, h("h2", {}, say("devices")), members, former),
     h(
       "section",
       { className: "card" },
       h("h2", {}, say("rules")),
       h("p", { className: "help" }, say("rules_help")),
       rules,
-      adding,
+      ruleMaking,
     ),
+    h("details", { className: "card" }, h("summary", {}, say("settings")), settings),
     logCard(page),
   );
   return {
     element,
-    update({ status, devices, rules }) {
+    update({ status, devices, rules, isFirst }) {
       const approved = devices.filter((device) => device.state === "approved");
       const names = approved.map(({ id, name }) => ({ id, name }));
-      const inState = (...states) =>
-        devices
+      const may = membersMay(status);
+      const inState = (...states) => ({
+        devices: devices
           .filter((device) => states.includes(device.state))
-          .map(({ id, name, fingerprint, state }) => ({ id, name, fingerprint, state }));
+          .map(({ id, name, fingerprint, state }) => ({ id, name, fingerprint, state })),
+        askAboutPing: may === "nothing",
+      });
       drawTitle({ prefix: status.prefix, ahead: status.devices_ahead.length > 0 });
-      drawWaiting(inState("pending"));
+      updateAdding(status, approved.length === 0);
+      drawWaiting({ ...inState("pending"), keyLetsIn: status.admission === "key" });
       drawFormer(inState("rejected", "removed"));
       // The number of seconds changes all the time, what we say about it does not.
-      drawMembers(approved.map(({ id, name, address, fingerprint, seconds_since_asked }) => ({
-        id, name, address, fingerprint, contact: contact(seconds_since_asked),
-      })));
-      drawJoining({ line: status.join, open: approved.length === 0 });
-      drawRules({ rules, names });
+      drawMembers({
+        devices: approved.map(({ id, name, address, fingerprint, seconds_since_asked }) => ({
+          id, name, address, fingerprint, contact: contact(seconds_since_asked),
+        })),
+        keyLetsIn: status.admission === "key",
+      });
+      drawRules({ rules, names, may });
       updateForm(names);
+      drawSettings({ admission: status.admission, may, isFirst, isEmpty: approved.length === 0 });
     },
   };
 }
@@ -361,30 +585,43 @@ function contact(seconds) {
 // Survives that the card is drawn again, for example because one more device asks.
 const withoutPing = new Set();
 
-function waitingCard(page, devices) {
+function waitingCard(page, { devices, askAboutPing, keyLetsIn }) {
   if (devices.length === 0) return [];
+  const rejectAll = async () => {
+    if (!(await askFirst(say("reject_all_ask", devices.length), say("reject_all")))) return;
+    for (const { id } of devices) {
+      await ask("POST", page(`devices/${id}/reject`)).catch((error) => {
+        // One of them has come in by the key meanwhile, so it is no longer one of these.
+        if (error.word !== "wrong_state") throw error;
+      });
+    }
+  };
   return h(
     "section",
     { className: "card waiting" },
     h("h2", {}, say("waiting")),
+    // Otherwise somebody would wonder why the key did not let them in.
+    keyLetsIn ? h("p", {}, say("waiting_key")) : null,
     h("p", { className: "help" }, say("waiting_help")),
-    candidates(page, devices),
+    candidates(page, devices, askAboutPing),
+    devices.length > 1 ? button(say("reject_all"), rejectAll, "quiet") : null,
   );
 }
 
 /// The admin can change their mind.
-function formerMembers(page, devices) {
+function formerMembers(page, { devices, askAboutPing }) {
   if (devices.length === 0) return [];
   return h(
     "details",
     {},
     h("summary", {}, say("former")),
     h("p", { className: "help" }, say("former_help")),
-    candidates(page, devices),
+    candidates(page, devices, askAboutPing),
   );
 }
 
-function candidates(page, devices) {
+/// If the space lets members ping each other anyway, nobody needs to be asked, and no rule for it.
+function candidates(page, devices, askAboutPing) {
   const key = (device) => page(device.fingerprint);
   const card = (device) => {
     const box = h("input", { type: "checkbox", checked: !withoutPing.has(key(device)) });
@@ -392,7 +629,7 @@ function candidates(page, devices) {
     const approve = async () => {
       // The server compares it, so this is the device that was on the screen.
       await ask("POST", page(`devices/${device.id}/approve`), { fingerprint: device.fingerprint });
-      if (box.checked) {
+      if (askAboutPing && box.checked) {
         const others = (await ask("GET", page("devices?state=approved"))).devices;
         await allow(page, [device.id], others.map((other) => other.id), "ping", true);
       }
@@ -402,7 +639,7 @@ function candidates(page, devices) {
       { className: "device" },
       h("strong", {}, device.name),
       h("code", { className: "fingerprint" }, device.fingerprint),
-      h("label", { className: "check" }, box, say("with_ping")),
+      askAboutPing ? h("label", { className: "check" }, box, say("with_ping")) : null,
       h(
         "div",
         { className: "buttons" },
@@ -416,7 +653,7 @@ function candidates(page, devices) {
   return devices.map(card);
 }
 
-function membersTable(page, devices) {
+function membersTable(page, { devices, keyLetsIn }, replaceKey) {
   if (devices.length === 0) return h("p", {}, say("no_devices"));
   const rename = async (device) => {
     const name = prompt(say("rename_ask", device.name), device.name);
@@ -425,7 +662,13 @@ function membersTable(page, devices) {
     }
   };
   const remove = async (device) => {
-    if (confirm(say("remove_ask", device.name))) await ask("DELETE", page(`devices/${device.id}`));
+    // Whoever still has the key can come back as somebody new, so that belongs to the question.
+    const option = keyLetsIn ? say("also_replace") : null;
+    const answer = await askFirst(say("remove_ask", device.name), say("remove"), option);
+    if (!answer) return;
+    // The key first, or the device could use it in between.
+    if (answer.ticked) await replaceKey();
+    await ask("DELETE", page(`devices/${device.id}`));
   };
   const row = (device) => [
     h("strong", {}, device.name),
@@ -445,40 +688,158 @@ function membersTable(page, devices) {
   );
 }
 
-function addDevice({ line, open }) {
-  const systems = {
-    Windows: [`.\\install.ps1 -Join '${line}'`, `.\\meshnet-agent.exe connect node '${line}' my-windows`],
-    Linux: [`sudo ./install.sh '${line}'`, `sudo ./meshnet-agent connect node '${line}' my-linux`],
-    macOS: [`sudo ./install.sh '${line}'`, `sudo ./meshnet-agent connect node '${line}' my-mac`],
+/// What is on this server for people to download. It is there only if a proxy serves it.
+const FILES = { windows: "MeshNet-Setup.exe", macos: "MeshNet.pkg", linux: "meshnet-linux-x64.tar.gz" };
+let downloads;
+const findDownloads = () =>
+  (downloads ??= Promise.all(
+    Object.entries(FILES).map(async ([system, file]) => {
+      const answer = await fetch(`/download/${file}`, { method: "HEAD", cache: "no-store" }).catch(() => null);
+      return [system, answer?.ok ? `/download/${file}` : null];
+    }),
+  ).then(Object.fromEntries));
+
+/// Stays the same while devices come and go, so it does not close while somebody still reads it.
+/// The key is asked for only when somebody wants to see it.
+///
+/// It can be replaced here, by another browser, or on the server. The status says when, with a
+/// number that changes. Then the old one disappears at once, whether or not we get the new one.
+function addDeviceCard(page) {
+  const content = h("div");
+  const details = h("details", { className: "card" }, h("summary", {}, say("add_device")), content);
+  let status, drawn;
+  // Of whoever asked last. An earlier answer that comes later could be the key from before.
+  let turn = 0;
+  let isAsking = false;
+  let isReplacing = false;
+  const about = ({ key_id, join, admission }) => [key_id, join, admission].join();
+  const hide = () => {
+    turn += 1;
+    isAsking = false;
+    drawn = undefined;
+    content.replaceChildren(h("p", { className: "help" }, say("key_loading")));
   };
-  // With the same name, only one is open at a time.
-  const system = ([name, [install, run]]) =>
-    h(
-      "details",
-      { className: "system", name: "system" },
-      h("summary", {}, name, name === "Windows" ? h("small", {}, ` ${say("as_admin")}`) : null),
-      h("span", {}, say("install")),
-      copyable(install),
-      h("span", {}, say("try_it")),
-      copyable(run),
-    );
-  const [, address] = line.match(/^https?:\/\/([^#]*)/);
-  const isLocal = /^(127\.|localhost|\[::1\]|<)/.test(address);
-  return h(
-    "details",
-    { open },
-    h("summary", {}, say("add_device")),
-    isLocal ? h("p", { className: "bad" }, say("no_public_join", address)) : null,
-    h("p", { className: "help" }, say("add_help")),
-    Object.entries(systems).map(system),
-    h("h3", {}, say("join_line")),
-    h("p", { className: "help" }, say("join_help")),
-    copyable(line),
-  );
+  const show = async () => {
+    if (!details.open || isReplacing) return;
+    const mine = (turn += 1);
+    isAsking = true;
+    // From before the question. If the key is replaced in between, the next status differs.
+    const asked = about(status);
+    try {
+      const { key, problem } = await ask("GET", page("key")).catch((error) => {
+        if (error instanceof Refused) return { problem: error.message };
+        throw error;
+      });
+      const found = await findDownloads();
+      if (mine !== turn) return;
+      drawn = asked;
+      content.replaceChildren(...addDevice(status, key, problem, found).filter(Boolean));
+      settle();
+    } catch {
+      // The next refresh tries again.
+    } finally {
+      if (mine === turn) isAsking = false;
+    }
+  };
+  details.ontoggle = show;
+  const update = (now, isEmpty) => {
+    const isFirst = status === undefined;
+    status = now;
+    if (isFirst) details.open = isEmpty;
+    if (drawn !== undefined && drawn !== about(status)) hide();
+    if (!isFirst && drawn === undefined && !isAsking) show();
+  };
+  /// If no answer comes, nobody knows which key counts. So the old one goes before we ask.
+  const replace = async () => {
+    isReplacing = true;
+    hide();
+    try {
+      await ask("POST", page("key"));
+    } finally {
+      isReplacing = false;
+    }
+  };
+  return [details, update, replace];
 }
 
-function rulesTable(page, { rules, names }) {
-  if (rules.length === 0) return h("p", {}, say("no_rules"));
+function addDevice({ join, admission }, key, problem, found) {
+  const [, address] = join.match(/^https?:\/\/([^#]*)/);
+  const isLocal = /^(127\.|localhost|\[::1\]|<)/.test(address);
+  const warning = isLocal ? h("p", { className: "bad" }, say("no_public_join", address)) : null;
+  if (!key) return [warning, h("p", { className: "bad" }, problem)];
+  const link = (system, text) =>
+    found[system]
+      ? h("a", { className: "button", href: found[system], download: "" }, say("download_for", text))
+      : null;
+  const nothing = !found.windows && !found.macos;
+  const install = found.linux
+    ? `curl -fO ${location.origin}${found.linux} && tar xzf ${FILES.linux} && sudo ./meshnet/install.sh ${key}`
+    : `sudo ./meshnet/install.sh ${key}`;
+  return [
+    warning,
+    h("h3", {}, say("space_key")),
+    copyable(key),
+    h("p", { className: "help" }, say(admission === "key" ? "key_opens" : "key_asks")),
+    h("h3", {}, "Windows, macOS"),
+    h(
+      "ol",
+      {},
+      h(
+        "li",
+        {},
+        say("step_get"),
+        h("div", { className: "buttons" }, link("windows", "Windows"), link("macos", "macOS")),
+        nothing ? h("p", { className: "help" }, say("no_downloads")) : null,
+        ["macos", "windows"].map((system) =>
+          found[system] || nothing ? h("p", { className: "help" }, say(`unsigned_${system}`)) : null,
+        ),
+      ),
+      h("li", {}, say("step_paste")),
+      admission === "approval" ? h("li", {}, say("step_approve")) : null,
+    ),
+    h("h3", {}, "Linux"),
+    h("p", { className: "help" }, say(found.linux ? "linux_get" : "linux_unpacked")),
+    copyable(install),
+    h("p", { className: "help" }, say("linux_installed")),
+    copyable(`sudo meshnet join ${key}`),
+  ];
+}
+
+/// What a space is like, and its end.
+function settingsForm(network, { admission, may, isFirst, isEmpty }, replaceKey) {
+  const [who, chosenAdmission] = whoMayEnter(admission);
+  const [what, chosenMay] = whatMembersMay(may);
+  const save = () =>
+    ask("PATCH", `networks/${network}`, {
+      admission: chosenAdmission(),
+      members_may: MEMBERS_MAY[chosenMay()],
+    });
+  const replace = async () => {
+    if (await askFirst(say("replace_ask"), say("replace_key"))) await replaceKey();
+  };
+  const remove = async () => {
+    if (!(await askFirst(say("delete_ask", network), say("delete_space")))) return;
+    await ask("DELETE", `networks/${network}`);
+    location.hash = "";
+  };
+  const deleting = button(say("delete_space"), remove, "quiet");
+  deleting.disabled = isFirst || !isEmpty;
+  const why = isFirst ? "delete_first" : isEmpty ? "delete_help" : "delete_members";
+  return [
+    form(save, who, what, h("button", { type: "submit" }, say("save"))),
+    h("h3", {}, say("space_key")),
+    h("p", { className: "help" }, say("replace_help")),
+    button(say("replace_key"), replace, "quiet"),
+    h("h3", {}, say("delete_space")),
+    h("p", { className: "help" }, say(why)),
+    deleting,
+  ];
+}
+
+function rulesTable(page, { rules, names, may }) {
+  // What the space allows is not a rule, so nobody would find it in the list.
+  const anyway = may === "nothing" ? [] : h("p", {}, say(`anyway_${may}`));
+  if (rules.length === 0) return may === "nothing" ? h("p", {}, say("no_rules")) : anyway;
   const name = (id) => names.find((device) => device.id === id)?.name ?? `#${id}`;
   const place = (to) =>
     typeof to === "object" ? say("behind", to.prefix, name(to.gateway)) : name(to);
@@ -488,7 +849,7 @@ function rulesTable(page, { rules, names }) {
     h("code", {}, rule.service),
     button(say("remove"), () => ask("DELETE", page(`rules/${rule.id}`)), "quiet"),
   ];
-  return table([say("from"), say("to"), say("service"), ""], rules.map(row));
+  return [anyway, table([say("from"), say("to"), say("service"), ""], rules.map(row))];
 }
 
 const EVERY = "all";
@@ -579,22 +940,26 @@ function drawHeader() {
 languageButton.onclick = () => {
   changeLanguage();
   drawHeader();
-  // Loading the page anew would forget the key.
+  // Loading the page anew could forget the key.
   if (key) start();
   else signIn();
 };
-leaveButton.onclick = () => signIn();
+leaveButton.onclick = signOut;
 window.onhashchange = () => {
   message.hidden = true;
   refresh();
 };
 
 drawHeader();
-signIn();
+// A store that cannot be opened is one without a key.
+key = (await Promise.resolve(kept.load()).catch(() => null)) ?? null;
+isKept = key !== null;
+if (key) start();
+else signIn();
 
 (async () => {
   for (;;) {
-    await new Promise((wake) => setTimeout(wake, ASK_EVERY));
+    await sleep(ASK_EVERY / 1000);
     // Nobody looks at a page in the background.
     if (!document.hidden) await refresh();
   }

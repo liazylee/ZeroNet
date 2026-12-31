@@ -3,19 +3,22 @@
 use std::time::SystemTime;
 
 use meshnet_control_domain::{
-    DeviceState, Nonce, PeerId, Position, Snapshot,
+    Destination, DeviceId, DeviceState, Nonce, PeerId, Position, Service, Snapshot,
     snapshot::{self, FORMAT},
 };
 
+use rusqlite::params;
+
 use crate::{
-    Error, Refusal, Store, devices, published,
+    Error, Refusal, Store, access, devices, published,
     rules::{self, Rule},
     seconds, settings, text,
 };
 
 impl Store {
     /// The answer to the request `request` of this device. The peers are the devices it
-    /// shares a rule with. It learns nothing about the others, not even how many there are.
+    /// shares a rule with: all members, if they may do something with each other anyway.
+    /// Otherwise it learns nothing about the others, not even how many there are.
     /// Of a network behind a gateway it learns the part that its rules name. The gateway
     /// itself is told all that it publishes.
     pub fn snapshot(
@@ -30,14 +33,15 @@ impl Store {
         let (DeviceState::Approved, Some(address)) = (device.state, device.address) else {
             return Err(Refusal::NotApproved(device.state).into());
         };
-        let peers = tx
+        let services = access::read(&tx)?.members_may.services();
+        let peers: Vec<_> = tx
             .prepare_cached(&format!(
-                "SELECT {} FROM device WHERE state = 'approved' AND id IN
+                "SELECT {} FROM device WHERE state = 'approved' AND id <> ?1 AND (?2 OR id IN
                  (SELECT destination FROM rule WHERE source = ?1
-                  UNION SELECT source FROM rule WHERE destination = ?1) ORDER BY id",
+                  UNION SELECT source FROM rule WHERE destination = ?1)) ORDER BY id",
                 devices::COLUMNS
             ))?
-            .query_map([device.id.0], |row| {
+            .query_map(params![device.id.0, !services.is_empty()], |row| {
                 let peer = devices::Device::read(row)?;
                 Ok(snapshot::Peer {
                     id: peer.id,
@@ -48,7 +52,7 @@ impl Store {
                 })
             })?
             .collect::<Result<_, _>>()?;
-        let rules = tx
+        let explicit = tx
             .prepare_cached(&format!(
                 "SELECT {} FROM rule WHERE source = ?1 OR destination = ?1 ORDER BY id",
                 rules::COLUMNS
@@ -61,7 +65,8 @@ impl Store {
                     service: rule.service,
                 })
             })?
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?;
+        let rules = with_defaults(device.id, &peers, services, explicit);
         let publishes = published::of(&tx, device.id)?;
         let settings = settings::read(&tx)?;
         let (network, position) = tx.query_row(
@@ -100,4 +105,36 @@ impl Store {
             rules,
         })
     }
+}
+
+/// Adds what members may do anyway, in both directions with each one. **An agent refuses a
+/// snapshot in which a rule is there twice, and then nothing passes at all.** So what the admin
+/// also allowed by hand counts once. The defaults come first and always in the same order, so that
+/// such a rule changes nothing for the device: a change makes it build its connections anew. It is
+/// the order in which `meshnet-admin allow-ping 1 2 3` makes them, so with those a device notices
+/// nothing when the setting takes their place. Rules that the page made with each approval are in
+/// another order. There, each device begins anew once.
+fn with_defaults(
+    device: DeviceId,
+    peers: &[snapshot::Peer],
+    services: &[Service],
+    mut explicit: Vec<snapshot::Rule>,
+) -> Vec<snapshot::Rule> {
+    // Only about devices themselves. Nothing here opens machines behind one.
+    explicit.retain(|rule| {
+        matches!(rule.destination, Destination::Subnet { .. }) || !services.contains(&rule.service)
+    });
+    let mut rules = Vec::with_capacity(2 * peers.len() * services.len() + explicit.len());
+    for peer in peers {
+        for (source, destination) in [(device, peer.id), (peer.id, device)] {
+            rules.extend(services.iter().map(|&service| snapshot::Rule {
+                source,
+                destination: Destination::Device(destination),
+                service,
+            }));
+        }
+    }
+    rules.sort_by_key(|rule| (rule.source, rule.destination.device()));
+    rules.append(&mut explicit);
+    rules
 }
