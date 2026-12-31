@@ -21,60 +21,21 @@ data='/Library/Application Support/MeshNet'
 plist=/Library/LaunchDaemons/net.meshnet.agent.plist
 log=/Library/Logs/MeshNet/agent.log
 control=/var/run/meshnet/control.sock
-wrong=0
-why=''
 
-# ---------------------------------------------------------------- saying how it went
-
-complain() {
-    wrong=$((wrong + 1))
-    printf 'WRONG  %s\n' "$1"
-    printf '%s\n' "$2" | sed 's/^/       /'
-    # GitHub shows such a line beside the run.
-    printf '::error title=%s::%s\n' "$(printf %s "$1" | tr ':,' '  ')" "$(printf %s "$2" | tr '\n' '|')"
-}
-# that <what> <seconds> <command>: true within that time, or something is wrong
-that() {
-    local what=$1 within=$2 start=$SECONDS took
-    shift 2
-    while :; do
-        if why=$("$@" 2>&1); then
-            took=$((SECONDS - start))
-            [ "$took" -lt 1 ] && echo "ok     $what" || echo "ok     $what, $took s"
-            return
-        fi
-        [ $((SECONDS - start)) -lt "$within" ] || break
-        sleep 0.3
-    done
-    complain "$what" "$why"
-}
-same() {
-    [ "$2" = "$3" ] && echo "ok     $1" || complain "$1" "it is '$2' in place of '$3'"
-}
-part() { printf '\n== %s (%s s)\n' "$1" "$SECONDS"; }
-isnt() { ! "$@"; }
-gone() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
+# shellcheck source=tests/install/common.sh
+. "$here/common.sh"
 
 # ---------------------------------------------------------------- this Mac
 
 # Not through the link, which the old version may not have.
 meshnet() { "$data/meshnet" "$@"; }
-says() { # <code> <words for meshnet>
-    local code=$1 is=0
-    shift
-    meshnet "$@" || is=$?
-    [ "$is" = "$code" ] || { echo "code $is"; return 1; }
-}
-state() { meshnet spaces --json | jq -r "$1"; }
-phase() { local is; is=$(state .phase); echo "$is"; [ "$is" = "$1" ]; }
 # launchd's own answer, not that of a list of processes.
 agent() { sudo launchctl print system/net.meshnet.agent 2>/dev/null | sed -n 's/^[[:space:]]pid = //p'; }
 agents() { sudo pgrep -f "^$data/meshnet-agent" | tr '\n' ' ' | sed 's/ $//'; }
 no_agent() { local found; found=$(agents); echo "$found"; [ -z "$found" ]; }
-in_place() { meshnet status --json | tee /dev/stderr | jq -e --arg a "$1" '.device.address == $a' >/dev/null; }
+reaches() { ping -c 1 -t 2 "$1"; }
 has_card() { ifconfig utun90 && ifconfig utun90 | grep -q "inet $1 "; }
 no_card() { ! ifconfig utun90 2>&1 || return 1; }
-reaches() { ping -c 1 -t 2 "$1"; }
 connected() { # <what> <address> [seconds]
     that "$1: connected" "${3-60}" in_place "$2"
     that "$1: the card is there with $2" 10 has_card "$2"
@@ -88,18 +49,6 @@ no_leftovers() { local found; found=$(sudo find "$data" "$plist.old" -name '*.ol
 hashes() { shasum -a 256 "$1/meshnet" "$1/meshnet-agent" | cut -c 1-64 | tr '\n' ' '; }
 keys() { sudo sh -c "shasum -a 256 '$data/node/'*" | cut -c 1-64 | tr '\n' ' '; }
 installs() { sudo installer -pkg "$1" -target / >>"$logs/installer.txt" 2>&1; }
-
-ask() { # <method> <page> [body]
-    curl -sS --fail-with-body -X "$1" ${3:+-d "$3"} "http://127.0.0.1:19072$2"
-}
-device() { ask GET "/$1/devices" | jq -c --arg n "$2" '.devices[] | select(.name == $n) | {id, address, fingerprint, path_id, tunnel_key, state}'; }
-visit() { # <ping> <words>
-    local found
-    found=$(ask POST /visit/desk/18080) || { echo "$found"; return 1; }
-    echo "$found"
-    [ "$(printf %s "$found" | jq -r '"\(.session) \(.ping) \(.words)"')" = "true $1 $2" ] &&
-        { [ -n "$2" ] || [ "$(printf %s "$found" | jq -r .tcp)" = silence ]; }
-}
 
 # Somebody else has the place for commands, and hangs up on everybody.
 take_place() {
@@ -143,11 +92,7 @@ trap clean_up EXIT
 
 echo "macOS $(sw_vers -productVersion), $(uname -m), $(id -un), at the screen: $(stat -f %Su /dev/console), $(/usr/libexec/ApplicationFirewall/socketfilterfw --getglobalstate)"
 ifconfig | awk '/^[a-z]/ { name = $1 } /inet / { print "address: " name, $2 }'
-node "$here/server.mjs" "$programs" "$(mktemp -d)/around" "$logs" >"$logs/around.txt" 2>&1 &
-server=$!
-that 'a server, a relay and other devices run' 60 grep -q ready "$logs/around.txt"
-home=$(ask GET /spaces | jq -r .home) lab=$(ask GET /spaces | jq -r .lab)
-laptop_home=$(device home laptop | jq -r .address) laptop_lab=$(device lab laptop | jq -r .address)
+start_server
 sudo sysadminctl -addUser trial -password "Mn-$(uuidgen)" >"$logs/user.txt" 2>&1
 that 'there is another user' 10 id trial
 
@@ -332,15 +277,7 @@ that 'the other one is forgotten' 0 meshnet leave home
 connected 'and the one in use stays' "$desk"
 
 part 'what gets in'
-python3 -c '
-import socket
-s = socket.create_server(("0.0.0.0", 18080))
-while True:
-    c = s.accept()[0]
-    try: c.sendall(b"hello from desk")
-    except OSError: pass
-    c.close()' &
-listener=$!
+start_listener
 that 'a program listens' 10 nc -z 127.0.0.1 18080
 # The visitor asks from the virtual network, and does not care what the space allows.
 that 'the space allows ping: only that gets in' 60 visit true ''
@@ -412,6 +349,4 @@ nothing_left 'after it'
 that 'the window is closed' 5 isnt app
 ls -la /var/run/meshnet 2>/dev/null | sed 's/^/note   it leaves behind: /'
 
-printf '\n%s wrong, after %s s\n' "$wrong" "$SECONDS"
-[ "$wrong" = 0 ] || exit 1
-echo 'everything went as expected'
+finish

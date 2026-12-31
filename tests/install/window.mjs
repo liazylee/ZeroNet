@@ -33,10 +33,23 @@ const ask = (method, params = {}) =>
   });
 const evaluate = async (expression) => (await ask("Runtime.evaluate", { expression })).result.value;
 
+/// For a moment after something has moved, the buttons ignore every click.
+const click = (place) =>
+  evaluate(`(() => {
+    const button = [...document.querySelectorAll(${JSON.stringify(`${place} button`)})]
+      .find((button) => button.textContent === ${JSON.stringify(press)});
+    if (!button || document.body.classList.contains("settling")) return false;
+    button.click();
+    return true;
+  })()`);
 if (press !== "-") {
-  const button = `[...document.querySelectorAll("button")].find((b) => b.textContent === ${JSON.stringify(press)})`;
-  while (!(await evaluate(`!!${button}`))) await giveUpAfter(`there is no button ${press}`);
-  await evaluate(`${button}.click()`);
+  while (!(await click("main"))) await giveUpAfter(`there is no button ${press}`);
+  await wait(300);
+  // Some ask first, and the button that means it has the same name.
+  while (await evaluate(`!!document.querySelector("dialog[open]")`)) {
+    if (!(await click("dialog[open]"))) await giveUpAfter(`the question has no button ${press}`);
+    await wait(100);
+  }
 }
 for (;;) {
   const text = (await evaluate("document.body.innerText")) ?? "";

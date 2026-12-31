@@ -693,7 +693,7 @@ public static extern bool LogonUserW(string user, string domain, string password
         Assert-Same 'an upgrade while it is open' (Invoke-Setup $Setup 'window-open') 0
         Assert-That 'the old window is closed' { $app.HasExited } 5
         Assert-Connected 'after it' $desk
-        Assert-Same 'the folder of the programs' ((Get-ChildItem $folder).Name -join ' ') 'license.txt meshnet-agent.exe meshnet-app.exe meshnet.exe unins000.dat unins000.exe wintun-license.txt wintun.dll'
+        Assert-Same 'the folder of the programs' ((Get-ChildItem $folder).Name -join ' ') 'license.txt meshnet-agent.exe meshnet-app.exe meshnet.exe third-party-licenses.txt unins000.dat unins000.exe wintun-license.txt wintun.dll'
     }
 
     Start-Part 'what was written down' {
