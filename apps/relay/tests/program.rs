@@ -13,9 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{Folder, NAME, login, people, send};
+use common::{Folder, NAME, login, people, receive, send};
 use meshnet_connectivity::Identity;
-use meshnet_tls::{CERTIFICATE_FILE, Certificate, ClientTls, Connector, KEY_FILE};
+use meshnet_tls::{CERTIFICATE_FILE, Certificate, ClientTls, Connector, KEY_FILE, LOOK_EVERY};
 
 /// What a device says first. A relay without TLS answers it.
 const REQUEST: &[u8] = b"GET / HTTP/1.1\r\nHost: r\r\nConnection: Upgrade\r\n\
@@ -198,6 +198,77 @@ async fn its_report_names_only_what_changed() {
     // Now nothing happens any more.
     let more = lines.recv_timeout(Duration::from_secs(5));
     assert!(more.is_err(), "{more:?}");
+}
+
+#[tokio::test]
+async fn it_follows_the_file_with_pairs() {
+    let folder = Folder::new("pairs");
+    std::fs::create_dir(&*folder).unwrap();
+    let file = folder.join("pairs");
+    // As the control server does it.
+    let write = |text: &str| {
+        std::fs::write(folder.join("next"), text).unwrap();
+        std::fs::rename(folder.join("next"), &file).unwrap();
+    };
+    let [alice, bob, carol, dave] = people();
+    let pair = |one: &Identity, other: &Identity| format!("{}:{}\n", one.id(), other.id());
+    let always = pair(&alice, &bob);
+    let mut program = start(&[
+        "--no-tls",
+        "--name",
+        NAME,
+        "--allow",
+        always.trim_end(),
+        "--allow-from",
+        text(&file),
+    ]);
+    let (address, output) = running(&mut program);
+    let lines = lines_of(output);
+
+    // It runs without the file, and says so once.
+    read_until(&lines, "cannot use the pairs");
+    let mut a = login(address, &alice, NAME).await.unwrap();
+    let mut b = login(address, &bob, NAME).await.unwrap();
+    assert!(login(address, &carol, NAME).await.is_none());
+    sleep(2 * LOOK_EVERY);
+
+    write(&format!("# made by a test\n\n{}", pair(&alice, &carol)));
+    let read = read_until(&lines, "now using the 1 pairs");
+    assert!(!read.iter().any(|line| line.contains("cannot")), "{read:?}");
+    let mut c = login(address, &carol, NAME).await.unwrap();
+    send(&mut a, &carol, b"hello").await;
+    assert_eq!(receive(&mut c).await, Some((alice.id(), b"hello".to_vec())));
+    // The report knows her too.
+    let way = format!("{:?} -> {:?}: 1 frames, 5 bytes", alice.id(), carol.id());
+    read_until(&lines, &way);
+
+    // Neither the good line in it counts, nor that the others are missing.
+    write(&(pair(&bob, &dave) + "rubbish\n"));
+    read_until(&lines, "so nothing changes: line 2: ");
+    assert!(login(address, &dave, NAME).await.is_none());
+    send(&mut a, &carol, b"still there?").await;
+    let still = Some((alice.id(), b"still there?".to_vec()));
+    assert_eq!(receive(&mut c).await, still);
+
+    write(&pair(&bob, &dave));
+    read_until(&lines, "now using the 1 pairs");
+    assert_eq!(receive(&mut c).await, None, "Carol is in no pair any more");
+    let mut d = login(address, &dave, NAME).await.unwrap();
+    send(&mut b, &dave, b"welcome").await;
+    assert_eq!(receive(&mut d).await, Some((bob.id(), b"welcome".to_vec())));
+
+    std::fs::remove_file(&file).unwrap();
+    read_until(&lines, "so nothing changes: ");
+    send(&mut b, &dave, b"no file").await;
+    assert_eq!(receive(&mut d).await, Some((bob.id(), b"no file".to_vec())));
+
+    write("");
+    read_until(&lines, "now using the 0 pairs");
+    assert_eq!(receive(&mut d).await, None, "nor is Dave");
+    // On the connections from the beginning.
+    send(&mut a, &bob, b"all the time").await;
+    let all_the_time = Some((alice.id(), b"all the time".to_vec()));
+    assert_eq!(receive(&mut b).await, all_the_time);
 }
 
 /// Ctrl-S in a terminal, or a stalled program at the other end of a pipe. A small server may
