@@ -23,7 +23,7 @@ A client that has not taken all of it after two seconds is cut off, and the docu
 | macOS | the same at `/var/run/meshnet/agent.sock` | every local user |
 | Windows | named pipe `\\.\pipe\ProtectedPrefix\Administrators\MeshNet\agent`, from server to client only | every local user; no other computer |
 
-`meshnet-agent run <config> --socket <place>` moves it. An agent started with `connect` always uses the usual place, and answers only while it has a system card and a valid lease. For the service this is the same, and its second place always answers.
+`meshnet-agent run <config> --socket <place>` moves it. An agent started with `connect` always uses the usual place, and answers only while it has a system card and a valid lease. The service opens the door at any time, but while nothing passes it closes it at once: the document is empty. Take that for "not connected", and ask at its second place, which always answers.
 
 On Windows, open the pipe **for reading only** (`GENERIC_READ`), or you get "access denied" (5). If all ends are busy (231), wait a moment and try again.
 "Not found", and on Linux also "connection refused", mean that no agent is running.
@@ -152,9 +152,9 @@ How a program tells the service to join, leave or pause, and asks for its state.
 | Line | What happens |
 |---|---|
 | `{"do":"look"}` | Nothing |
-| `{"do":"join","key":"mesh.example.org/AQ...","name":"desk"}` | Joins the space. One that is in use already stays until the new one lets this device in. `key` can be a [space key](../device-sync/README.md#the-space-key) or a join line. Without `name`, the device takes the name of the computer. The answer comes when the key is written down, not when the device is in |
+| `{"do":"join","key":"mesh.example.org/AQ...","name":"desk"}` | Joins the space. One that is in use already stays until the new one lets this device in. `key` can be a [space key](../device-sync/README.md#the-space-key) or a join line. Without `name`, the device takes the name of the computer, or a word for its system and four digits of its fingerprint if that name has no usable letters. During a pause the device joins, and the pause stays. The answer comes when the key is written down, not when the device is in |
 | `{"do":"use","space":"3f0a..."}` | The same with a space from the list `spaces` |
-| `{"do":"leave"}` | Forgets the space in use, or with `"space":"3f0a..."` another one from the list. The keys of the device stay |
+| `{"do":"leave"}` | Forgets the space in use, or with `"space":"3f0a..."` another one from the list. The keys of the device stay. A space that is joining takes the place of the one in use at once, and a pause ends |
 | `{"do":"pause"}` | Nothing passes until `resume`, or until the service starts again |
 | `{"do":"resume"}` | |
 
@@ -193,12 +193,12 @@ The answer to each of them:
 | `phase` | Meaning |
 |---|---|
 | `no_space` | Waits for `join` |
-| `connecting` | Asks the control server for the first time. If that fails, `why` says how, and it goes on trying |
+| `connecting` | Asks the control server for the first time since it started or since the last `join`, `use` or `resume`. If that fails, `why` says how, and it goes on trying |
 | `waiting` | The admin has to approve this device |
 | `connected` | Packets can pass. Whether others answer is in `status` |
 | `paused` | |
 | `cut_off` | The control server was silent until the lease ended. Nothing passes until it answers |
 | `refused` | The admin has rejected or removed this device. It asks again each minute |
-| `failed` | Something on this computer is in the way. It tries again by itself |
+| `failed` | Something on this computer is in the way, or the control server says something that this device cannot use. It tries again by itself |
 
 The space key is a secret and is in no answer. Names come from other people, as in the document above. A reader must accept new fields, and treat a phase that it does not know as a problem with the text in `why`.

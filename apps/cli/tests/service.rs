@@ -462,6 +462,11 @@ async fn an_ordinary_user_changes_nothing_and_is_told_to_use_sudo() {
         os::unix::{fs::PermissionsExt, process::CommandExt},
     };
 
+    // Whoever may read this is root. Nobody else can become somebody else.
+    if fs::read("/proc/1/environ").is_err() {
+        eprintln!("NOT TESTED: this needs root");
+        return;
+    }
     // Where our program lies, others may not look.
     let program = std::env::temp_dir().join(format!("st15-meshnet-{}", std::process::id()));
     fs::copy(PROGRAM, &program).unwrap();
