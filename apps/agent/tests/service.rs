@@ -501,6 +501,45 @@ async fn the_secret_opens_the_door_and_is_never_sent() {
     service.has_kept(&[&key]);
 }
 
+/// The same with the real control server: whoever has the key is in, and an old line only asks.
+#[tokio::test]
+async fn a_key_opens_a_space_and_a_deleted_one_is_explained() {
+    let server = real_server("service-key", &Settings::default());
+    let lab = json!({"name": "lab", "prefix": "10.78.0.0/24", "admission": "key",
+        "members_may": ["ping"]});
+    admin(&server, "POST", "/v1/admin/networks", lab).await;
+    let answer = admin(&server, "GET", "/v1/admin/networks/lab/key", Value::Null).await;
+    let key: SpaceKey = answer["key"].as_str().unwrap().parse().unwrap();
+    let (a, b) = tokio::join!(Service::start("key-a"), Service::start("key-b"));
+    a.does(join_as("desk", &key)).await;
+    let (state, status) = a.connected().await;
+    assert_eq!(state.space.unwrap().name, Some("lab".into()));
+    assert_eq!(status.device.name, "desk".into());
+    // Somebody has the name already.
+    b.does(join_as("desk", &key)).await;
+    let (state, _) = b.connected().await;
+    assert_eq!(state.device.name, "desk-2".into());
+    a.says("peers: 1, rules: 2", 1).await;
+    a.has_kept(&[&key]);
+
+    // The line from before has no secret, so the admin decides. A space without members can
+    // be deleted, also while somebody waits.
+    let empty = json!({"name": "empty", "prefix": "10.79.0.0/24", "admission": "key"});
+    admin(&server, "POST", "/v1/admin/networks", empty).await;
+    let answer = admin(&server, "GET", "/v1/admin/networks/empty/key", Value::Null).await;
+    let key: SpaceKey = answer["key"].as_str().unwrap().parse().unwrap();
+    a.does(join_as("desk", &key.join)).await;
+    let joins = |state: &State| state.joining.as_ref().map(|new| new.phase);
+    a.until(|state| joins(state) == Some(Phase::Waiting)).await;
+    admin(&server, "DELETE", "/v1/admin/networks/empty", Value::Null).await;
+    let gone = |state: &State| {
+        let why = state.joining.as_ref().and_then(|new| new.why.as_ref());
+        why.is_some_and(|why| why.to_string().contains("no longer exists there"))
+    };
+    let state = a.until(gone).await;
+    assert_eq!(state.phase, Phase::Connected);
+}
+
 #[tokio::test]
 async fn a_space_that_is_gone_is_explained() {
     let server = real_server("service-gone", &Settings::default());
