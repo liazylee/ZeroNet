@@ -136,7 +136,7 @@ Refuse it, and keep the one in use, unless all of this holds:
 2. `format` is known, and so is every field. An unknown field may be a limit that you would otherwise ignore.
 3. `device.path_id` is your own.
 4. `request` is the nonce of the request you sent. Otherwise somebody may be handing out an old answer.
-5. If `generation` is the one you have, `version` is not lower. Another generation is fine: the admin has restored a backup.
+5. If `generation` is the one you have, `version` is not lower. Another generation is fine: the admin has restored a backup. Remember the newest one of each space for as long as the program runs, also if the device leaves the space and comes back.
 
 `SignedSnapshot::open_answer` does all five. After a refusal, wait a few seconds before asking again.
 

@@ -230,7 +230,7 @@ mod tests {
         let prefix = "10.78.0.0/24".parse().unwrap();
         let access = meshnet_storage::Access::default();
         let added = server.add("lab".parse().unwrap(), prefix, access).await;
-        assert!(added.is_ok());
+        drop(added.unwrap());
         let mut before = 0;
         for (answers, expected, is_new) in [
             (["192.0.2.1", "192.0.2.2"], "192.0.2.1:3478", true),
@@ -252,7 +252,7 @@ mod tests {
             before = versions;
         }
         drop(server);
-        let _ = std::fs::remove_dir_all(&path);
+        crate::server::tests::remove(&path).await;
     }
 
     #[tokio::test]

@@ -29,10 +29,10 @@ async fn carry_out(request: &Request) -> Result<u8, u8> {
             name: name.clone(),
         },
         Command::Use { space } => Order::Use {
-            space: find(space, &look(places).await?)?,
+            space: find(space, &look(places).await?, places)?,
         },
         Command::Leave { space: Some(space) } => Order::Leave {
-            space: Some(find(space, &look(places).await?)?),
+            space: Some(find(space, &look(places).await?, places)?),
         },
         Command::Leave { space: None } => Order::Leave { space: None },
         Command::Pause => Order::Pause,
@@ -48,24 +48,45 @@ async fn carry_out(request: &Request) -> Result<u8, u8> {
         complain(&format!("error: {}", advise(&refused, &order, places)));
         return Err(exit::PROBLEM);
     }
-    let state = match order {
-        Order::Join { .. } | Order::Use { .. } | Order::Resume => {
-            return settle(request, state).await;
+    match order {
+        Order::Join { .. } | Order::Use { .. } => {
+            let joining = state.joining.as_ref().map(|joining| &joining.space);
+            let chosen = joining
+                .or(state.space.as_ref())
+                .map(|space| space.id.clone());
+            return settle(request, state, chosen).await;
         }
-        _ => state,
+        // Another space may be joining all the while. It was not asked for.
+        Order::Resume => return settle(request, state, None).await,
+        _ => {}
+    }
+    let code = match unreadable(&state) {
+        Some(_) => exit::PROBLEM,
+        None => exit::GOOD,
     };
     if request.json {
-        return Ok(print_json(&state, exit::GOOD));
+        return Ok(print_json(&state, code));
     }
     let text = match order {
         Order::Leave { space } => left(space, before.as_ref(), &state),
         Order::Pause => format!(
-            "Paused. Nothing passes until: {}\nAfter a restart of this computer it connects again.",
-            shell::meshnet("resume", places)
+            "Paused. Nothing passes until: {}\nA restart of this computer ends the pause too.{}",
+            shell::meshnet("resume", places),
+            // It only puts services to sleep there.
+            match cfg!(windows) {
+                true => " Shutting it down and switching it on again may not.",
+                false => "",
+            }
         ),
         _ => list(&state, places),
     };
-    Ok(print(&text, exit::GOOD))
+    Ok(print(&text, code))
+}
+
+/// Why the service itself does not know which spaces it has.
+fn unreadable(state: &State) -> Option<&Text> {
+    let knows_nothing = state.phase == Phase::Failed && state.spaces.is_empty();
+    state.why.as_ref().filter(|_| knows_nothing)
 }
 
 async fn tell(places: &Places, order: &Order) -> Result<Reply, u8> {
@@ -125,38 +146,51 @@ fn advise(refused: &Refused, order: &Order, places: &Places) -> String {
         RefusedKind::BadKey
         | RefusedKind::BadName
         | RefusedKind::NotUnderstood
-        | RefusedKind::Failed => String::new(),
+        | RefusedKind::Failed
+        | RefusedKind::Unknown => String::new(),
     };
     format!("{}{advice}", refused.text)
 }
 
-/// The id of the space that somebody means by its name or id.
-fn find(wanted: &str, state: &State) -> Result<String, u8> {
-    let has_id = |space: &&Space| space.id == wanted.into();
-    let has_name = |space: &&Space| space.name.as_ref() == Some(&wanted.into());
-    if let Some(space) = state.spaces.iter().find(has_id) {
-        return Ok(plain(&space.id));
+/// The id of the space that somebody means by its id, its name, or the address of its server:
+/// a space has no name until its server has let this device in.
+fn find(wanted: &str, state: &State, places: &Places) -> Result<String, u8> {
+    if let Some(why) = unreadable(state) {
+        complain(&format!("error: {why}"));
+        return Err(exit::PROBLEM);
     }
-    let named: Vec<_> = state.spaces.iter().filter(has_name).collect();
-    match named[..] {
-        [space] => Ok(plain(&space.id)),
-        [] => {
-            complain(&format!(
-                "error: this device remembers no space {:?}. `meshnet spaces` shows them",
-                Text::from(wanted).to_string()
-            ));
-            Err(exit::PROBLEM)
-        }
-        [..] => {
-            let ids: Vec<_> = named.iter().map(|space| space.id.to_string()).collect();
-            complain(&format!(
-                "error: {} spaces have this name. Use the id of one: {}",
-                named.len(),
-                ids.join(", ")
-            ));
-            Err(exit::PROBLEM)
+    let has_id = |space: &Space| space.id == wanted.into();
+    let has_name = |space: &Space| space.name.as_ref() == Some(&wanted.into());
+    // As in the key, where the usual port is left out.
+    let has_server =
+        |space: &Space| [wanted.into(), format!("{wanted}:443").into()].contains(&space.server);
+    let ways: [&dyn Fn(&Space) -> bool; 3] = [&has_id, &has_name, &has_server];
+    for is_meant in ways {
+        let meant: Vec<_> = state
+            .spaces
+            .iter()
+            .filter(|space| is_meant(space))
+            .collect();
+        match meant[..] {
+            [] => {}
+            [space] => return Ok(plain(&space.id)),
+            [..] => {
+                let ids: Vec<_> = meant.iter().map(|space| space.id.to_string()).collect();
+                complain(&format!(
+                    "error: this can be {} spaces. Use the id of one: {}",
+                    meant.len(),
+                    ids.join(", ")
+                ));
+                return Err(exit::PROBLEM);
+            }
         }
     }
+    complain(&format!(
+        "error: this device remembers no space {:?}. This shows their names, ids and addresses: {}",
+        Text::from(wanted).to_string(),
+        shell::meshnet("spaces", places)
+    ));
+    Err(exit::PROBLEM)
 }
 
 /// Ids are hexadecimal digits, so nothing in them is replaced.
@@ -164,21 +198,17 @@ fn plain(id: &Text) -> String {
     id.to_string()
 }
 
-/// Looks until it is clear how it goes with the space that somebody has just chosen, or nobody
-/// would look any longer. The service goes on in any case.
-async fn settle(request: &Request, mut state: State) -> Result<u8, u8> {
+/// Looks until it is clear how it goes with the space that somebody has just chosen, or with the
+/// one in use if none is named, or until nobody would look any longer. The service goes on in
+/// any case.
+async fn settle(request: &Request, mut state: State, chosen: Option<Text>) -> Result<u8, u8> {
     let places = &request.places;
-    let joining = state.joining.as_ref().map(|joining| &joining.space);
-    let Some(id) = joining
-        .or(state.space.as_ref())
-        .map(|space| space.id.clone())
-    else {
-        complain("error: the service does not say which space it joins");
-        return Err(exit::PROBLEM);
-    };
     let start = Instant::now();
     loop {
-        let outcome = Outcome::of(&state, &id);
+        let outcome = match &chosen {
+            Some(id) => Outcome::of(&state, id),
+            None => Outcome::in_use(&state),
+        };
         if outcome.is_final() || start.elapsed() > PATIENCE {
             if request.json {
                 return Ok(print_json(&state, outcome.code()));
@@ -214,7 +244,14 @@ impl<'a> Outcome<'a> {
                 next: true,
             };
         }
-        match state.space.as_ref().filter(|space| space.id == *id) {
+        match state.space.as_ref() {
+            Some(space) if space.id == *id => Self::in_use(state),
+            _ => Self::Gone,
+        }
+    }
+
+    fn in_use(state: &'a State) -> Self {
+        match state.space.as_ref() {
             Some(space) => Self::Phase {
                 space,
                 phase: state.phase,
@@ -255,7 +292,13 @@ impl<'a> Outcome<'a> {
             return "Somebody has chosen another space in the meantime.".into();
         };
         let name = phase::name(space);
-        let why = why.map(|why| format!(": {why}")).unwrap_or_default();
+        let why = match why {
+            Some(why) => format!(": {why}"),
+            None if *phase == Phase::Connecting => {
+                ": the control server has not answered yet".into()
+            }
+            None => String::new(),
+        };
         let status = shell::meshnet("status", places);
         let mut text = match phase {
             Phase::Connected => {
@@ -318,6 +361,9 @@ fn left(id: Option<String>, before: Option<&State>, now: &State) -> String {
 }
 
 fn list(state: &State, places: &Places) -> String {
+    if unreadable(state).is_some() {
+        return phase::view(state, places);
+    }
     if state.spaces.is_empty() {
         let join = shell::meshnet_as_admin("join <key>", places, state.may_change);
         return format!("This device remembers no space. Join one with: {join}");

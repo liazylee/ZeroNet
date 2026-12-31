@@ -320,7 +320,7 @@ On Linux, Windows or macOS:
 cargo test -p meshnet-telemetry -p meshnet-cli -p meshnet-agent
 ```
 
-Expect 154 passes on Linux, 157 on Windows and 149 on a Mac, all seen on 2026-12-31. Each system has tests of its own, such as those about socket files, or about the installation on Windows. This includes the tests of the [service](13-service-and-commands.md).
+Expect 164 passes on Linux, 166 on Windows and 158 on a Mac, all seen on 2026-12-31. Each system has tests of its own, such as those about socket files, or about the installation on Windows. This includes the tests of the [service](13-service-and-commands.md).
 
 ## 5. What works, what doesn't, what is unproven
 

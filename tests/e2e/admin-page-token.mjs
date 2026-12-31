@@ -84,9 +84,9 @@ const ways = {
     thief(port, "::1", passOn(port)),
   // The page must notice, or somebody approves a stranger under the name of a friend.
   "changes one word in what the real server says": async (page, port) => {
-    const other = await thief(port, "::1", passOn(port, (text) => text.replace("home", "work")));
+    const other = await thief(port, "::1", passOn(port, (text) => text.replaceAll("10.77.0", "10.66.0")));
     await page.waitForSelector("#trouble:has-text('No answer')", { timeout: 15000 });
-    if ((await page.textContent("nav a")) !== "home") throw new Error("the page believes it");
+    if ((await page.textContent("main")).includes("10.66.0")) throw new Error("the page believes it");
     return other;
   },
   // Somebody presses F5 while it is there, and it shows a page of its own.
@@ -131,3 +131,5 @@ try {
   await stop();
   fs.rmSync(dir, { recursive: true, force: true });
 }
+// After a failure, a false server may still be listening, and would keep us here.
+process.exit();

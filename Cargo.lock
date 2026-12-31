@@ -1833,6 +1833,7 @@ dependencies = [
  "meshnet-telemetry",
  "meshnet-tls",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

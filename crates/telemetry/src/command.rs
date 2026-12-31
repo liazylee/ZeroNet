@@ -80,6 +80,9 @@ pub enum RefusedKind {
     NotUnderstood,
     /// It could not be written down, so nothing was changed.
     Failed,
+    /// One that a later service has and this program does not know. `text` has the words.
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -211,6 +214,8 @@ mod tests {
     fn a_phase_from_later_is_no_reason_to_understand_nothing() {
         let phase: Phase = serde_json::from_str(r#""asleep""#).unwrap();
         assert_eq!(phase, Phase::Unknown);
+        let kind: RefusedKind = serde_json::from_str(r#""too_early""#).unwrap();
+        assert_eq!(kind, RefusedKind::Unknown);
     }
 
     #[test]

@@ -197,7 +197,7 @@ impl Server {
             .store(|store| store.overview(SystemTime::now()))
             .await?
             .settings;
-        check_prefix(prefix, &settings).map_err(Failure::bad_request)?;
+        check_prefix(prefix, &settings).map_err(Failure::bad_prefix)?;
         // On a task of its own: if the admin hangs up, the network must still not be left
         // half made.
         let server = Arc::clone(self);
@@ -455,6 +455,16 @@ impl Failure {
         Self::new(StatusCode::BAD_REQUEST, "bad_request", problem)
     }
 
+    /// These two have words of their own, because people meet them, and the page can explain them
+    /// in another language.
+    pub(crate) fn bad_name(problem: impl Display) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "bad_name", problem)
+    }
+
+    pub(crate) fn bad_prefix(problem: impl Display) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "bad_prefix", problem)
+    }
+
     /// The cause goes to our own log. It is nobody else's business.
     pub(crate) fn internal(cause: &dyn Display) -> Self {
         COMPLAINTS.say(format!("internal error: {cause}"));
@@ -653,6 +663,18 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(&path).unwrap();
     }
 
+    /// Windows deletes no database that is open, and an answer on its way may need it a little
+    /// longer than the test.
+    pub(crate) async fn remove(folder: &std::path::Path) {
+        for _ in 0..200 {
+            if std::fs::remove_dir_all(folder).is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("somebody still uses {}", folder.display());
+    }
+
     /// A server of a new folder, which devices reach by `entrance`.
     pub(crate) fn server(name: &str, entrance: Entrance) -> (std::path::PathBuf, Shared) {
         let path = std::env::temp_dir().join(format!("ct12-{name}-{}", std::process::id()));
@@ -698,6 +720,71 @@ pub(crate) mod tests {
         }
     }
 
+    /// Whoever waits for the database gets it in the order in which they asked. So a device that
+    /// asks to enter right behind the admin who deletes comes into every gap that there is.
+    #[tokio::test]
+    async fn looking_for_members_and_closing_is_one_step() {
+        let access = Access {
+            admission: meshnet_storage::Admission::Key,
+            ..Access::default()
+        };
+        let entrance = Entrance::direct("127.0.0.1:1".parse().unwrap(), ClientTls::None);
+        let (path, server) = server("closing", entrance);
+        for device_comes_first in [false, true] {
+            let prefix = "10.78.0.0/24".parse().unwrap();
+            let lab = server.add("lab".parse().unwrap(), prefix, access).await;
+            let lab = lab.unwrap();
+            let secret = lab.store(|store| store.join_secret()).await.unwrap();
+            let (path_id, tunnel_key) = (Identity::generate().id(), usable_key());
+            let wish = meshnet_control_domain::Registration {
+                name: "d".parse().unwrap(),
+                tunnel_key,
+                admission: Some(secret.admission(lab.key.id(), path_id, tunnel_key)),
+            };
+
+            let place = lab.store.clone().lock_owned().await;
+            let device = async {
+                let work =
+                    move |store: &mut Store| store.register(path_id, &wish, SystemTime::now());
+                lab.store(work).await
+            };
+            let deleting = server.delete("lab");
+            // The one that is asked first waits first.
+            let release = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                drop(place);
+            };
+            let later = tokio::time::sleep(Duration::from_millis(50));
+            if device_comes_first {
+                let deleting = async {
+                    later.await;
+                    deleting.await
+                };
+                let (entered, deleted, ()) = tokio::join!(device, deleting, release);
+                assert!(entered.unwrap().address.is_some());
+                assert_eq!(deleted.unwrap_err().answer.error, "has_members");
+            } else {
+                let device = async {
+                    later.await;
+                    device.await
+                };
+                let (deleted, entered, ()) = tokio::join!(deleting, device, release);
+                deleted.unwrap();
+                assert!(
+                    entered.unwrap_err().is_gone(),
+                    "it is in a space that is gone"
+                );
+            }
+        }
+        drop(server);
+        remove(&path).await;
+    }
+
+    /// Any key that gives protection.
+    fn usable_key() -> meshnet_control_domain::PublicKey {
+        meshnet_engine::PrivateKey::generate().public_key()
+    }
+
     /// The page can be reached from the internet. Whoever sends anything there must not make us
     /// look into the database, which has one place for all.
     #[tokio::test]
@@ -707,9 +794,9 @@ pub(crate) mod tests {
         let (path, server) = server("unreadable", entrance);
         let (tcp, page) = (listener().await, listener().await);
         let addresses = [tcp.local_addr().unwrap(), page.local_addr().unwrap()];
-        tokio::spawn(server.clone().serve(tcp, Acceptor::plain()));
         let page = Listener::Tcp(page, Acceptor::plain());
-        tokio::spawn(server.clone().serve_page(page));
+        let devices = tokio::spawn(server.clone().serve(tcp, Acceptor::plain()));
+        let page = tokio::spawn(server.clone().serve_page(page));
 
         // Somebody has the database, and does not let go of it.
         let place = server.first().store.clone().lock_owned().await;
@@ -746,7 +833,10 @@ pub(crate) mod tests {
         assert_eq!(ask(addresses[1], &signed).await, None);
         drop(place);
         assert!(ask(addresses[1], &signed).await.is_some());
-        let _ = std::fs::remove_dir_all(&path);
+        devices.abort();
+        page.abort();
+        drop(server);
+        remove(&path).await;
     }
 
     async fn listener() -> TcpListener {

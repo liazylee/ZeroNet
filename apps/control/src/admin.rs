@@ -202,6 +202,9 @@ struct StatusAnswer {
     prefix: String,
     /// The line that a device needs before its first contact. Without the secret of the key.
     join: String,
+    /// Another one after the key was replaced, by whomever. Whoever shows the key can see here
+    /// that it is an old one.
+    key_id: String,
     /// Who may enter with the key.
     admission: &'static str,
     /// What members may do with each other without a rule.
@@ -231,10 +234,11 @@ async fn status(
 }
 
 async fn describe(server: &Shared, network: &Arc<Network>) -> Result<StatusAnswer, Failure> {
-    let overview = network
-        .store(|store| store.overview(SystemTime::now()))
+    let (overview, secret) = network
+        .store(|store| Ok((store.overview(SystemTime::now())?, store.join_secret()?)))
         .await?;
     Ok(StatusAnswer {
+        key_id: secret.id(),
         network: overview.name.to_string(),
         prefix: overview.prefix.to_string(),
         join: server.join(network).to_string(),
@@ -297,8 +301,8 @@ async fn add_network(
     State(server): State<Shared>,
     Body(new): Body<NewNetwork>,
 ) -> Result<Response, Failure> {
-    let name = new.name.parse().map_err(Failure::bad_request)?;
-    let prefix = new.prefix.parse().map_err(Failure::bad_request)?;
+    let name = new.name.parse().map_err(Failure::bad_name)?;
+    let prefix = new.prefix.parse().map_err(Failure::bad_prefix)?;
     let (admission, members_may) = read_access(new.admission, new.members_may)?;
     let access = Access {
         admission: admission.unwrap_or_default(),
@@ -499,7 +503,7 @@ async fn rename(
     Id(id): Id,
     Body(NewName { name }): Body<NewName>,
 ) -> Result<Json<DeviceAnswer>, Failure> {
-    let name = name.parse().map_err(Failure::bad_request)?;
+    let name = name.parse().map_err(Failure::bad_name)?;
     let device = network
         .store(move |store| store.rename(DeviceId(id), &name, SystemTime::now()))
         .await?;

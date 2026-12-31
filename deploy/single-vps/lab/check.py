@@ -87,6 +87,9 @@ if more == ["off"]:
           (status, head))
     check("what can be downloaded stays", raw("HEAD", "/download/MeshNet-Setup.exe")[0] == 200)
     raise SystemExit(failed > 0)
+if more == ["old-token"]:
+    check("the token from before is worth nothing", signed("GET", "/v1/admin/networks")[0] == 401)
+    raise SystemExit(failed > 0)
 if more == ["again"]:
     check("it is back without a change in nginx", signed("GET", "/v1/admin/networks")[0] == 200)
     raise SystemExit(failed > 0)
@@ -116,6 +119,7 @@ print("-- devices")
 status, head, answer = raw("POST", "/v1/device/register", {}, b"{}")
 check("the page for devices answers", status == 401 and b'"signature"' in answer and each_once(head, *ALWAYS), answer)
 check("so does the other one", raw("GET", "/v1/device/snapshot?after=0.1")[0] == 401)
+check("each only in its own way", raw("GET", "/v1/device/register")[0] == 405)
 
 print("-- the admin's pages for the token, on the devices' address")
 ways = [

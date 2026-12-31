@@ -7,6 +7,8 @@ use std::{
     io::{BufRead, BufReader},
     path::Path,
     process::{Child, Command, Stdio},
+    thread,
+    time::Duration,
 };
 
 use meshnet_control_domain::{ClientTls, Join};
@@ -39,6 +41,26 @@ pub fn program(arguments: &[&str]) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_meshnet-control"));
     command.args(arguments);
     command
+}
+
+/// What the program says when it refuses to do something. If it does not refuse, a server
+/// would run for ever, so the time is limited.
+pub fn refusal(arguments: &[&str]) -> String {
+    let mut child = program(arguments)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(!status.success(), "{arguments:?} should be refused");
+            return String::from_utf8_lossy(&child.wait_with_output().unwrap().stderr).into_owned();
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("{arguments:?} should be refused, but it runs");
 }
 
 /// Returns the admin token.
