@@ -4,8 +4,9 @@
     python3 packaging/licenses.py <target> <file>
 
 <target> is what the programs are for, such as x86_64-pc-windows-msvc. The licences are taken
-from the sources that cargo has downloaded to build them, so this needs no network. It fails if
-a library comes without the text of its licence and none is in the folder licenses beside this.
+from the sources that cargo has downloaded to build them. What else belongs to this repository is
+downloaded now, because cargo tells nothing without it. It fails if a library comes without the
+text of its licence and none is in the folder licenses beside this.
 """
 
 import json
@@ -20,7 +21,7 @@ ADDED = Path(__file__).resolve().parent / "licenses"
 
 
 def metadata(target):
-    command = ["cargo", "metadata", "--format-version", "1", "--locked", "--offline", "--filter-platform", target]
+    command = ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target]
     root = Path(__file__).resolve().parent.parent
     return json.loads(subprocess.run(command, cwd=root, check=True, stdout=subprocess.PIPE).stdout)
 

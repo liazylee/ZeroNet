@@ -4,7 +4,7 @@
 |---|---|---|---|
 | Windows 10 and 11, x64 | `MeshNet-Setup.exe` | [`windows/build.ps1`](windows/build.ps1) | [`windows/test.ps1`](windows/test.ps1) |
 | macOS 13 or later, Apple Silicon | `MeshNet.pkg` | [`macos/build.sh`](macos/build.sh), on a Mac | [`macos/test.sh`](macos/test.sh), on a Mac |
-| Linux, x64 | `meshnet-linux-x64.tar.gz` | [`linux/build.sh`](linux/build.sh) | |
+| Linux, x64 | `meshnet-linux-x64.tar.gz` | [`linux/build.sh`](linux/build.sh) | [`linux/test.sh`](linux/test.sh) |
 
 Each script says at its top what it needs. The result is in `target/packages`. All of them keep the keys and spaces of a computer, take over the place of an old version, and go back to it if the new one does not answer. [Feature 14](../docs/features/14-desktop-app.md) explains how, and what is unproven.
 
@@ -26,7 +26,7 @@ packaging/macos/build.sh target/release
 packaging/macos/test.sh
 ```
 
-Neither test needs special rights or touches an installed MeshNet. They play the parts that would: `meshnet-agent` on Windows, `launchd` on macOS. With all rights, [another trial](../tests/install/README.md) does it for real on computers that are thrown away. [GitHub](../.github/workflows/installers.yml) runs all three after each change, and keeps the installers of each run.
+Neither test needs special rights or touches an installed MeshNet. They play the parts that would: `meshnet-agent` on Windows, `launchd` on macOS. With all rights, [another trial](../tests/install/README.md) does it for real on computers that are thrown away. [GitHub](../.github/workflows/installers.yml) runs all of them, and those for Linux, after each change, and keeps the installers of each run.
 
 What each part of a computer gets:
 
@@ -39,7 +39,7 @@ What each part of a computer gets:
 | Log, for administrators | `C:\ProgramData\MeshNet\agent.log` | `/Library/Logs/MeshNet/agent.log` |
 | What the installer said | `%TEMP%\Setup Log*.txt` if started with `/LOG` | `/var/log/install.log`, lines with `MeshNet` |
 
-**The licences of the libraries** that are built into our programs stand in `third-party-licenses.txt` beside them. [`licenses.py`](licenses.py) writes it, from the sources that cargo has already downloaded. If a new library comes without its licence, the script stops and says so. Put the text into [`licenses/`](licenses/) then. The package for Linux does not have that file yet.
+**The licences of the libraries** that are built into our programs stand in `third-party-licenses.txt` beside them. [`licenses.py`](licenses.py) writes it, from the sources that cargo has already downloaded. If a new library comes without its licence, the script stops and says so. Put the text into [`licenses/`](licenses/) then.
 
 `ChineseSimplified.isl` is the translation of Inno Setup by Zhenghan Yang, unchanged from its [repository](https://github.com/jrsoftware/issrc/tree/is-6_7_3/Files/Languages/Unofficial). `wintun-license.txt` is the licence that comes with `wintun.dll`. It allows passing the file on beside a program that uses it only as intended.
 
