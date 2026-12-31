@@ -1137,6 +1137,7 @@ dependencies = [
  "hyper-util",
  "meshnet-control-domain",
  "meshnet-engine",
+ "meshnet-ipam",
  "meshnet-storage",
  "meshnet-telemetry",
  "meshnet-tls",

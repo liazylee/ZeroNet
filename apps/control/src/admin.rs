@@ -1,6 +1,6 @@
 //! What the admin may do. The contract is `contracts/admin-api/README.md`.
 
-use std::{collections::BTreeMap, net::Ipv4Addr, time::SystemTime};
+use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc, time::SystemTime};
 
 use axum::{
     Json, Router,
@@ -15,7 +15,7 @@ use meshnet_storage::{AuditEntry, Device, Published, Rule};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::server::{Body, Failure, Id, Params, Shared};
+use crate::server::{Body, Failure, Id, Network, Params, Shared, Within};
 
 /// Makes a leaked token easy to recognise, for people and for programs that look for them.
 const TOKEN_PREFIX: &str = "meshnet-admin-";
@@ -49,17 +49,22 @@ fn hash(token: &str) -> [u8; 32] {
 }
 
 pub(crate) fn routes(server: &Shared) -> Router<Shared> {
+    let of_a_network = Router::new()
+        .route("/status", get(status))
+        .route("/devices", get(devices))
+        .route("/devices/{id}", patch(rename).delete(remove))
+        .route("/devices/{id}/approve", post(approve))
+        .route("/devices/{id}/reject", post(reject))
+        .route("/published", get(published).post(publish))
+        .route("/published/{id}", delete(withdraw))
+        .route("/rules", get(rules).post(add_rule))
+        .route("/rules/{id}", delete(remove_rule))
+        .route("/audit", get(audit));
     Router::new()
-        .route("/v1/admin/status", get(status))
-        .route("/v1/admin/devices", get(devices))
-        .route("/v1/admin/devices/{id}", patch(rename).delete(remove))
-        .route("/v1/admin/devices/{id}/approve", post(approve))
-        .route("/v1/admin/devices/{id}/reject", post(reject))
-        .route("/v1/admin/published", get(published).post(publish))
-        .route("/v1/admin/published/{id}", delete(withdraw))
-        .route("/v1/admin/rules", get(rules).post(add_rule))
-        .route("/v1/admin/rules/{id}", delete(remove_rule))
-        .route("/v1/admin/audit", get(audit))
+        .route("/v1/admin/networks", get(networks).post(add_network))
+        .nest("/v1/admin/networks/{network}", of_a_network.clone())
+        // Without a name: the first one.
+        .nest("/v1/admin", of_a_network)
         // Around all routes above, so that a new one cannot forget it.
         .route_layer(middleware::from_fn_with_state(server.clone(), only_admin))
 }
@@ -75,7 +80,8 @@ async fn only_admin(
         .and_then(|header| header.to_str().ok()?.strip_prefix("Bearer "))
         .map(hash);
     // Read each time: a command on the server can replace it while we run.
-    let expected = server.store(|store| store.admin_token_hash()).await?;
+    let first = server.first();
+    let expected = first.store(|store| store.admin_token_hash()).await?;
     // An ordinary comparison is good enough. How long it takes says something about a hash,
     // and from a hash nobody gets back to the token.
     if presented != Some(expected) {
@@ -92,6 +98,8 @@ async fn only_admin(
 struct StatusAnswer {
     network: String,
     prefix: String,
+    /// The line that a device needs before its first contact.
+    join: String,
     /// Devices need this to recognise the server.
     server_key: String,
     generation: String,
@@ -109,14 +117,22 @@ struct StatusAnswer {
     devices_ahead: Vec<u64>,
 }
 
-async fn status(State(server): State<Shared>) -> Result<Json<StatusAnswer>, Failure> {
-    let overview = server
+async fn status(
+    State(server): State<Shared>,
+    Within(network): Within,
+) -> Result<Json<StatusAnswer>, Failure> {
+    describe(&server, &network).await.map(Json)
+}
+
+async fn describe(server: &Shared, network: &Arc<Network>) -> Result<StatusAnswer, Failure> {
+    let overview = network
         .store(|store| store.overview(SystemTime::now()))
         .await?;
-    Ok(Json(StatusAnswer {
+    Ok(StatusAnswer {
         network: overview.name.to_string(),
         prefix: overview.prefix.to_string(),
-        server_key: server.key.id().to_string(),
+        join: server.join(network).to_string(),
+        server_key: network.key.id().to_string(),
         generation: overview.position.generation.to_string(),
         version: overview.position.version,
         devices: overview
@@ -129,8 +145,38 @@ async fn status(State(server): State<Shared>) -> Result<Json<StatusAnswer>, Fail
         lease_seconds: overview.settings.lease_seconds,
         stun_server: overview.settings.stun_server.map(|a| a.to_string()),
         relay: overview.settings.relay,
-        devices_ahead: server.devices_ahead(),
-    }))
+        devices_ahead: network.devices_ahead(),
+    })
+}
+
+#[derive(Serialize)]
+struct Networks {
+    networks: Vec<StatusAnswer>,
+}
+
+async fn networks(State(server): State<Shared>) -> Result<Json<Networks>, Failure> {
+    let mut networks = Vec::new();
+    for network in server.networks() {
+        networks.push(describe(&server, &network).await?);
+    }
+    Ok(Json(Networks { networks }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewNetwork {
+    name: String,
+    prefix: String,
+}
+
+async fn add_network(
+    State(server): State<Shared>,
+    Body(NewNetwork { name, prefix }): Body<NewNetwork>,
+) -> Result<Response, Failure> {
+    let name = name.parse().map_err(Failure::bad_request)?;
+    let prefix = prefix.parse().map_err(Failure::bad_request)?;
+    let network = server.add(name, prefix).await?;
+    Ok(added(true, describe(&server, &network).await?))
 }
 
 #[derive(Serialize)]
@@ -143,11 +189,15 @@ struct DeviceAnswer {
     path_id: String,
     tunnel_key: String,
     registered_at: u64,
+    /// `null` if it has not asked since the server started.
+    seconds_since_asked: Option<u64>,
 }
 
-impl From<Device> for DeviceAnswer {
-    fn from(device: Device) -> Self {
+impl DeviceAnswer {
+    fn new(network: &Network, device: Device) -> Self {
+        let silence = network.silence(device.path_id);
         Self {
+            seconds_since_asked: silence.map(|silence| silence.as_secs()),
             id: device.id.0,
             state: device.state.name(),
             address: device.address,
@@ -172,16 +222,19 @@ struct Which {
 }
 
 async fn devices(
-    State(server): State<Shared>,
+    Within(network): Within,
     Params(Which { state }): Params<Which>,
 ) -> Result<Json<Devices>, Failure> {
     let state: Option<DeviceState> = state
         .map(|text| text.parse())
         .transpose()
         .map_err(Failure::bad_request)?;
-    let devices = server.store(move |store| store.devices(state)).await?;
+    let devices = network.store(move |store| store.devices(state)).await?;
     Ok(Json(Devices {
-        devices: devices.into_iter().map(DeviceAnswer::from).collect(),
+        devices: devices
+            .into_iter()
+            .map(|device| DeviceAnswer::new(&network, device))
+            .collect(),
     }))
 }
 
@@ -193,29 +246,29 @@ struct Approval {
 }
 
 async fn approve(
-    State(server): State<Shared>,
+    Within(network): Within,
     Id(id): Id,
     Body(Approval { fingerprint }): Body<Approval>,
 ) -> Result<Json<DeviceAnswer>, Failure> {
     let fingerprint = fingerprint.parse().map_err(Failure::bad_request)?;
-    let device = server
+    let device = network
         .store(move |store| store.approve(DeviceId(id), fingerprint, SystemTime::now()))
         .await?;
-    Ok(Json(device.into()))
+    Ok(Json(DeviceAnswer::new(&network, device)))
 }
 
-async fn reject(State(server): State<Shared>, Id(id): Id) -> Result<Json<DeviceAnswer>, Failure> {
-    let device = server
+async fn reject(Within(network): Within, Id(id): Id) -> Result<Json<DeviceAnswer>, Failure> {
+    let device = network
         .store(move |store| store.reject(DeviceId(id), SystemTime::now()))
         .await?;
-    Ok(Json(device.into()))
+    Ok(Json(DeviceAnswer::new(&network, device)))
 }
 
-async fn remove(State(server): State<Shared>, Id(id): Id) -> Result<Json<DeviceAnswer>, Failure> {
-    let device = server
+async fn remove(Within(network): Within, Id(id): Id) -> Result<Json<DeviceAnswer>, Failure> {
+    let device = network
         .store(move |store| store.remove(DeviceId(id), SystemTime::now()))
         .await?;
-    Ok(Json(device.into()))
+    Ok(Json(DeviceAnswer::new(&network, device)))
 }
 
 #[derive(Deserialize)]
@@ -225,15 +278,15 @@ struct NewName {
 }
 
 async fn rename(
-    State(server): State<Shared>,
+    Within(network): Within,
     Id(id): Id,
     Body(NewName { name }): Body<NewName>,
 ) -> Result<Json<DeviceAnswer>, Failure> {
     let name = name.parse().map_err(Failure::bad_request)?;
-    let device = server
+    let device = network
         .store(move |store| store.rename(DeviceId(id), &name, SystemTime::now()))
         .await?;
-    Ok(Json(device.into()))
+    Ok(Json(DeviceAnswer::new(&network, device)))
 }
 
 #[derive(Serialize)]
@@ -259,8 +312,8 @@ struct AllPublished {
     published: Vec<PublishedAnswer>,
 }
 
-async fn published(State(server): State<Shared>) -> Result<Json<AllPublished>, Failure> {
-    let published = server.store(|store| store.published()).await?;
+async fn published(Within(network): Within) -> Result<Json<AllPublished>, Failure> {
+    let published = network.store(|store| store.published()).await?;
     Ok(Json(AllPublished {
         published: published.into_iter().map(PublishedAnswer::from).collect(),
     }))
@@ -275,11 +328,11 @@ struct NewPublished {
 }
 
 async fn publish(
-    State(server): State<Shared>,
+    Within(network): Within,
     Body(new): Body<NewPublished>,
 ) -> Result<Response, Failure> {
     let prefix = Prefix::of_machines(&new.prefix).map_err(Failure::bad_request)?;
-    let (published, is_new) = server
+    let (published, is_new) = network
         .store(move |store| store.publish(DeviceId(new.gateway), prefix, SystemTime::now()))
         .await?;
     Ok(added(is_new, PublishedAnswer::from(published)))
@@ -294,8 +347,8 @@ struct Withdrawn {
     rules: Vec<RuleAnswer>,
 }
 
-async fn withdraw(State(server): State<Shared>, Id(id): Id) -> Result<Json<Withdrawn>, Failure> {
-    let (published, rules) = server
+async fn withdraw(Within(network): Within, Id(id): Id) -> Result<Json<Withdrawn>, Failure> {
+    let (published, rules) = network
         .store(move |store| store.withdraw(id, SystemTime::now()))
         .await?;
     Ok(Json(Withdrawn {
@@ -339,8 +392,8 @@ struct Rules {
     rules: Vec<RuleAnswer>,
 }
 
-async fn rules(State(server): State<Shared>) -> Result<Json<Rules>, Failure> {
-    let rules = server.store(|store| store.rules()).await?;
+async fn rules(Within(network): Within) -> Result<Json<Rules>, Failure> {
+    let rules = network.store(|store| store.rules()).await?;
     Ok(Json(Rules {
         rules: rules.into_iter().map(RuleAnswer::from).collect(),
     }))
@@ -355,20 +408,17 @@ struct NewRule {
     service: String,
 }
 
-async fn add_rule(
-    State(server): State<Shared>,
-    Body(new): Body<NewRule>,
-) -> Result<Response, Failure> {
+async fn add_rule(Within(network): Within, Body(new): Body<NewRule>) -> Result<Response, Failure> {
     let service = new.service.parse().map_err(Failure::bad_request)?;
     let (source, destination) = (DeviceId(new.source), new.destination);
-    let (rule, is_new) = server
+    let (rule, is_new) = network
         .store(move |store| store.add_rule(source, destination, service, SystemTime::now()))
         .await?;
     Ok(added(is_new, RuleAnswer::from(rule)))
 }
 
-async fn remove_rule(State(server): State<Shared>, Id(id): Id) -> Result<StatusCode, Failure> {
-    server
+async fn remove_rule(Within(network): Within, Id(id): Id) -> Result<StatusCode, Failure> {
+    network
         .store(move |store| store.remove_rule(id, SystemTime::now()))
         .await?;
     Ok(StatusCode::NO_CONTENT)
@@ -396,10 +446,10 @@ struct Page {
 }
 
 async fn audit(
-    State(server): State<Shared>,
+    Within(network): Within,
     Params(Page { before }): Params<Page>,
 ) -> Result<Json<Audit>, Failure> {
-    let entries = server
+    let entries = network
         .store(move |store| store.audit(before, AUDIT_PAGE))
         .await?;
     let answer = |entry: AuditEntry| AuditAnswer {

@@ -10,10 +10,9 @@ Group=meshnet-relay
 UMask=0077
 StateDirectory=meshnet-relay
 StateDirectoryMode=0700
-# MESHNET_PAIRS holds one "--allow A:B" for each pair of devices that share a rule.
-# `meshnet-admin` writes the file. Without it, the relay runs and forwards for nobody.
-EnvironmentFile=-/etc/meshnet/relay-pairs.env
-ExecStart=/opt/meshnet/meshnet-relay --tls /var/lib/meshnet-relay/tls --listen 0.0.0.0:28080 --stun 0.0.0.0:23478 --name meshnet-relay $MESHNET_PAIRS
+# The control server writes the list of pairs that share a rule. Without it, the relay runs and
+# forwards for nobody.
+ExecStart=/opt/meshnet/meshnet-relay --tls /var/lib/meshnet-relay/tls --listen 0.0.0.0:28080 --stun 0.0.0.0:23478 --name meshnet-relay --allow-from /run/meshnet-pairs/pairs
 # It reports traffic every two seconds while devices talk, about 100 MB a day for 40 pairs.
 StandardOutput=null
 StandardError=journal

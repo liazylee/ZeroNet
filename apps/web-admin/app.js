@@ -1,0 +1,490 @@
+// The admin's page. It keeps no state of its own: it asks the server every few seconds and
+// draws what has changed. The interface is contracts/admin-api/README.md.
+//
+// Everything that comes from the server goes into the page as text, never as HTML.
+import { changeLanguage, say } from "./words.js";
+
+const ASK_EVERY = 3000;
+// A managed agent asks every 5 seconds, others can take 25.
+const ONLINE_SECONDS = 30;
+
+const main = document.getElementById("main");
+const trouble = document.getElementById("trouble");
+const message = document.getElementById("message");
+const leaveButton = document.getElementById("leave");
+
+// Only this tab knows it, and forgets it when it is closed.
+let token = sessionStorage.getItem("token");
+let refresh = async () => {};
+
+// ---------------------------------------------------------------- asking the server
+
+class Refused extends Error {}
+class SignedOut extends Error {}
+
+async function ask(method, page, body) {
+  const answer = await fetch(`/v1/admin/${page}`, {
+    method,
+    headers: { authorization: `Bearer ${token}` },
+    body: body && JSON.stringify(body),
+    cache: "no-store",
+  });
+  if (answer.status === 204) return null;
+  const document = await answer.json();
+  if (answer.status === 401) throw new SignedOut(document.message);
+  if (!answer.ok) throw new Refused(document.message);
+  return document;
+}
+
+/// Runs what a button does. The button waits for it, and a refusal is shown.
+async function act(button, work) {
+  button.disabled = true;
+  message.hidden = true;
+  try {
+    await work();
+  } catch (error) {
+    if (error instanceof SignedOut) return signIn(say("token_wrong"));
+    message.textContent = error instanceof Refused ? error.message : say("offline");
+    message.hidden = false;
+  } finally {
+    button.disabled = false;
+  }
+  await refresh();
+}
+
+// ---------------------------------------------------------------- making elements
+
+function h(tag, properties = {}, ...children) {
+  const element = Object.assign(document.createElement(tag), properties);
+  element.append(...children.flat(Infinity).filter((child) => child != null));
+  return element;
+}
+
+const button = (text, work, className = "") => {
+  const element = h("button", { type: "button", className }, text);
+  element.onclick = () => act(element, work);
+  return element;
+};
+
+const field = (label, input, help) =>
+  h("label", {}, h("span", {}, label), input, help && h("small", {}, help));
+
+const form = (work, ...children) => {
+  const element = h("form", {}, ...children);
+  element.onsubmit = (event) => {
+    event.preventDefault();
+    act(element.querySelector("button[type=submit]"), work);
+  };
+  return element;
+};
+
+const table = (heads, rows) =>
+  h(
+    "div",
+    { className: "scroll" },
+    h(
+      "table",
+      {},
+      h("thead", {}, h("tr", {}, heads.map((head) => h("th", {}, head)))),
+      h("tbody", {}, rows.map((cells) => h("tr", {}, cells.map((cell) => h("td", {}, cell))))),
+    ),
+  );
+
+/// A part of the page that is drawn again only if its data is not the same as before, so
+/// that a button does not vanish under the mouse.
+function part(draw) {
+  const element = h("div");
+  let drawn;
+  return [
+    element,
+    (data) => {
+      const text = JSON.stringify(data);
+      if (text !== drawn) element.replaceChildren(...[draw(data)].flat(Infinity));
+      drawn = text;
+    },
+  ];
+}
+
+function copyable(text) {
+  const code = h("code", {}, text);
+  const copy = h("button", { type: "button", className: "quiet" }, say("copy"));
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      copy.textContent = say("copied");
+      setTimeout(() => (copy.textContent = say("copy")), 1500);
+    } catch {
+      getSelection().selectAllChildren(code);
+    }
+  };
+  return h("div", { className: "copyable" }, code, copy);
+}
+
+// ---------------------------------------------------------------- signing in
+
+function signIn(problem) {
+  token = null;
+  sessionStorage.removeItem("token");
+  refresh = async () => {};
+  leaveButton.hidden = true;
+  const input = h("input", { type: "password", required: true, autocomplete: "off" });
+  const box = h(
+    "form",
+    { className: "card narrow" },
+    h("h1", {}, say("token_title")),
+    field(say("token_title"), input, say("token_help")),
+    problem && h("p", { className: "bad" }, problem),
+    h("button", { type: "submit" }, say("sign_in")),
+  );
+  box.onsubmit = (event) => {
+    event.preventDefault();
+    // Whatever was copied with it. A header could not carry other characters either.
+    token = input.value.replace(/[^\x21-\x7e]/g, "");
+    sessionStorage.setItem("token", token);
+    start();
+  };
+  main.replaceChildren(box);
+  input.focus();
+}
+
+// ---------------------------------------------------------------- the page
+
+const chosen = () => decodeURIComponent(location.hash.slice(1));
+
+function start() {
+  leaveButton.hidden = false;
+  const [tabs, drawTabs] = part(({ names, current }) => [
+    names.map((name) =>
+      h("a", { href: `#${name}`, className: name === current ? "current" : "" }, name),
+    ),
+    h("a", { href: "#+", className: current === "+" ? "current" : "" }, `+ ${say("new_network")}`),
+  ]);
+  const body = h("div");
+  main.replaceChildren(h("nav", { ariaLabel: say("networks") }, tabs), body);
+
+  let shown; // which network's page is in `body`
+  let update;
+  let latest = 0;
+  refresh = async () => {
+    const turn = ++latest;
+    try {
+      const { networks } = await ask("GET", "networks");
+      const names = networks.map((network) => network.network);
+      const current = chosen() === "+" || names.includes(chosen()) ? chosen() : names[0];
+      let data;
+      if (current !== "+") {
+        const [{ devices }, { rules }] = await Promise.all([
+          ask("GET", `networks/${current}/devices`),
+          ask("GET", `networks/${current}/rules`),
+        ]);
+        const status = networks.find((network) => network.network === current);
+        data = { status, devices, rules };
+      }
+      // Meanwhile somebody may have chosen another network, or signed out.
+      if (turn !== latest || !token) return;
+      trouble.textContent = "";
+      drawTabs({ names, current });
+      if (shown !== current) {
+        shown = current;
+        const page = current === "+" ? newNetworkPage(networks) : networkPage(current);
+        body.replaceChildren(page.element);
+        update = page.update;
+      }
+      update(data);
+    } catch (error) {
+      if (turn !== latest) return;
+      if (error instanceof SignedOut) signIn(say("token_wrong"));
+      else trouble.textContent = say("offline");
+    }
+  };
+  refresh();
+}
+
+function newNetworkPage(networks) {
+  const name = h("input", {
+    required: true, maxLength: 63, pattern: "[a-z0-9]([a-z0-9\\-]*[a-z0-9])?",
+  });
+  const prefix = h("input", { required: true, value: freePrefix(networks) });
+  const element = form(
+    async () => {
+      const made = await ask("POST", "networks", { name: name.value, prefix: prefix.value.trim() });
+      location.hash = made.network;
+    },
+    h("h1", {}, say("new_network")),
+    field(say("name"), name, say("name_help")),
+    field(say("prefix"), prefix, say("prefix_help")),
+    h("button", { type: "submit" }, say("create")),
+  );
+  element.className = "card narrow";
+  return { element, update: () => {} };
+}
+
+/// A suggestion. Drawn at random, because everybody's home already uses the well-known ones.
+function freePrefix(networks) {
+  const taken = networks.map((network) => network.prefix);
+  for (;;) {
+    const [a, b] = crypto.getRandomValues(new Uint8Array(2));
+    const prefix = `10.${64 + (a % 128)}.${b}.0/24`;
+    if (!taken.includes(prefix)) return prefix;
+  }
+}
+
+function networkPage(network) {
+  const page = (rest) => `networks/${network}/${rest}`;
+  const [title, drawTitle] = part(({ prefix, ahead }) => [
+    h("h1", {}, network, " ", h("small", {}, prefix)),
+    ahead && h("p", { className: "bad" }, say("went_back")),
+  ].filter(Boolean));
+  const [waiting, drawWaiting] = part((devices) => waitingCard(page, devices));
+  const [members, drawMembers] = part((devices) => membersTable(page, devices));
+  const [rules, drawRules] = part((data) => rulesTable(page, data));
+  const [adding, drawAdding] = part((devices) => ruleForm(page, devices));
+  const [joining, drawJoining] = part(addDevice);
+  const element = h(
+    "div",
+    {},
+    title,
+    waiting,
+    h("section", { className: "card" }, h("h2", {}, say("devices")), members, joining),
+    h(
+      "section",
+      { className: "card" },
+      h("h2", {}, say("rules")),
+      h("p", { className: "help" }, say("rules_help")),
+      rules,
+      adding,
+    ),
+    logCard(page),
+  );
+  return {
+    element,
+    update({ status, devices, rules }) {
+      const approved = devices.filter((device) => device.state === "approved");
+      const names = approved.map(({ id, name }) => ({ id, name }));
+      drawTitle({ prefix: status.prefix, ahead: status.devices_ahead.length > 0 });
+      drawWaiting(devices.filter((device) => device.state === "pending").map(
+        ({ id, name, fingerprint }) => ({ id, name, fingerprint }),
+      ));
+      // The number of seconds changes all the time, what we say about it does not.
+      drawMembers(approved.map(({ id, name, address, fingerprint, seconds_since_asked }) => ({
+        id, name, address, fingerprint, contact: contact(seconds_since_asked),
+      })));
+      drawJoining({ line: status.join, open: approved.length === 0 });
+      drawRules({ rules, names });
+      drawAdding(names);
+    },
+  };
+}
+
+function contact(seconds) {
+  if (seconds == null) return say("never");
+  if (seconds < ONLINE_SECONDS) return say("online");
+  if (seconds < 120) return say("silent", say("minutes", 1));
+  if (seconds < 7200) return say("silent", say("minutes", Math.floor(seconds / 60)));
+  return say("silent", say("hours", Math.floor(seconds / 3600)));
+}
+
+// Survives that the card is drawn again, for example because one more device asks.
+const withoutPing = new Set();
+
+function waitingCard(page, devices) {
+  if (devices.length === 0) return [];
+  const key = (device) => page(device.fingerprint);
+  const card = (device) => {
+    const box = h("input", { type: "checkbox", checked: !withoutPing.has(key(device)) });
+    box.onchange = () => withoutPing[box.checked ? "delete" : "add"](key(device));
+    const approve = async () => {
+      // The server compares it, so this is the device that was on the screen.
+      await ask("POST", page(`devices/${device.id}/approve`), { fingerprint: device.fingerprint });
+      if (box.checked) {
+        const others = (await ask("GET", page("devices?state=approved"))).devices;
+        await allow(page, [device.id], others.map((other) => other.id), "ping", true);
+      }
+    };
+    return h(
+      "div",
+      { className: "device" },
+      h("strong", {}, device.name),
+      h("code", { className: "fingerprint" }, device.fingerprint),
+      h("label", { className: "check" }, box, say("with_ping")),
+      h(
+        "div",
+        { className: "buttons" },
+        button(say("approve"), approve),
+        button(say("reject"), () => ask("POST", page(`devices/${device.id}/reject`)), "quiet"),
+      ),
+    );
+  };
+  return h(
+    "section",
+    { className: "card waiting" },
+    h("h2", {}, say("waiting")),
+    h("p", { className: "help" }, say("waiting_help")),
+    devices.map(card),
+  );
+}
+
+function membersTable(page, devices) {
+  if (devices.length === 0) return h("p", {}, say("no_devices"));
+  const rename = async (device) => {
+    const name = prompt(say("rename_ask", device.name), device.name);
+    if (name && name !== device.name) {
+      await ask("PATCH", page(`devices/${device.id}`), { name });
+    }
+  };
+  const remove = async (device) => {
+    if (confirm(say("remove_ask", device.name))) await ask("DELETE", page(`devices/${device.id}`));
+  };
+  const row = (device) => [
+    h("strong", {}, device.name),
+    h("code", {}, device.address),
+    h("span", { className: device.contact === say("online") ? "good" : "" }, device.contact),
+    h("code", {}, device.fingerprint),
+    h(
+      "div",
+      { className: "buttons" },
+      button(say("rename"), () => rename(device), "quiet"),
+      button(say("remove"), () => remove(device), "quiet"),
+    ),
+  ];
+  return table(
+    [say("name"), say("address"), say("state"), say("fingerprint"), ""],
+    devices.map(row),
+  );
+}
+
+function addDevice({ line, open }) {
+  const systems = {
+    Windows: [`.\\install.ps1 -Join '${line}'`, `.\\meshnet-agent.exe connect node '${line}' my-windows`],
+    Linux: [`sudo ./install.sh '${line}'`, `sudo ./meshnet-agent connect node '${line}' my-linux`],
+    macOS: [`sudo ./install.sh '${line}'`, `sudo ./meshnet-agent connect node '${line}' my-mac`],
+  };
+  // With the same name, only one is open at a time.
+  const system = ([name, [install, run]]) =>
+    h(
+      "details",
+      { className: "system", name: "system" },
+      h("summary", {}, name, name === "Windows" ? h("small", {}, ` ${say("as_admin")}`) : null),
+      h("span", {}, say("install")),
+      copyable(install),
+      h("span", {}, say("try_it")),
+      copyable(run),
+    );
+  const [, address] = line.match(/^https?:\/\/([^#]*)/);
+  const isLocal = /^(127\.|localhost|\[::1\]|<)/.test(address);
+  return h(
+    "details",
+    { open },
+    h("summary", {}, say("add_device")),
+    isLocal ? h("p", { className: "bad" }, say("no_public_join", address)) : null,
+    h("p", { className: "help" }, say("add_help")),
+    Object.entries(systems).map(system),
+    h("h3", {}, say("join_line")),
+    h("p", { className: "help" }, say("join_help")),
+    copyable(line),
+  );
+}
+
+function rulesTable(page, { rules, names }) {
+  if (rules.length === 0) return h("p", {}, say("no_rules"));
+  const name = (id) => names.find((device) => device.id === id)?.name ?? `#${id}`;
+  const place = (to) =>
+    typeof to === "object" ? say("behind", to.prefix, name(to.gateway)) : name(to);
+  const row = (rule) => [
+    name(rule.source),
+    place(rule.destination),
+    h("code", {}, rule.service),
+    button(say("remove"), () => ask("DELETE", page(`rules/${rule.id}`)), "quiet"),
+  ];
+  return table([say("from"), say("to"), say("service"), ""], rules.map(row));
+}
+
+const EVERY = "all";
+
+function ruleForm(page, names) {
+  if (names.length < 2) return h("p", { className: "help" }, say("too_few"));
+  const devices = () =>
+    h(
+      "select",
+      {},
+      names.map((device) => h("option", { value: device.id }, device.name)),
+      h("option", { value: EVERY }, say("all")),
+    );
+  const [from, to] = [devices(), devices()];
+  to.selectedIndex = 1;
+  const kind = h("select", {}, ["ping", "tcp", "udp"].map((word) => h("option", {}, word)));
+  const port = h("input", { pattern: "[0-9]+(-[0-9]+)?", size: 12, disabled: true });
+  kind.onchange = () => (port.disabled = kind.value === "ping");
+  const both = h("input", { type: "checkbox" });
+  const ids = (select) =>
+    select.value === EVERY ? names.map((device) => device.id) : [Number(select.value)];
+  const work = async () => {
+    if (from.value === to.value && from.value !== EVERY) throw new Refused(say("need_two"));
+    const service = port.disabled || !port.value ? kind.value : `${kind.value}/${port.value}`;
+    await allow(page, ids(from), ids(to), service, both.checked);
+  };
+  return form(
+    work,
+    h(
+      "div",
+      { className: "row" },
+      field(say("from"), from),
+      field(say("to"), to),
+      field(say("service"), kind),
+      field(say("port"), port, say("port_help")),
+      h("label", { className: "check" }, both, say("both_ways")),
+      h("button", { type: "submit" }, say("allow")),
+    ),
+  );
+}
+
+/// One rule for each pair and direction. Those that exist already stay as they are.
+async function allow(page, sources, destinations, service, both) {
+  const pairs = sources
+    .flatMap((source) => destinations.map((destination) => [source, destination]))
+    .filter(([source, destination]) => source !== destination);
+  for (const [source, destination] of pairs) {
+    await ask("POST", page("rules"), { source, destination, service });
+    if (both) await ask("POST", page("rules"), { source: destination, destination: source, service });
+  }
+}
+
+function logCard(page) {
+  const list = h("div");
+  const details = h("details", { className: "card" }, h("summary", {}, say("log")), list);
+  details.ontoggle = async () => {
+    if (!details.open) return;
+    try {
+      const { entries } = await ask("GET", page("audit"));
+      const row = (entry) => [
+        new Date(entry.at * 1000).toLocaleString(),
+        entry.actor,
+        `${entry.action}: ${entry.detail}`,
+      ];
+      list.replaceChildren(table([say("time"), say("who"), say("what")], entries.map(row)));
+    } catch {
+      list.textContent = say("offline");
+    }
+  };
+  return details;
+}
+
+// ---------------------------------------------------------------- beginning
+
+const languageButton = document.getElementById("language");
+languageButton.textContent = say("language");
+languageButton.onclick = changeLanguage;
+leaveButton.textContent = say("leave");
+leaveButton.onclick = () => signIn();
+window.onhashchange = () => refresh();
+
+if (token) start();
+else signIn();
+
+(async () => {
+  for (;;) {
+    await new Promise((wake) => setTimeout(wake, ASK_EVERY));
+    // Nobody looks at a page in the background.
+    if (!document.hidden) await refresh();
+  }
+})();

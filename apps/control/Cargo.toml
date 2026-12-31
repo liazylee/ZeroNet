@@ -11,6 +11,7 @@ hyper = { version = "1.13", features = ["http1", "server"] }
 hyper-util = { version = "0.1.23", features = ["service", "tokio"] }
 meshnet-control-domain = { path = "../../crates/control-domain" }
 meshnet-engine = { path = "../../crates/engine" }
+meshnet-ipam = { path = "../../crates/ipam" }
 meshnet-storage = { path = "../../crates/storage" }
 meshnet-telemetry = { path = "../../crates/telemetry" }
 meshnet-tls = { path = "../../crates/tls", features = ["server"] }

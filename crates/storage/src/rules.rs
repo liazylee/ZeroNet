@@ -2,7 +2,7 @@
 
 use std::time::SystemTime;
 
-use meshnet_control_domain::{Destination, DeviceId, DeviceState, Service};
+use meshnet_control_domain::{Destination, DeviceId, DeviceState, PeerId, Service};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::{
@@ -49,6 +49,17 @@ impl Store {
             .prepare_cached(&format!("SELECT {COLUMNS} FROM rule ORDER BY id"))?;
         let rules = query.query_map([], Rule::read)?;
         Ok(rules.collect::<Result<_, _>>()?)
+    }
+
+    /// The path ids of all devices that share a rule, each pair once. Only they need the relay.
+    pub fn pairs(&self) -> Result<Vec<(PeerId, PeerId)>, Error> {
+        let mut query = self.db.prepare_cached(
+            "SELECT DISTINCT min(a.path_id, b.path_id), max(a.path_id, b.path_id)
+             FROM rule JOIN device a ON a.id = source JOIN device b ON b.id = destination
+             ORDER BY 1, 2",
+        )?;
+        let pairs = query.query_map([], |row| Ok((text(row, 0)?, text(row, 1)?)))?;
+        Ok(pairs.collect::<Result<_, _>>()?)
     }
 
     /// The second value says whether the rule is new. If it exists already, that one is

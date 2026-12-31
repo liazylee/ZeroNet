@@ -404,6 +404,171 @@ async fn a_replaced_certificate_is_used_without_a_restart() {
     assert_eq!(a.snapshot().await.rules.len(), 1);
 }
 
+/// Everything that the page needs, as somebody would set it up, and still there after a restart.
+#[tokio::test]
+async fn the_page_makes_a_network_that_stays() {
+    let folder = TestFolder::new("page");
+    let token = init(&folder.0);
+    let pairs = folder.0.join("pairs");
+    let settings = format!(
+        "listen = \"127.0.0.1:0\"\nadmin_listen = \"127.0.0.1:0\"\nlease_minutes = 60\n\
+         relay_pairs = {:?}\njoin = {{ address = \"mesh.example.org:443\", tls = \"public-ca\" }}\n",
+        pairs.to_str().unwrap()
+    );
+    fs::write(folder.0.join("control.toml"), settings).unwrap();
+    let path = folder.0.to_str().unwrap();
+    let start = || {
+        let mut child = program(&["run", path])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        let mut next = |begin: &str| loop {
+            let line = output.next().expect(begin).unwrap();
+            if let Some(rest) = line.strip_prefix(begin) {
+                break rest.to_owned();
+            }
+        };
+        let join: Join = next("devices join with ").parse().unwrap();
+        let page: std::net::SocketAddr = next("the admin's page is http://").parse().unwrap();
+        // Nothing of the server's key goes there: this listener has nothing to do with devices.
+        let page = Join {
+            address: page.to_string(),
+            server: join.server,
+            tls: ClientTls::None,
+        };
+        let running = Running {
+            child,
+            join: join.clone(),
+        };
+        (running, page)
+    };
+    let until = async |expected: &str| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while fs::read_to_string(&pairs).ok().as_deref() != Some(expected) {
+            assert!(
+                Instant::now() < end,
+                "the relay should be told {expected:?}"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+    };
+
+    let (mut server, page) = start();
+    let admin = format!("Bearer {token}");
+    for (target, authorization, status) in [
+        ("/", "", 200),
+        ("/app.js", "", 200),
+        ("/words.js", "", 200),
+        ("/style.css", "", 200),
+        ("/v1/admin/networks", "", 401),
+        ("/v1/admin/networks", admin.as_str(), 200),
+        ("/v1/device/snapshot", "", 404),
+        ("/../control.toml", "", 404),
+    ] {
+        let answer = send(&page, "GET", target, authorization, "").await.unwrap();
+        assert_eq!(answer.status, status, "{target}");
+    }
+    // And the page is not where devices, and perhaps strangers, are.
+    let answer = send(&server.join, "GET", "/", "", "").await.unwrap();
+    assert_eq!(answer.status, 404);
+
+    until("").await;
+    let body = r#"{"name": "lab", "prefix": "10.78.0.0/24"}"#;
+    let made = send(&page, "POST", "/v1/admin/networks", &admin, body).await;
+    let made = value(&made.unwrap());
+    let line: Join = made["join"].as_str().unwrap().parse().unwrap();
+    assert_eq!(line.address, "mesh.example.org:443");
+    assert_eq!(line.tls, ClientTls::PublicCa);
+    assert_ne!(line.server, server.join.server);
+
+    // The proxy at that address is not there, so the devices come directly.
+    let direct = |server: &Running| Join {
+        server: line.server,
+        ..server.join.clone()
+    };
+    let mut devices = Vec::new();
+    for name in ["a", "b"] {
+        let mut device = TestDevice::new(&direct(&server));
+        device.register(name).await;
+        let page = format!("/v1/admin/networks/lab/devices/{}/approve", device.id);
+        let body = json!({"fingerprint": device.fingerprint()}).to_string();
+        assert_eq!(server.admin(&token, "POST", &page, &body).await.0, 200);
+        devices.push(device);
+    }
+    let rules = "/v1/admin/networks/lab/rules";
+    for (source, destination) in [(1, 2), (2, 1)] {
+        let rule = json!({"source": source, "destination": destination, "service": "ping"});
+        let (status, _) = server.admin(&token, "POST", rules, &rule.to_string()).await;
+        assert_eq!(status, 201);
+    }
+    let mut ids = [0, 1].map(|n: usize| devices[n].client.path.id().to_string());
+    ids.sort();
+    let pair = format!("{}:{}\n", ids[0], ids[1]);
+    until(&pair).await;
+
+    server.kill();
+    fs::remove_file(&pairs).unwrap();
+    let (mut server, _) = start();
+    until(&pair).await;
+    devices[0].client.server = direct(&server);
+    let before = devices[0].snapshot().await;
+    assert_eq!(
+        (before.network.name.as_str(), before.peers.len()),
+        ("lab", 1)
+    );
+    let (status, _) = server
+        .admin(&token, "DELETE", "/v1/admin/networks/lab/devices/2", "")
+        .await;
+    assert_eq!(status, 200);
+    until("").await;
+
+    // A backup is a backup of all networks.
+    server.kill();
+    let restored = output(&["restored", path]);
+    let message = text(&restored.stderr);
+    assert!(message.contains("network lab at") && message.contains("network home at"));
+    let (mut server, _) = start();
+    devices[0].client.server = direct(&server);
+    let after = devices[0].snapshot().await;
+    assert_ne!(after.generation, before.generation);
+    let status = "/v1/admin/networks/lab/status";
+    assert_eq!(server.admin(&token, "GET", status, "").await.0, 401);
+    let fresh = text(&restored.stdout);
+    assert_eq!(server.admin(fresh.trim(), "GET", status, "").await.0, 200);
+    server.kill();
+}
+
+/// The page has no TLS. Whoever wants it elsewhere takes a tunnel.
+#[test]
+fn the_page_and_the_join_line_are_not_set_up_carelessly() {
+    let folder = TestFolder::new("careless");
+    init(&folder.0);
+    for (line, expected) in [
+        (
+            "admin_listen = \"0.0.0.0:0\"",
+            "can be reached from outside",
+        ),
+        (
+            "admin_listen = \"192.168.1.5:80\"",
+            "can be reached from outside",
+        ),
+        (
+            "join = { address = \"mesh.example.org\", tls = \"public-ca\" }",
+            "and TLS",
+        ),
+        (
+            "join = { address = \"mesh.example.org:443\", tls = \"none\" }",
+            "and TLS",
+        ),
+    ] {
+        let text = format!("listen = \"127.0.0.1:0\"\nlease_minutes = 60\n{line}\n");
+        fs::write(folder.0.join("control.toml"), text).unwrap();
+        let message = refusal(&["run", folder.0.to_str().unwrap()]);
+        assert!(message.contains(expected), "{line}: {message}");
+    }
+}
+
 #[tokio::test]
 async fn commands_beside_a_running_server() {
     let folder = TestFolder::new("beside");
