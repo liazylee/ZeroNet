@@ -16,7 +16,8 @@
 | UDP 被阻断时改走中继，恢复后回到直连 | 通过 | 第三次 |
 | 移除设备后它退出，其他设备拒绝它 | 通过 | 第一次 |
 | 三台同时使用系统网卡 | **未做** | [留待补充](#三台都用系统网卡) |
-| 安装脚本、开机自启 | **未做** | |
+| Linux 安装脚本，以 systemd 服务运行 | 通过 | [安装脚本](#安装脚本) |
+| Windows 和 macOS 安装脚本，三台电脑重启后自动连接 | **未做** | |
 | 不同家庭网络之间的直连 | **未做** | 三台设备都在同一个家庭网络，Linux 设备是 Windows 电脑上的 WSL2 |
 | 真机睡眠与唤醒、长时间运行、三台以上设备 | **未做** | |
 
@@ -84,11 +85,17 @@ Windows 以管理员身份运行 `connect`，使用 `wintun.dll` 0.14.1。其 Au
 | Linux 上的 `meshnet status` 和 `meshnet peers` | 有应答：中继已连接，两个对端，均为直连 |
 | Windows 换成系统网卡后，Windows 系统 ping | 到 Linux 4/4，不到 1 ms。到 Mac 4/4，6 至 50 ms |
 | Windows → Linux，规则放行 TCP 8000，用 curl 访问网页 | 通过 |
-| Windows → Linux，TCP 8001，没有规则 | 未连上。没有记录该端口当时是否有服务在监听 |
+| Windows → Linux，TCP 8001，没有规则 | 未连上。该端口没有服务在监听，所以依据是随后 `meshnet status` 显示的“out 3 refused by the rules”：包在 Windows 上就被规则拒绝 |
 | Windows 上不提权运行 `meshnet status` 和 `meshnet peers` | 有应答 |
 | Linux 系统 ping 到使用系统网卡的 Windows | **0/4**，同时到 Mac 4/4 |
 
 最后一项没有继续排查。可能的原因是 Windows 防火墙丢弃新网卡上收到的 ping。安装脚本的 `MeshNet ping` 规则就是为此准备的，但还没有运行过，所以**这个原因和解决办法都未经证实**。
+
+## 安装脚本
+
+第四次的网络，程序构建自 `543ab36`。Linux（WSL2）先停掉手动启动的 Agent，把原有密钥放进 `/var/lib/meshnet-agent/node`，再运行 `install.sh`。脚本打印的指纹与批准时一致，服务为 active 和 enabled，在 unit 的沙箱设置下创建了 `meshnet0`。`meshnet status` 显示中继已连接、两个对端均为直连。随后 Windows 用自带的 ping 访问 Linux 和 Mac，各 3/3。
+
+没有重启电脑，也没有试升级和卸载。Windows 和 macOS 的脚本还没有运行过。
 
 ## 三台都用系统网卡
 

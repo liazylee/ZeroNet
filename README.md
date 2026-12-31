@@ -21,7 +21,7 @@ MeshNet aims to let remote computers reach each other as if they shared one priv
 | [Status and diagnosis](docs/features/09-status-and-diagnose.md) | `meshnet status`, `peers` and `diagnose` ask the running agent; it warns when another network uses the same addresses | Works in the Linux lab; `status` and `peers` also on Windows, without administrator rights |
 | [Joining a managed network](docs/features/10-managed-connections.md) | One command joins a device; the admin approves it and decides what it may reach, also while it runs | Tried with three devices through a public domain. Not yet: real network cards on all three at once, and the installers |
 
-Next: network cards on all three systems at once, and the first run of the installers. Planned: networks behind gateways for managed devices, and a web admin interface.
+Next: network cards on all three systems at once, and the first run of the installers for Windows and macOS. Planned: networks behind gateways for managed devices, and a web admin interface.
 
 ## How it fits together
 

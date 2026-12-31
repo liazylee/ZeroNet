@@ -234,7 +234,7 @@ Exit codes: 0 good, 1 an error or a refusal, 2 wrong usage, 3 `join` is still wa
 
 - **All three devices with real cards at once.** The [record](../../records/acceptance/managed-trio.md#三台都用系统网卡) has a place for it.
 - **Windows as the one that is visited.** With its real card it did not answer pings from Linux. Probably its firewall drops them. The installer adds a rule for that, which has not been tried.
-- **The installers**, and with them the start with the computer.
+- **The installers for Windows and macOS**, and on all three systems the start with the computer. The one for Linux has run once.
 - **That the card stays after the lease.** The test runs without a card.
 - **Sleep and wake** on real hardware. We only chose clocks that should be right.
 - **Different home routers.** All three devices were in one home network, and the Linux one is a virtual machine (WSL2) on the Windows computer. So the direct paths say little about two strangers' networks.

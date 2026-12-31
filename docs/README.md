@@ -31,7 +31,7 @@ MeshNet is a learning project: build a mesh VPN to understand the technology and
 Three devices can [join a network](features/10-managed-connections.md) that an admin runs. What is missing, in this order:
 
 1. **Real network cards on all three systems at once.** Each has worked with one, but Windows did not answer pings from another device, probably because of its firewall. The [record](../records/acceptance/managed-trio.md) has a place for the result, and the owner has [four questions](TODO/17-三端组网待确认.md) to answer.
-2. **The first run of the installers**, with a restart of each computer.
+2. **The first run of the installers on Windows and macOS**, and a restart of each computer. The one for Linux has run.
 3. **A new rule that interrupts nothing.** Today a change that concerns a device builds its engine anew, so all its sessions start again and open conversations are forgotten.
 4. **Networks behind gateways for managed devices.** The [contract](../contracts/device-sync/README.md#networks-behind-a-gateway) asks for things that the agent does not do yet: a permission on the gateway itself, leaving out single networks instead of refusing everything, and adding new routes before it takes old ones away. Until then such networks need [config files](features/07-subnet-gateway.md).
 5. **A relay that hears from the server who may talk to whom.** Now `meshnet-admin` writes its list and restarts it.
