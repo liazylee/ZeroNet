@@ -209,6 +209,16 @@ async fn a_new_key_of_a_peer_counts_and_an_older_version_does_not() {
     running.says_times("using signed snapshot", 3).await;
 }
 
+/// The lease counts from the question. Whoever holds the answer back does not make it longer.
+#[tokio::test]
+async fn an_answer_that_took_longer_than_its_lease_is_worth_nothing() {
+    let laptop = device("agent-late");
+    let changes = Arc::new(Mutex::new(json!({"answer_after_ms": 2500})));
+    let running = Running::connect(&laptop.0, &fake_server(2, changes).await);
+    running.says("snapshot lease already ended").await;
+    assert!(!running.log().contains("using signed snapshot"));
+}
+
 /// What cannot be used takes the old permissions away, but not the agent itself.
 #[tokio::test]
 async fn an_answer_that_cannot_be_used_stops_the_traffic_and_not_the_agent() {
@@ -233,7 +243,7 @@ async fn an_answer_that_cannot_be_used_stops_the_traffic_and_not_the_agent() {
     running.says_times("using signed snapshot", 2).await;
 }
 
-/// What the fake server says differently from its usual snapshot.
+/// What the fake server says differently from its usual snapshot, and `answer_after_ms`.
 type Changes = Arc<Mutex<Value>>;
 
 /// The real server gives no lease below five minutes and never goes back. This one speaks
@@ -268,7 +278,7 @@ async fn answer(
     mut stream: Stream,
     key: &Identity,
     lease_seconds: u32,
-    changes: Value,
+    mut changes: Value,
 ) -> io::Result<()> {
     let mut asked = Vec::new();
     while !asked.windows(4).any(|end| end == b"\r\n\r\n") {
@@ -280,6 +290,11 @@ async fn answer(
     let (_, proof) = asked.split_once("MeshNet ").unwrap();
     let proof: Vec<_> = proof.split('.').collect();
     let (signature, document) = if asked.starts_with("GET") {
+        let wait = changes
+            .as_object_mut()
+            .and_then(|changes| changes.remove("answer_after_ms"));
+        let wait = wait.and_then(|wait| wait.as_u64()).unwrap_or_default();
+        tokio::time::sleep(Duration::from_millis(wait)).await;
         let mut snapshot = json!({
             "format": FORMAT, "generation": "9f3c5a0b7d21e846", "version": 1,
             "request": proof[2], "issued_at": 1, "lease_seconds": lease_seconds,

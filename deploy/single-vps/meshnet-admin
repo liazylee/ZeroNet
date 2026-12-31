@@ -23,9 +23,12 @@ running_pairs() {
     [ "$pid" = 0 ] || tr '\0' '\n' <"/proc/$pid/cmdline" | sed -n '/^--allow$/{n;p;}' | sort
 }
 
-admin "$@"
+# Also after an error: the change may have reached the server before the answer was lost, and
+# asked again, the server only says that there is nothing to change.
+code=0
+admin "$@" || code=$?
 case "${1:-}" in
-init | list | rules | -h | --help) exit 0 ;;
+init | list | rules | -h | --help) exit "$code" ;;
 esac
 pairs=$(admin relay-pairs)
 mkdir -p -m 755 /etc/meshnet
@@ -35,10 +38,14 @@ wanted=$(printf '%s\n' "${pairs#*=}" | tr ' ' '\n' | sed -n '/:/p' | sort)
 if systemctl is-active --quiet meshnet-relay && [ "$wanted" != "$(running_pairs)" ]; then
     systemctl restart meshnet-relay || true
     sleep 1
-    if [ "$wanted" != "$(running_pairs)" ]; then
-        echo "error: the relay did not take the new list of pairs. Look at: systemctl status meshnet-relay" >&2
-        echo "Until it does, it may still forward for devices that have lost the right" >&2
+    if ! systemctl is-active --quiet meshnet-relay; then
+        echo "error: the relay did not start again. Look at: journalctl -u meshnet-relay" >&2
+        exit 1
+    elif [ "$wanted" != "$(running_pairs)" ]; then
+        echo "error: the relay still runs with the old list of pairs, so it may forward for devices" >&2
+        echo "that have lost the right. Look at: systemctl status meshnet-relay" >&2
         exit 1
     fi
     echo "the relay has a new list of pairs"
 fi
+exit "$code"
