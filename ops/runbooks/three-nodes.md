@@ -173,12 +173,15 @@ ssh -L 8071:127.0.0.1:8071 root@VPS_IP
 
 ```sh
 systemctl stop meshnet-control
-backup=/root/meshnet-backup-$(date +%Y%m%d-%H%M)
-mkdir -m 700 $backup
-cp -a /opt/meshnet /var/lib/meshnet /var/lib/meshnet-relay /etc/systemd/system/meshnet-*.service \
-    /usr/local/sbin/meshnet-admin /etc/nginx/sites-available/mesh.example.org \
-    /etc/nginx/snippets/meshnet-control.conf $backup/
+backup=/root/meshnet-backup-$(date +%Y%m%d-%H%M%S).tar
+(umask 077; tar -C / -cpf $backup opt/meshnet var/lib/meshnet var/lib/meshnet-relay \
+    etc/systemd/system/meshnet-control.service etc/systemd/system/meshnet-relay.service \
+    usr/local/sbin/meshnet-admin etc/nginx/sites-available/mesh.example.org \
+    etc/nginx/snippets/meshnet-control.conf)
+ls -l $backup
 ```
+
+记下最后显示的文件名，退回时要用。里面有服务器密钥和管理令牌，只有 root 能读，不要外传。确认新版本没有问题后删掉它。
 
 **换上新文件：**
 
@@ -188,12 +191,15 @@ install -m 755 target/release/meshnet-control target/release/meshnet-relay /opt/
 install -m 644 ops/mesh_admin.py /opt/meshnet/
 install -m 755 deploy/single-vps/meshnet-admin /usr/local/sbin/
 install -m 644 deploy/single-vps/meshnet-control.service deploy/single-vps/meshnet-relay.service /etc/systemd/system/
-echo 'admin_socket = "/run/meshnet-admin/socket"' >> /var/lib/meshnet/control/control.toml
+toml=/var/lib/meshnet/control/control.toml
+grep -q '^admin_socket' $toml || sed -i '1i admin_socket = "/run/meshnet-admin/socket"' $toml
 systemctl daemon-reload
 systemctl start meshnet-control
 systemctl status meshnet-control
 ls -l /run/meshnet-admin/socket
 ```
+
+新的一行加在 `control.toml` 最前面。如果文件末尾是 `[relay]` 这样的小节，加在后面会被当成小节里的设置，控制端就启动不了。
 
 日志里应有 `a proxy finds the admin's page at /run/meshnet-admin/socket`。然后重启中继，经中继的连接会断几秒：
 
@@ -217,9 +223,35 @@ nginx -t && systemctl reload nginx
 
 **改用中继名称**（可选）：先建好“仅 DNS”的 `relay.example.org`，再把 `control.toml` 里 `stun_server` 和 `relay` 的 `VPS_IP` 换成它，执行 `systemctl restart meshnet-control`。每台设备会为此重建一次连接。
 
-**退回旧版本**：停止两个服务，用备份恢复 `/opt/meshnet`、`/var/lib/meshnet`、unit 文件、站点文件和 `meshnet-control.conf`，然后 `systemctl daemon-reload`，启动服务，重新加载 nginx。升级后加入的设备要重新加入，升级后移除的设备会重新成为成员，请再次移除。
+**退回旧版本。** 第一行换成备份的文件名。新版本的目录改名留着，确认后再删：
 
-**从没有管理页面的更早版本升级**时，还要在 `control.toml` 里补上 1.2 的 `join`、`relay_pairs` 两行，并加上 `admin_listen = "127.0.0.1:8071"`。`/etc/meshnet` 里只有旧版的中继名单，可以删除。
+```sh
+backup=/root/meshnet-backup-20270101-120000.tar
+systemctl stop meshnet-control meshnet-relay
+now=$(date +%Y%m%d-%H%M%S)
+mv /var/lib/meshnet /var/lib/meshnet.$now
+mv /opt/meshnet /opt/meshnet.$now
+tar -C / -xpf $backup
+systemctl daemon-reload
+runuser -u meshnet -- sh -c 'umask 077; cd /var/lib/meshnet/control &&
+    /opt/meshnet/meshnet-control restored . > new.token && mv new.token admin.token'
+systemctl start meshnet-control meshnet-relay
+nginx -t && systemctl reload nginx
+```
+
+**`restored` 不能省。** 设备手里的网络状态比备份新，没有它会拒绝服务器的回答（日志里是 `older than the version ... in use`），租约到期后全部断开。它对这些东西的影响：
+
+| 对象 | 退回之后 |
+|---|---|
+| 管理令牌 | 换成新的，已写回 `admin.token`。原来的令牌和浏览器里保存的登录都失效 |
+| 空间密钥 | 旧版本没有密钥，已经发出去的全部失效。以后再升级，每个空间会得到全新的密钥 |
+| 备份时已有的设备 | 照常通信，不用改动 |
+| 升级后加入的设备 | 服务器不认识它们，要用旧版页面上的加入行重新申请。升级后建的空间也没有了 |
+| 升级后移除的设备 | **重新成为成员** |
+
+`restored` 会列出所有成员。里面有升级后移除过的设备时，先不要让设备连上来：在 `systemctl start` 之前执行 `rm /etc/nginx/sites-enabled/mesh.example.org && systemctl reload nginx`，启动后用 `meshnet-admin remove 编号` 移除它，再执行 `ln -s /etc/nginx/sites-available/mesh.example.org /etc/nginx/sites-enabled/`，最后重新加载 nginx。
+
+**从没有管理页面的更早版本升级**时，还要在 `control.toml` 最前面补上 1.2 的 `join`、`relay_pairs` 两行，并加上 `admin_listen = "127.0.0.1:8071"`。`/etc/meshnet` 里只有旧版的中继名单，可以删除。
 
 ## 2. 每台设备加入
 
