@@ -15,8 +15,8 @@ const SERVICE: &str = "system/net.meshnet.agent";
 const DAEMON: &str = "/Library/LaunchDaemons/net.meshnet.agent.plist";
 /// `enable`, because `launchctl disable` outlives a restart. The words come as an argument and
 /// not in the script, so nothing in them can become a part of it.
-const AS_ADMINISTRATOR: &str = r#"on run words
-do shell script "launchctl enable system/net.meshnet.agent; launchctl bootstrap system /Library/LaunchDaemons/net.meshnet.agent.plist" with prompt (item 1 of words) with administrator privileges
+const AS_ADMINISTRATOR: &str = r#"on run texts
+do shell script "launchctl enable system/net.meshnet.agent; launchctl bootstrap system /Library/LaunchDaemons/net.meshnet.agent.plist" with prompt (item 1 of texts) with administrator privileges
 end run"#;
 /// AppleScript's number for "the user cancelled".
 const CANCELLED: &str = "(-128)";
@@ -118,4 +118,25 @@ pub fn make_menu() {
         ],
     ));
     NSApplication::sharedApplication(main).setMainMenu(Some(&bar));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Running it asks for a password. But `words`, for example, is a word of AppleScript itself,
+    /// and then the script fails before anybody is asked.
+    #[test]
+    fn the_script_that_starts_the_service_is_one() {
+        let compiled = std::env::temp_dir().join(format!("app14-{}.scpt", std::process::id()));
+        let output = Command::new("/usr/bin/osacompile")
+            .arg("-o")
+            .arg(&compiled)
+            .args(["-e", AS_ADMINISTRATOR])
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&compiled);
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{said}");
+    }
 }
