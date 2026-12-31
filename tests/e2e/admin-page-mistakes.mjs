@@ -78,7 +78,7 @@ try {
   console.log("ok: a double click decides about one device, with gaps of 60, 200 and 300 ms");
 
   // 6: the form keeps what is chosen while somebody joins
-  const form = page.locator("form");
+  const form = page.locator("section form");
   assert.equal(await form.locator("select").nth(0).inputValue(), "", "nobody is chosen in advance");
   await form.locator("select").nth(0).selectOption({ label: "b" });
   await form.locator("select").nth(1).selectOption({ label: "a" });
@@ -99,14 +99,33 @@ try {
   await form.locator("select").nth(1).selectOption({ label: "b" });
   await form.locator("button").click();
   await page.waitForSelector("#message:has-text('two different')");
-  await page.click("text=New network");
-  await page.waitForSelector("h1:has-text('New network')");
+  await page.click("text=New space");
+  await page.waitForSelector("h1:has-text('New space')");
   assert.ok(await page.isHidden("#message"));
   console.log("ok: a message does not follow to the next page");
 
-  // 2: another program takes the port while the page is open
+  // A double click on "Remove" opens the question, and does not answer it as well.
   await page.click("nav a:text-is('home')");
-  await page.waitForSelector("h1:has-text('home')");
+  await page.waitForSelector("tr:has-text('a')");
+  await page.waitForTimeout(1200);
+  const remove = page.locator("tbody tr", { hasText: "a" }).first().locator("button", { hasText: "Remove" });
+  const { x, y, width, height } = await remove.boundingBox();
+  for (const gap of [60, 200, 500]) {
+    await page.waitForTimeout(1200);
+    await page.mouse.click(x + width / 2, y + height / 2);
+    await page.waitForTimeout(gap);
+    // Where the second click hurts most, wherever the window puts that button.
+    const yes = await page.locator("dialog button", { hasText: "Remove" }).boundingBox();
+    await page.mouse.click(yes.x + yes.width / 2, yes.y + yes.height / 2);
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator("dialog").count(), 1, "the question is still there");
+    await page.keyboard.press("Escape");
+    await page.waitForSelector("dialog", { state: "detached" });
+  }
+  assert.equal((await states()).a, "approved");
+  console.log("ok: a double click does not answer the question that it opens");
+
+  // 2: another program takes the port while the page is open
   control.kill();
   await until("it ended", () => control.exitCode !== null || control.signalCode);
   const got = [];
@@ -117,11 +136,15 @@ try {
     answer.end(JSON.stringify({ networks: [], left_out: [] }));
   });
   await new Promise((r) => fake.listen(19071, "127.0.0.1", r));
-  await page.waitForSelector("text=was not sent", { timeout: 10000 });
-  await page.fill("input[type=password]", token);
-  await page.click("button[type=submit]");
-  await page.waitForTimeout(1500);
-  assert.ok(got.length >= 2 && (await page.locator("text=was not sent").count()) === 1, String(got));
+  await page.waitForSelector("#trouble:has-text('No answer')", { timeout: 10000 });
+  await until("it was asked again", () => got.length >= 2);
+  assert.equal(await page.locator("h1").textContent(), "home 10.77.0.0/24", "what was there before stays");
+  // The real one comes back, and nobody has to sign in again.
+  fake.closeAllConnections();
+  await new Promise((r) => fake.close(r));
+  const again = run(exe("meshnet-control"), ["run", folder]);
+  await until("control runs again", () => again.log.includes("admin's page"));
+  await page.waitForFunction(() => document.getElementById("trouble").textContent === "");
   for (const secret of [token, wrong]) assert.ok(!sent.join().includes(secret), "no token ever leaves the page");
   console.log(`ok: another program on that port was asked ${got.length} times, and not believed. No token left the page`);
 } catch (error) {
