@@ -168,7 +168,7 @@ On Linux or Windows:
 cargo test -p meshnet-tls -p meshnet-relay
 ```
 
-Expect 38 passes on Linux: 11 for certificates and fingerprints, 12 for the relay, 9 for both together, 6 for the program `meshnet-relay` itself. Two are only for Linux, so on Windows we expect 36. One more is skipped because it is slow. It sends almost 18 million small messages over one connection, since a TLS key may only be used for about 17 million, and must then be replaced on the way:
+Expect 42 passes on Linux: 11 for certificates and fingerprints, 15 for the relay, 9 for both together, 7 for the program `meshnet-relay` itself. Two are only for Linux, so 40 are left on Windows, and one of those is [known to fail](../README.md#what-is-open) there. One more is skipped because it is slow. It sends almost 18 million small messages over one connection, since a TLS key may only be used for about 17 million, and must then be replaced on the way:
 
 ```sh
 cargo test --release -p meshnet-tls --test tls -- --ignored --nocapture

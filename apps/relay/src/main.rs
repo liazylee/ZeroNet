@@ -1,15 +1,19 @@
-//! `meshnet-relay --tls FOLDER --listen ADDR --stun ADDR --name NAME --allow ID:ID ...`
+//! `meshnet-relay --tls FOLDER --listen ADDR --stun ADDR --name NAME --allow ID:ID ...
+//! --allow-from FILE`
 //!
 //! Runs the relay and a STUN server, the two services a device needs on the
 //! public internet. Prints the traffic totals of each pair whose totals have changed.
 
 use std::{
+    collections::HashMap,
     error::Error,
+    fs,
     io::{self, Write},
     net::SocketAddr,
-    path::Path,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::LazyLock,
+    thread,
     time::Duration,
 };
 
@@ -17,7 +21,10 @@ use meshnet_connectivity::{PeerId, stun};
 use meshnet_relay::{Config, Relay, Traffic};
 use meshnet_telemetry::Lines;
 use meshnet_tls::{Acceptor, Certificate, Fingerprint, LOOK_EVERY};
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::{
+    net::{TcpListener, UdpSocket},
+    sync::watch,
+};
 
 const USAGE: &str = "usage:
   meshnet-relay --tls <folder> | --no-tls    one of these two is needed
@@ -25,9 +32,14 @@ const USAGE: &str = "usage:
       [--stun <address:port>]                0.0.0.0:3478 if left out
       [--name <name>]                        \"relay\" if left out
       [--allow <path_id>:<path_id>] ...      two devices that may talk to each other
+      [--allow-from <file>]                  more of them, one <path_id>:<path_id> per line;
+                                             the relay follows changes while it runs
   meshnet-relay new-certificate <folder>     make a certificate, but start nothing
 
 --tls takes the certificate from the folder, and makes one there the first time.";
+
+/// Two devices that may talk to each other.
+type Pair = (PeerId, PeerId);
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -66,6 +78,7 @@ async fn run(arguments: Vec<String>) -> Result<(), Box<dyn Error>> {
     let mut stun_address: SocketAddr = "0.0.0.0:3478".parse()?;
     let mut name = String::from("relay");
     let mut pairs = Vec::new();
+    let mut pairs_file = None;
     let mut tls_folder = None;
     let mut no_tls = false;
     let mut arguments = arguments.into_iter();
@@ -83,11 +96,8 @@ async fn run(arguments: Vec<String>) -> Result<(), Box<dyn Error>> {
             "--listen" => listen = value()?.parse()?,
             "--stun" => stun_address = value()?.parse()?,
             "--name" => name = value()?,
-            "--allow" => {
-                let value = value()?;
-                let (a, b) = value.split_once(':').ok_or("--allow takes two ids: A:B")?;
-                pairs.push((a.parse()?, b.parse()?));
-            }
+            "--allow" => pairs.push(parse_pair(&value()?)?),
+            "--allow-from" => pairs_file = Some(PathBuf::from(value()?)),
             _ => return Err(format!("unknown option {flag}\n{USAGE}").into()),
         }
     }
@@ -104,7 +114,26 @@ async fn run(arguments: Vec<String>) -> Result<(), Box<dyn Error>> {
     announce(&name, listen, stun_address, certificate.as_ref());
 
     let relay = Relay::new(Config::new(name, pairs.clone()));
-    tokio::spawn(report(relay.clone(), pairs));
+    let (in_use, pairs_in_use) = watch::channel(pairs.clone());
+    tokio::spawn(report(relay.clone(), pairs_in_use));
+    if let Some(file) = pairs_file {
+        let mut list = PairsFile {
+            file,
+            handled: None,
+            always: pairs,
+            relay: relay.clone(),
+            in_use,
+        };
+        // Once before the first device comes. Then on a thread of its own, so that no
+        // packet ever waits for a disk.
+        list.look();
+        thread::spawn(move || {
+            loop {
+                thread::sleep(LOOK_EVERY);
+                list.look();
+            }
+        });
+    }
     tokio::spawn(stun::serve(stun_socket));
     let acceptor = match certificate {
         None => Acceptor::plain(),
@@ -117,6 +146,57 @@ async fn run(arguments: Vec<String>) -> Result<(), Box<dyn Error>> {
         }
     };
     relay.serve(listener, acceptor).await
+}
+
+fn parse_pair(text: &str) -> Result<Pair, Box<dyn Error>> {
+    let (a, b) = text.split_once(':').ok_or("a pair is two ids: A:B")?;
+    Ok((a.parse()?, b.parse()?))
+}
+
+/// All or nothing. A line that is no pair is not repeated: who knows what file this is.
+fn parse_pairs(text: &str) -> Result<Vec<Pair>, String> {
+    let mut pairs = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        if !line.is_empty() && !line.starts_with('#') {
+            let pair = parse_pair(line);
+            pairs.push(pair.map_err(|error| format!("line {}: {error}", index + 1))?);
+        }
+    }
+    Ok(pairs)
+}
+
+/// The file of `--allow-from`. Whoever writes it replaces it as a whole.
+struct PairsFile {
+    file: PathBuf,
+    /// What the last look found, used or not. The same again is no news.
+    handled: Option<Result<String, String>>,
+    /// From the command line.
+    always: Vec<Pair>,
+    relay: Relay,
+    in_use: watch::Sender<Vec<Pair>>,
+}
+
+impl PairsFile {
+    /// Uses the list if it is a new one. If something is wrong with it, the last good one stays.
+    fn look(&mut self) {
+        let seen = fs::read_to_string(&self.file).map_err(|error| error.to_string());
+        if self.handled.as_ref() == Some(&seen) {
+            return;
+        }
+        let file = self.file.display();
+        match seen.as_deref().map_err(String::clone).and_then(parse_pairs) {
+            Ok(listed) => {
+                let pairs = [&self.always[..], &listed].concat();
+                self.relay.allow(&pairs);
+                self.in_use.send_replace(pairs);
+                say(format!("now using the {} pairs in {file}", listed.len()));
+            }
+            Err(why) => say(format!(
+                "cannot use the pairs in {file}, so nothing changes: {why}"
+            )),
+        }
+        self.handled = Some(seen);
+    }
 }
 
 /// Once the relay runs, everything but [`report`] goes this way. Whoever reads it may stop
@@ -165,10 +245,9 @@ fn announce(
 }
 
 /// Every two seconds, says what has changed since it last did. The numbers are totals, so the
-/// last line about a pair says everything about it.
-async fn report(relay: Relay, pairs: Vec<(PeerId, PeerId)>) {
-    let ways = pairs.iter().flat_map(|&(a, b)| [(a, b), (b, a)]);
-    let mut said: Vec<_> = ways.map(|way| (way, Traffic::default())).collect();
+/// last line about a pair says everything about it, for as long as it stays on the list.
+async fn report(relay: Relay, pairs: watch::Receiver<Vec<Pair>>) {
+    let mut said: HashMap<Pair, Traffic> = HashMap::new();
     let mut said_of_all = (0, 0, 0);
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -178,16 +257,19 @@ async fn report(relay: Relay, pairs: Vec<(PeerId, PeerId)>) {
             relay.refused_frames(),
         );
         let mut news = String::new();
-        for ((from, to), said) in &mut said {
-            let traffic = relay.traffic(*from, *to).unwrap_or_default();
-            if traffic != *said {
-                *said = traffic;
+        let ways = |&(a, b): &Pair| [(a, b), (b, a)];
+        for (from, to) in pairs.borrow().iter().flat_map(ways) {
+            let Some(traffic) = relay.traffic(from, to) else {
+                continue;
+            };
+            if said.insert((from, to), traffic).unwrap_or_default() != traffic {
                 news += &format!(
                     "  {from:?} -> {to:?}: {} frames, {} bytes, {} dropped\n",
                     traffic.frames, traffic.bytes, traffic.dropped
                 );
             }
         }
+        said.retain(|&(from, to), _| relay.traffic(from, to).is_some());
         if news.is_empty() && of_all == said_of_all {
             continue;
         }

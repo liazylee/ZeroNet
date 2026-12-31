@@ -3,6 +3,7 @@
 
 MESHNET_CONTROL selects the executable for init. MESHNET_ADMIN_ADDRESS selects
 a local IP and port (default 127.0.0.1:8070). Keep the server folder private.
+Without --network, everything is about the first network.
 """
 
 import argparse
@@ -58,8 +59,11 @@ def local_address():
 
 
 class Admin:
-    def __init__(self, folder):
+    def __init__(self, folder, network=None):
         self.address = local_address()
+        if network is not None and not re.fullmatch("[a-z0-9-]{1,63}", network):
+            raise ValueError("a network's name has lowercase letters, digits and hyphens")
+        self.pages = "/v1/admin/" + (f"networks/{network}/" if network else "")
         path = folder / "admin.token"
         mode = path.lstat().st_mode
         if not stat.S_ISREG(mode) or (os.name == "posix" and mode & 0o077):
@@ -94,7 +98,7 @@ class Admin:
             if data is not None:
                 headers["Content-Type"] = "application/json"
                 body = json.dumps(data).encode()
-            conn.request(method, "/v1/admin/" + page, body, headers)
+            conn.request(method, self.pages + page, body, headers)
             reply = conn.getresponse()
             if 300 <= reply.status < 400:
                 raise ValueError("control server redirect refused")
@@ -138,34 +142,18 @@ def allow_ping(admin, ids):
         allow(admin, source, destination, "ping")
 
 
-def relay_pairs(admin):
-    """The systemd environment file that tells the relay who may talk through it."""
-    # The rules first: a device that goes in between is left out, and nobody gets in.
-    rules = admin.request("GET", "rules")["rules"]
-    ids = {device["id"]: device["path_id"]
-           for device in admin.request("GET", "devices?state=approved")["devices"]}
-    pairs = set()
-    for rule in rules:
-        destination = rule["destination"]
-        if isinstance(destination, dict):
-            destination = destination["gateway"]
-        if rule["source"] not in ids or destination not in ids:
-            continue
-        pair = ids[rule["source"]], ids[destination]
-        if not all(re.fullmatch("[0-9a-f]{64}", path) for path in pair):
-            raise ValueError("unexpected path_id in the answer")
-        pairs.add(":".join(sorted(pair)))
-    words = " ".join(f"--allow {pair}" for pair in sorted(pairs))
-    print(f"MESHNET_PAIRS={words}")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
+    parser.add_argument("--network", help="one of those that `networks` lists")
     commands = parser.add_subparsers(dest="command", required=True)
     create = commands.add_parser("init")
     create.add_argument("network")
     create.add_argument("prefix")
+    commands.add_parser("networks", help="all networks, and their join lines")
+    another = commands.add_parser("add-network", help="one more on the same server")
+    another.add_argument("network_name")
+    another.add_argument("prefix")
     commands.add_parser("list")
     approve = commands.add_parser("approve")
     approve.add_argument("id", type=int)
@@ -178,15 +166,24 @@ def main():
     grant.add_argument("service", help="one service, for example tcp/39862")
     commands.add_parser("remove-rule").add_argument("id", type=int)
     commands.add_parser("rules")
-    commands.add_parser("relay-pairs", help="which devices the relay may connect")
     args = parser.parse_args()
     if os.name == "posix" and args.folder.exists() and args.folder.stat().st_mode & 0o022:
         raise ValueError("the control folder is writable by other users")
     if args.command == "init":
         init(args.folder, args.network, args.prefix)
         return
-    admin = Admin(args.folder)
-    if args.command == "list":
+    if args.command in ("networks", "add-network"):
+        args.network = None
+    admin = Admin(args.folder, args.network)
+    if args.command == "networks":
+        for network in admin.request("GET", "networks")["networks"]:
+            print(network["network"], network["prefix"], network["join"])
+    elif args.command == "add-network":
+        network = admin.request("POST", "networks", {
+            "name": args.network_name, "prefix": args.prefix,
+        })
+        print(network["network"], network["prefix"], network["join"])
+    elif args.command == "list":
         print("ID NAME STATE FINGERPRINT ADDRESS")
         for device in admin.request("GET", "devices")["devices"]:
             show(device)
@@ -206,8 +203,6 @@ def main():
         for rule in admin.request("GET", "rules")["rules"]:
             print(f"rule {rule['id']} allows {rule['service']} from {rule['source']}"
                   f" to {rule['destination']}")
-    elif args.command == "relay-pairs":
-        relay_pairs(admin)
 
 
 if __name__ == "__main__":

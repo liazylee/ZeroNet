@@ -11,10 +11,12 @@ use std::{
 use meshnet_control::{
     admin::AdminToken,
     connections::Limits,
-    folder::{Folder, is_private, join},
+    folder::{Entrance, Folder, check_prefix, is_private, nobody},
+    relay_pairs,
     server::{COMPLAINTS, Server},
 };
-use meshnet_control_domain::{ClientTls, DeviceName, DeviceState, Join, PeerId, Prefix};
+use meshnet_control_domain::{ClientTls, DeviceName, DeviceState, PeerId, Prefix};
+use meshnet_storage::Store;
 use meshnet_telemetry::Lines;
 use meshnet_tls::{Acceptor, Certificate, LOOK_EVERY};
 use tokio::net::TcpListener;
@@ -122,53 +124,96 @@ fn run(path: &Path, without_encryption: bool) -> Result<(), String> {
 #[tokio::main]
 async fn serve(path: &Path, without_encryption: bool, log: &Lines) -> Result<(), String> {
     let folder = Folder::new(path);
-    let mut store = folder.open()?;
-    let overview = store
-        .overview(SystemTime::now())
-        .map_err(|error| error.to_string())?;
-    let file = folder.read_settings(overview.prefix)?;
+    let locked = folder.lock_all()?;
+    let (mut stores, left_out) = locked.usable_networks()?;
+    for why in &left_out {
+        COMPLAINTS.say(format!(
+            "WARNING: one network is left out, and its devices get no answer. {why}"
+        ));
+    }
+    let mut networks: Vec<(DeviceName, Prefix, PeerId)> = Vec::new();
+    for store in &stores {
+        let overview = store
+            .overview(SystemTime::now())
+            .map_err(|error| error.to_string())?;
+        let key = store.server_key().map_err(|error| error.to_string())?;
+        networks.push((overview.name, overview.prefix, key.id()));
+    }
+    let file = folder.read_settings(networks[0].1)?;
+    for (name, prefix, _) in &networks[1..] {
+        check_prefix(*prefix, &file.settings)
+            .map_err(|error| format!("control.toml does not fit to the network {name}: {error}"))?;
+    }
     let certificate = if without_encryption {
         None
     } else {
         Some(folder.certificate().map_err(|error| error.to_string())?)
     };
-    if store
-        .apply_settings(&file.settings, SystemTime::now())
-        .map_err(|error| error.to_string())?
-    {
-        log.say("settings changed: every device will be told");
+    let mut is_changed = false;
+    for (store, (name, ..)) in stores.iter_mut().zip(&networks) {
+        is_changed |= store
+            .apply_settings(&file.settings, SystemTime::now())
+            .map_err(|error| error.to_string())?;
+        // Not a reason to stay away: after a power failure, nobody may be there to read why.
+        let hiding = store
+            .rules_that_hide_a_server()
+            .map_err(|error| error.to_string())?;
+        for (rule, server) in hiding {
+            log.say(format!(
+                "warning: rule {} in the network {name} is about addresses that include {server}, which control.toml names. Devices\n\
+                 need that address to build the tunnel, so they leave this rule out",
+                rule.id
+            ));
+        }
     }
-    // Not a reason to stay away: after a power failure, nobody may be there to read why.
-    let hiding = store
-        .rules_that_hide_a_server()
-        .map_err(|error| error.to_string())?;
-    for (rule, server) in hiding {
-        log.say(format!(
-            "warning: rule {} is about addresses that include {server}, which control.toml names. Devices\n\
-             need that address to build the tunnel, so they leave this rule out",
-            rule.id
-        ));
+    if is_changed {
+        log.say("settings changed: every device will be told");
     }
 
     let stop = stop_signal().map_err(|error| format!("cannot listen for Ctrl-C: {error}"))?;
-    let listener = TcpListener::bind(file.listen)
-        .await
-        .map_err(|error| format!("cannot use tcp {}: {error}", file.listen))?;
-    let address = listener.local_addr().map_err(|error| error.to_string())?;
-    let key = store.server_key().map_err(|error| error.to_string())?;
-    let version = store.version().map_err(|error| error.to_string())?;
-    let server = Server::new(store, Limits::default()).map_err(|error| error.to_string())?;
+    let (listener, address) = listen(file.listen).await?;
+    let page = match file.admin_listen {
+        Some(address) => Some(listen(address).await?),
+        None => None,
+    };
+    let version = stores[0].version().map_err(|error| error.to_string())?;
+    let entrance = {
+        let (certificate, join) = (certificate.clone(), file.join.clone());
+        move || match (&join, &certificate) {
+            (Some(join), _) => join.clone(),
+            (None, Some(certificate)) => {
+                Entrance::direct(address, ClientTls::Pinned(vec![certificate.fingerprint()]))
+            }
+            (None, None) => Entrance::direct(address, ClientTls::None),
+        }
+    };
+    let public = file.join.clone();
+    let server = Server::new(locked, stores, left_out, Limits::default(), entrance)
+        .map_err(|error| error.to_string())?;
     let scheme = if certificate.is_some() {
         "https"
     } else {
         "http"
     };
+    let (name, prefix, key) = networks.remove(0);
     log.say(format!(
-        "ready: network {} with {}, version {version}, on {scheme}://{address}",
-        overview.name, overview.prefix
+        "ready: network {name} with {prefix}, version {version}, on {scheme}://{address}"
     ));
-    for line in announcement(address, key.id(), certificate.as_ref()) {
+    for line in announcement(address, key, certificate.as_ref()) {
         log.say(line);
+    }
+    if let Some(public) = public {
+        log.say(format!("and from elsewhere with {}", public.to(key)));
+    }
+    for (name, prefix, _) in networks {
+        log.say(format!("also network {name} with {prefix}"));
+    }
+    if let Some((listener, address)) = page {
+        log.say(format!("the admin's page is http://{address}"));
+        tokio::spawn(server.clone().serve_page(listener));
+    }
+    if let Some(file) = file.relay_pairs {
+        tokio::spawn(relay_pairs::keep(server.clone(), file));
     }
     let acceptor = match certificate {
         None => Acceptor::plain(),
@@ -189,18 +234,30 @@ async fn serve(path: &Path, without_encryption: bool, log: &Lines) -> Result<(),
     }
 }
 
+async fn listen(address: SocketAddr) -> Result<(TcpListener, SocketAddr), String> {
+    let listener = TcpListener::bind(address)
+        .await
+        .map_err(|error| format!("cannot use tcp {address}: {error}"))?;
+    // Asked for port 0, the system chose one.
+    let address = listener.local_addr().map_err(|error| error.to_string())?;
+    Ok((listener, address))
+}
+
 /// How devices get here, and what the admin must know about that.
 fn announcement(
     address: SocketAddr,
     server: PeerId,
     certificate: Option<&Certificate>,
 ) -> Vec<String> {
-    let line = |tls| format!("devices join with {}", join(address, server, tls));
-    let with_public_name = Join {
-        address: format!("<name in the certificate>:{}", address.port()),
-        server,
-        tls: ClientTls::PublicCa,
+    let line = |tls| {
+        let join = Entrance::direct(address, tls).to(server);
+        format!("devices join with {join}")
     };
+    let with_public_name = Entrance {
+        address: format!("<name in the certificate>:{}", address.port()),
+        tls: ClientTls::PublicCa,
+    }
+    .to(server);
     match certificate {
         Some(certificate) => {
             let mut lines = vec![line(ClientTls::Pinned(vec![certificate.fingerprint()]))];
@@ -241,39 +298,49 @@ fn new_admin_token(path: &Path) -> Result<(), String> {
 }
 
 fn restored(path: &Path) -> Result<(), String> {
-    let mut store = Folder::new(path).open_restored()?;
-    // A mixture that `check` cannot tell from a backup shows here, as another last change.
-    let version = store.version().map_err(|error| error.to_string())?;
-    let last_entry = store.last_entry().map_err(|error| error.to_string())?;
-    let members = store
-        .devices(Some(DeviceState::Approved))
-        .map_err(|error| error.to_string())?;
-    let published = store.published().map_err(|error| error.to_string())?;
+    let mut stores = Folder::new(path).open_restored()?;
     let token = AdminToken::generate();
-    store
-        .declare_restored(token.hash(), SystemTime::now())
-        .map_err(|error| error.to_string())?;
+    for (n, store) in stores.iter_mut().enumerate().rev() {
+        // Only the first network knows the admin. It comes last: if we do not get that far,
+        // the old token still works, and all of this can be repeated.
+        let token = if n == 0 { token.hash() } else { nobody() };
+        describe_restored(store).map_err(|error| error.to_string())?;
+        store
+            .declare_restored(token, SystemTime::now())
+            .map_err(|error| error.to_string())?;
+    }
+    note("No earlier admin token works any more, also not the one from the time of the backup.");
+    show(&token, path)
+}
+
+fn describe_restored(store: &Store) -> Result<(), meshnet_storage::Error> {
+    // A mixture that `check` cannot tell from a backup shows here, as another last change.
+    let overview = store.overview(SystemTime::now())?;
     note(&format!(
-        "The backup is the network at version {version}. The last entry in its log:\n  \
-         {last_entry}\n\
+        "The backup is the network {} at version {}. The last entry in its log:\n  \
+         {}\n\
          That must be the last change before you made the backup. If it is a later or an older\n\
          one, the backup was mixed with what another server left in the folder. Then put the\n\
          backup into an empty folder, and run this again there.\n\n\
          Devices will accept this state. Whoever joined after the backup was made is unknown, and\n\
          their numbers and addresses will be given out again. Whoever was removed since is a\n\
-         member again. Start the server where no device can reach it, and remove those first:"
+         member again. Start the server where no device can reach it, and remove those first:",
+        overview.name,
+        overview.position.version,
+        store.last_entry()?,
     ));
-    for device in members {
+    for device in store.devices(Some(DeviceState::Approved))? {
         note(&format!("  {} {}", device.id, device.name));
     }
+    let published = store.published()?;
     if !published.is_empty() {
         note("\nThese networks are published again, with the rules about them:");
     }
     for network in published {
         note(&format!("  {} behind {}", network.prefix, network.gateway));
     }
-    note("\nNo earlier admin token works any more, also not the one from the time of the backup.");
-    show(&token, path)
+    note("");
+    Ok(())
 }
 
 /// Completes when somebody wants us to end: Ctrl-C, or `kill` and service managers.
@@ -307,7 +374,7 @@ fn stop_signal() -> io::Result<impl Future<Output = ()>> {
 mod tests {
     use std::fs;
 
-    use meshnet_control_domain::Identity;
+    use meshnet_control_domain::{Identity, Join};
     use meshnet_tls::CERTIFICATE_FILE;
 
     use super::*;

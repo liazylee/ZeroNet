@@ -5,9 +5,9 @@
 
 use std::{
     collections::HashMap,
-    io,
+    io, mem,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
@@ -30,7 +30,7 @@ use tokio_tungstenite::{
 pub struct Config {
     /// Part of what clients sign, so a login works on this relay only.
     pub name: String,
-    /// Pairs that may talk to each other, in both directions.
+    /// Pairs that may talk to each other, in both directions. [`Relay::allow`] replaces them.
     pub allowed_pairs: Vec<(PeerId, PeerId)>,
     /// Includes connections that have not logged in yet.
     pub max_connections: usize,
@@ -74,25 +74,63 @@ struct Client {
     _in_use: oneshot::Sender<()>,
 }
 
+/// By source, then by destination. Both the permission list and the place where traffic is
+/// counted: a direction without an entry cannot be used, and a device without one cannot log in.
+type Links = HashMap<PeerId, HashMap<PeerId, Arc<Counters>>>;
+
+/// A pair that `old` has too keeps its counters.
+fn links(pairs: &[(PeerId, PeerId)], old: &Links) -> Links {
+    let mut links = Links::new();
+    for (source, destination) in pairs.iter().flat_map(|&(a, b)| [(a, b), (b, a)]) {
+        let counters = old.get(&source).and_then(|link| link.get(&destination));
+        let counters = counters.cloned().unwrap_or_default();
+        links
+            .entry(source)
+            .or_default()
+            .insert(destination, counters);
+    }
+    links
+}
+
 struct Shared {
     config: Config,
-    /// Both the permission list and the place where traffic is counted: a
-    /// direction without an entry cannot be used. Never changes after start.
-    links: HashMap<(PeerId, PeerId), Counters>,
+    /// Whoever needs `clients` at the same time locks this first.
+    links: RwLock<Links>,
     clients: Mutex<HashMap<PeerId, Client>>,
     refused_frames: AtomicU64,
     refused_logins: AtomicU64,
 }
 
 impl Shared {
-    fn clients(&self) -> std::sync::MutexGuard<'_, HashMap<PeerId, Client>> {
+    fn clients(&self) -> MutexGuard<'_, HashMap<PeerId, Client>> {
         // Every update is a single map operation, so the map is always intact.
         self.clients.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn links(&self) -> RwLockReadGuard<'_, Links> {
+        // Only ever replaced as a whole, so it is always intact too.
+        self.links.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn link(&self, source: PeerId, destination: PeerId) -> Option<Arc<Counters>> {
+        self.links().get(&source)?.get(&destination).cloned()
+    }
+
+    /// Gives a client its place, unless it is in no pair.
+    fn admit(&self, id: PeerId, client: Client) -> bool {
+        // Locked until the client is in its place. If the list could change in between,
+        // nobody would notice that this client is not on it any more.
+        let links = self.links();
+        let known = links.contains_key(&id);
+        if known {
+            self.clients().insert(id, client);
+        }
+        known
+    }
+
     /// Never waits: a slow receiver costs itself packets and nobody else.
     fn forward(&self, source: PeerId, destination: PeerId, payload: &[u8]) {
-        let Some(link) = self.links.get(&(source, destination)) else {
+        let Some(link) = self.link(source, destination) else {
             self.refused_frames.fetch_add(1, Relaxed);
             return;
         };
@@ -116,19 +154,29 @@ pub struct Relay(Arc<Shared>);
 
 impl Relay {
     pub fn new(config: Config) -> Self {
-        let links = config
-            .allowed_pairs
-            .iter()
-            .flat_map(|&(a, b)| [(a, b), (b, a)])
-            .map(|link| (link, Counters::default()))
-            .collect();
+        let links = links(&config.allowed_pairs, &Links::new());
         Self(Arc::new(Shared {
             config,
-            links,
+            links: RwLock::new(links),
             clients: Mutex::default(),
             refused_frames: AtomicU64::new(0),
             refused_logins: AtomicU64::new(0),
         }))
+    }
+
+    /// Replaces the list of pairs. One that stays goes on without interruption and with its
+    /// counters. A device that is in no pair any more is disconnected.
+    pub fn allow(&self, pairs: &[(PeerId, PeerId)]) {
+        let shared = &self.0;
+        // Forwarding goes on while the new list is made, and waits only for the exchange.
+        let mut list = links(pairs, &shared.links());
+        mem::swap(
+            &mut *shared.links.write().unwrap_or_else(PoisonError::into_inner),
+            &mut list,
+        );
+
+        let links = shared.links();
+        shared.clients().retain(|id, _| links.contains_key(id));
     }
 
     /// Accepts connections until the task is cancelled.
@@ -167,14 +215,11 @@ impl Relay {
     }
 
     pub fn traffic(&self, source: PeerId, destination: PeerId) -> Option<Traffic> {
-        self.0
-            .links
-            .get(&(source, destination))
-            .map(|link| Traffic {
-                frames: link.frames.load(Relaxed),
-                bytes: link.bytes.load(Relaxed),
-                dropped: link.dropped.load(Relaxed),
-            })
+        self.0.link(source, destination).map(|link| Traffic {
+            frames: link.frames.load(Relaxed),
+            bytes: link.bytes.load(Relaxed),
+            dropped: link.dropped.load(Relaxed),
+        })
     }
 
     pub fn connected(&self) -> usize {
@@ -208,7 +253,6 @@ async fn login(
         .ok_or(Error::ConnectionClosed)??
         .into_data();
     let id = protocol::verify_login(&reply, &shared.config.name, &challenge)
-        .filter(|id| shared.links.keys().any(|(source, _)| source == id))
         .ok_or_else(|| io::Error::from(io::ErrorKind::PermissionDenied))?;
     Ok((stream, id))
 }
@@ -220,17 +264,20 @@ async fn serve_client(
     stream: WebSocketStream<Stream>,
 ) {
     let (queue, mut waiting) = mpsc::channel(shared.config.queue_frames);
-    let (_in_use, replaced) = oneshot::channel();
-    let (mut sink, mut stream) = stream.split();
-    // This ends an older connection of the same device. One that lost its network can
-    // thus return at once, and none ever holds more than one place for long.
+    let (_in_use, removed) = oneshot::channel();
     let client = Client {
         connection,
         queue,
         _in_use,
     };
-    shared.clients().insert(id, client);
+    // This ends an older connection of the same device. One that lost its network can
+    // thus return at once, and none ever holds more than one place for long.
+    if !shared.admit(id, client) {
+        shared.refused_logins.fetch_add(1, Relaxed);
+        return;
+    }
 
+    let (mut sink, mut stream) = stream.split();
     let write = async {
         sink.send(Message::binary(protocol::WELCOME)).await?;
         while let Some(frame) = waiting.recv().await {
@@ -251,7 +298,7 @@ async fn serve_client(
     tokio::select! {
         _ = write => {}
         _ = read => {}
-        _ = replaced => {}
+        _ = removed => {}
     }
 
     let mut clients = shared.clients();
@@ -260,5 +307,44 @@ async fn serve_client(
         .is_some_and(|client| client.connection == connection)
     {
         clients.remove(&id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::*;
+
+    /// A login may be checked against the old list and take its place when the new one counts
+    /// already. From outside that would hardly ever happen, so this has no network.
+    #[test]
+    fn nobody_slips_in_while_the_list_changes() {
+        let [alice, bob] = [1, 2].map(|byte| PeerId([byte; PeerId::LEN]));
+        let relay = Relay::new(Config::new("relay", Vec::new()));
+        let log_in = || {
+            let client = Client {
+                connection: 0,
+                queue: mpsc::channel(1).0,
+                _in_use: oneshot::channel().0,
+            };
+            relay.0.admit(alice, client)
+        };
+        thread::scope(|scope| {
+            // Several, so that they also wait for each other.
+            let logins: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| (0..50_000).filter(|_| log_in()).count()))
+                .collect();
+            while !logins.iter().any(|login| login.is_finished()) {
+                relay.allow(&[(alice, bob)]);
+                thread::yield_now();
+                relay.allow(&[]);
+                for _ in 0..100 {
+                    assert_eq!(relay.connected(), 0, "in no pair, and still here");
+                }
+            }
+            let let_in = logins.into_iter().map(|login| login.join().unwrap());
+            assert!(let_in.sum::<usize>() > 0);
+        });
     }
 }

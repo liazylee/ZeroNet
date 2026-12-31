@@ -1,6 +1,7 @@
 //! The folder on the server that holds everything:
 //!
-//! - `control.db`: the network, the server's own secret key, the audit log.
+//! - `control.db`: the first network, its secret key and audit log, and who the admin is.
+//! - `networks/<name>.db`: the same for each further network.
 //! - `control.toml`: settings, for a person to edit.
 //! - `tls.key` and `tls.crt`: how devices recognise the server before they say anything.
 //! - `control.lock`: held by whoever needs the folder alone, such as the running server.
@@ -11,6 +12,7 @@ use std::{
     net::SocketAddr,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
+    sync::Arc,
     time::SystemTime,
 };
 
@@ -18,6 +20,7 @@ use meshnet_control_domain::{
     ClientTls, DeviceName, Identity, Join, PeerId, Prefix, snapshot::Relay,
 };
 use meshnet_engine::{Config, ConfigError, Connection};
+use meshnet_ipam::Pool;
 use meshnet_storage::{self as storage, LEASES, NewNetwork, Settings, Store};
 use meshnet_tls::{Certificate, CertificateError};
 use serde::Deserialize;
@@ -30,6 +33,17 @@ const FIRST_SETTINGS: &str = r#"# Settings of the control server. A change count
 # Where to listen. This one can be reached from this computer only. For devices elsewhere,
 # write "0.0.0.0:8070", or the address of one network card.
 listen = "127.0.0.1:8070"
+
+# The admin's web page, without TLS. So only programs on this computer can reach it, and any
+# other address is refused. From elsewhere: ssh -L 8071:127.0.0.1:8071 <this computer>
+admin_listen = "127.0.0.1:8071"
+
+# How devices reach this server, if a proxy with a certificate stands in front of it.
+# join = { address = "mesh.example.org:443", tls = "public-ca" }
+
+# Where to write which devices may use the relay, for its option --allow-from. Without a folder,
+# it is this one.
+# relay_pairs = "/run/meshnet-pairs/pairs"
 
 # How long a device may go on without hearing from this server. Also: how long a removed
 # device can still reach another one that has lost the server. 1440 minutes are a day.
@@ -45,18 +59,55 @@ lease_minutes = 1440
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ControlFile {
     pub listen: SocketAddr,
+    /// Always on this computer.
+    pub admin_listen: Option<SocketAddr>,
+    pub join: Option<Entrance>,
+    pub relay_pairs: Option<PathBuf>,
     pub settings: Settings,
+}
+
+/// How devices reach the server, and recognise it. With a network's key it is a [`Join`].
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entrance {
+    pub address: String,
+    pub tls: ClientTls,
+}
+
+impl Entrance {
+    /// Without a proxy. If we listen on every address, we do not know which one of them others
+    /// can reach, and a person has to fill it in.
+    pub fn direct(listen: SocketAddr, tls: ClientTls) -> Self {
+        let address = if listen.ip().is_unspecified() {
+            format!("<address of this computer>:{}", listen.port())
+        } else {
+            listen.to_string()
+        };
+        Self { address, tls }
+    }
+
+    pub fn to(&self, network: PeerId) -> Join {
+        Join {
+            address: self.address.clone(),
+            server: network,
+            tls: self.tls.clone(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawControlFile {
     listen: SocketAddr,
+    admin_listen: Option<SocketAddr>,
+    join: Option<Entrance>,
+    relay_pairs: Option<PathBuf>,
     lease_minutes: u32,
     stun_server: Option<Value>,
     relay: Option<Value>,
 }
 
+#[derive(Clone)]
 pub struct Folder(PathBuf);
 
 /// The store of a folder that nobody else uses. The lock is a part of it, so nobody can let
@@ -65,7 +116,13 @@ pub struct Folder(PathBuf);
 pub struct LockedStore {
     // Dropped in this order: closing the store still writes.
     store: Store,
-    _lock: Lock,
+    _lock: Arc<Lock>,
+}
+
+/// A folder that nobody else uses, as long as this or one of its stores exists.
+pub struct LockedFolder {
+    folder: Folder,
+    lock: Arc<Lock>,
 }
 
 /// Lets go of the folder itself. Closing the file is not enough: a program that is being
@@ -99,20 +156,8 @@ impl Folder {
 
     /// Makes a new network in a new or empty folder, and returns the admin's token.
     pub fn init(&self, name: &DeviceName, prefix: Prefix) -> Result<AdminToken, String> {
-        // Every agent refuses such a network, so nothing is made that could never be used.
-        if !prefix.is_for_machines() {
-            return Err(format!(
-                "{prefix} cannot be the virtual network: computers keep these addresses for other\n\
-                 purposes. Take a private block, for example 10.77.0.0/24"
-            ));
-        }
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder
-            .create(&self.0)
-            .map_err(|error| format!("cannot create {}: {error}", self.0.display()))?;
+        check_prefix(prefix, &Settings::default())?;
+        create_private(&self.0)?;
 
         let _lock = self.lock()?;
         let database = self.database();
@@ -121,6 +166,15 @@ impl Folder {
                 "{} already exists; nothing was changed. If you do not have its admin token,\n\
                  make a new one with: meshnet-control new-admin-token",
                 database.display()
+            ));
+        }
+        // They belong to a network that lost its database, and to its admin.
+        let further = self.networks_folder();
+        if is_there(&further)? {
+            return Err(format!(
+                "{} is left from an earlier server; nothing was changed. Move it away, or put its\n\
+                 control.db back beside it",
+                further.display()
             ));
         }
         // The settings first and the database last, each complete or not there at all. So
@@ -149,30 +203,38 @@ impl Folder {
     }
 
     /// For whoever needs the folder alone. The lock comes first: opening may change the
-    /// database, and another server that is running would no longer understand it.
-    pub fn open(&self) -> Result<LockedStore, String> {
-        let database = self.existing_database()?;
-        let lock = self.lock()?;
-        open_locked(&database, lock)
+    /// databases, and another server that is running would no longer understand them.
+    pub fn lock_all(&self) -> Result<LockedFolder, String> {
+        self.existing_database()?;
+        Ok(LockedFolder {
+            lock: Arc::new(self.lock()?),
+            folder: self.clone(),
+        })
     }
 
-    /// Like [`Folder::open`], for a database that somebody has just put here. If it is
-    /// damaged, nothing is changed.
-    pub fn open_restored(&self) -> Result<LockedStore, String> {
-        let database = self.existing_database()?;
-        let lock = self.lock()?;
-        Store::check(&database).map_err(|error| {
-            let advice = match error {
-                storage::Error::Damaged(_) => {
-                    "\nNothing was changed. Perhaps the backup was copied over an older folder, and what a\n\
-                     server left there in control.db-wal does not fit. Put the backup into an empty\n\
-                     folder, and run this again there."
-                }
-                _ => "",
-            };
-            format!("{}: {error}{advice}", database.display())
-        })?;
-        open_locked(&database, lock)
+    /// The first network alone.
+    pub fn open(&self) -> Result<LockedStore, String> {
+        self.lock_all()?.open(&self.database())
+    }
+
+    /// Like [`LockedFolder::networks`], for databases that somebody has just put here. If one
+    /// is damaged, nothing is changed.
+    pub fn open_restored(&self) -> Result<Vec<LockedStore>, String> {
+        let folder = self.lock_all()?;
+        for database in folder.databases()? {
+            Store::check(&database).map_err(|error| {
+                let advice = match error {
+                    storage::Error::Damaged(_) => {
+                        "\nNothing was changed. Perhaps the backup was copied over an older folder, and what a\n\
+                         server left there, in a file with -wal at the end, does not fit.\n\
+                         Put the backup into an empty folder, and run this again there."
+                    }
+                    _ => "",
+                };
+                format!("{}: {error}{advice}", database.display())
+            })?;
+        }
+        folder.networks()
     }
 
     /// For a small change next to a server that may be running.
@@ -213,11 +275,16 @@ impl Folder {
         Certificate::load_or_make(&self.0)
     }
 
+    /// Checked against the first network. [`check_prefix`] does it for the others.
     pub fn read_settings(&self, network: Prefix) -> Result<ControlFile, String> {
         let path = self.settings_file();
         let text = fs::read_to_string(&path)
             .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        ControlFile::parse(&text, network).map_err(|error| format!("{}: {error}", path.display()))
+        let mut file = ControlFile::parse(&text, network)
+            .map_err(|error| format!("{}: {error}", path.display()))?;
+        // Not from where somebody happened to start the server.
+        file.relay_pairs = file.relay_pairs.map(|pairs| self.0.join(pairs));
+        Ok(file)
     }
 
     fn database(&self) -> PathBuf {
@@ -227,12 +294,150 @@ impl Folder {
     fn settings_file(&self) -> PathBuf {
         self.0.join("control.toml")
     }
+
+    /// For all networks but the first. That one came before there were several, and stays
+    /// where it is.
+    fn networks_folder(&self) -> PathBuf {
+        self.0.join("networks")
+    }
 }
 
-fn open_locked(database: &Path, lock: Lock) -> Result<LockedStore, String> {
-    let store =
-        Store::open(database).map_err(|error| format!("{}: {error}", database.display()))?;
-    Ok(LockedStore { store, _lock: lock })
+impl LockedFolder {
+    /// Every network, the first one first.
+    pub fn networks(&self) -> Result<Vec<LockedStore>, String> {
+        let databases = self.databases()?;
+        databases.iter().map(|file| self.open(file)).collect()
+    }
+
+    /// For the running server: the networks, and why others are left out. One broken file must
+    /// not stop them all. But if the file is only busy, or the disk has a problem, this fails:
+    /// at the next try it may be fine, and until then its devices still have their lease.
+    pub fn usable_networks(&self) -> Result<(Vec<LockedStore>, Vec<String>), String> {
+        let mut left_out = Vec::new();
+        let mut databases = self.databases()?.into_iter();
+        let first = databases.next().expect("it is always listed");
+        let mut networks = vec![self.open(&first)?];
+        let taken = name_of(&networks[0], &first)?;
+        for database in databases {
+            // All of it is read once: damage in the middle would otherwise show only later, in
+            // something that concerns the other networks too.
+            let network = match Store::check(&database).and_then(|()| self.try_open(&database)) {
+                Ok(network) => network,
+                Err(error) if error.is_about_the_file() => {
+                    left_out.push(format!("{}: {error}", database.display()));
+                    continue;
+                }
+                Err(error) => return Err(format!("{}: {error}", database.display())),
+            };
+            let name = name_of(&network, &database)?;
+            // Otherwise a copy that somebody left there could take the place of the network.
+            if name == taken || database.file_stem() != Some(name.as_str().as_ref()) {
+                left_out.push(format!(
+                    "{}: this is a copy of the network {name}, or it was renamed",
+                    database.display()
+                ));
+            } else {
+                networks.push(network);
+            }
+        }
+        Ok((networks, left_out))
+    }
+
+    /// Adds a network to those that are served already. Only the first one knows who the
+    /// admin is, so no token fits to this one.
+    pub fn add(
+        &self,
+        name: &DeviceName,
+        prefix: Prefix,
+        settings: &Settings,
+    ) -> Result<LockedStore, String> {
+        let folder = self.folder.networks_folder();
+        create_private(&folder)?;
+        let database = folder.join(format!("{name}.db"));
+        let network = NewNetwork {
+            name,
+            prefix,
+            server_key: &Identity::generate(),
+            admin_token_hash: nobody(),
+        };
+        let describe = |error| format!("{}: {error}", database.display());
+        Store::create(&database, network, SystemTime::now()).map_err(describe)?;
+        let mut store = self.open(&database)?;
+        // If we are interrupted before this, the next start does it.
+        store
+            .apply_settings(settings, SystemTime::now())
+            .map_err(describe)?;
+        Ok(store)
+    }
+
+    fn databases(&self) -> Result<Vec<PathBuf>, String> {
+        let folder = self.folder.networks_folder();
+        let describe = |error| format!("cannot read {}: {error}", folder.display());
+        let mut further = Vec::new();
+        if is_there(&folder)? {
+            for entry in fs::read_dir(&folder).map_err(describe)? {
+                let path = entry.map_err(describe)?.path();
+                if path.extension().is_some_and(|extension| extension == "db") {
+                    further.push(path);
+                }
+            }
+        }
+        further.sort();
+        further.insert(0, self.folder.database());
+        Ok(further)
+    }
+
+    fn open(&self, database: &Path) -> Result<LockedStore, String> {
+        self.try_open(database)
+            .map_err(|error| format!("{}: {error}", database.display()))
+    }
+
+    fn try_open(&self, database: &Path) -> Result<LockedStore, storage::Error> {
+        Ok(LockedStore {
+            store: Store::open(database)?,
+            _lock: Arc::clone(&self.lock),
+        })
+    }
+}
+
+fn name_of(store: &Store, database: &Path) -> Result<DeviceName, String> {
+    let overview = store.overview(SystemTime::now());
+    overview
+        .map(|overview| overview.name)
+        .map_err(|error| format!("{}: {error}", database.display()))
+}
+
+/// For the networks that do not know the admin: the hash of a token that nobody has seen. Not a
+/// fixed value, because whoever knows a hash can [sign](crate::seal) with it.
+pub fn nobody() -> [u8; 32] {
+    AdminToken::generate().hash()
+}
+
+/// Every agent refuses such a network, so nothing is made that could never be used.
+pub fn check_prefix(prefix: Prefix, settings: &Settings) -> Result<(), String> {
+    if !prefix.is_private() {
+        return Err(format!(
+            "{prefix} cannot be the virtual network: others have these addresses, or computers keep\n\
+             them for other purposes. Take a private block, for example 10.77.0.0/24"
+        ));
+    }
+    Pool::new(prefix).map_err(|error| error.to_string())?;
+    let stun_server = settings.stun_server.map(|address| address.to_string());
+    let relay = settings
+        .relay
+        .as_ref()
+        .map(|relay| Value::try_from(relay).expect("only text"));
+    read_as_an_agent(stun_server.map(Value::from), relay, prefix).map(drop)
+}
+
+fn create_private(folder: &Path) -> Result<(), String> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(folder)
+        .map_err(|error| format!("cannot create {}: {error}", folder.display()))
 }
 
 /// Not being allowed to look is an error, and not the same as "no".
@@ -252,9 +457,26 @@ impl ControlFile {
                 LEASES.end() / 60
             ));
         }
+        if let Some(address) = raw.admin_listen.filter(|address| !is_private(*address)) {
+            return Err(format!(
+                "admin_listen: {address} can be reached from outside, and this page has no TLS.\n\
+                 Take 127.0.0.1 and a port"
+            ));
+        }
+        if let Some(join) = &raw.join {
+            let line = join.to(Identity::generate().id()).to_string();
+            if join.tls == ClientTls::None || line.parse::<Join>().is_err() {
+                return Err(
+                    "join: devices need an address like mesh.example.org:443, and TLS".into(),
+                );
+            }
+        }
         let connection = read_as_an_agent(raw.stun_server, raw.relay, network)?;
         Ok(Self {
             listen: raw.listen,
+            admin_listen: raw.admin_listen,
+            join: raw.join,
+            relay_pairs: raw.relay_pairs,
             settings: Settings {
                 lease_seconds,
                 stun_server: connection.stun_server,
@@ -295,21 +517,6 @@ fn read_as_an_agent(
         // Its line number would be about the text above.
         Err(ConfigError::Syntax { message, .. }) => Err(message),
         Err(error) => Err(error.to_string()),
-    }
-}
-
-/// The line for devices. If we listen on every address, we do not know which one of them
-/// others can reach, and a person has to fill it in.
-pub fn join(listen: SocketAddr, server: PeerId, tls: ClientTls) -> Join {
-    let address = if listen.ip().is_unspecified() {
-        format!("<address of this computer>:{}", listen.port())
-    } else {
-        listen.to_string()
-    };
-    Join {
-        address,
-        server,
-        tls,
     }
 }
 

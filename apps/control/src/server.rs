@@ -1,21 +1,22 @@
-//! Joins the web server to the database.
+//! Joins the web server to the databases.
 
 use std::{
-    collections::BTreeSet,
-    error::Error,
+    collections::{BTreeSet, HashMap},
     fmt::Display,
-    sync::{Arc, LazyLock, Mutex, PoisonError},
-    time::{Instant, SystemTime},
+    sync::{Arc, LazyLock, Mutex, PoisonError, RwLock},
+    time::{Duration, Instant, SystemTime},
 };
 
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request},
+    extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Query, RawPathParams, Request},
     http::{StatusCode, request::Parts},
     response::{IntoResponse, Response},
 };
-use meshnet_control_domain::{DeviceId, ErrorAnswer, Identity, snapshot::Device};
+use meshnet_control_domain::{
+    DeviceId, DeviceName, ErrorAnswer, Identity, Join, PeerId, Prefix, snapshot::Device,
+};
 use meshnet_storage::{self as storage, Refusal, Store};
 use meshnet_telemetry::Lines;
 use meshnet_tls::Acceptor;
@@ -31,58 +32,225 @@ use crate::{
     admin,
     connections::{self, Limits},
     device,
-    folder::LockedStore,
-    guard::Guard,
+    folder::{Entrance, LockedFolder, LockedStore, check_prefix},
+    guard::{Guard, MOST_REQUESTS, Stale},
+    page,
 };
 
 /// Nothing that we expect is nearly this long.
 const LARGEST_BODY: usize = 16 * 1024;
 
+/// A stranger's request is compared with the key of each network, so there must be an end.
+const MOST_NETWORKS: usize = 32;
+
+/// The admin's page is for one or two people.
+const ADMIN_CONNECTIONS: usize = 64;
+
+/// In about a minute. One click can make a rule for each pair of devices.
+const MOST_ADMIN_REQUESTS: usize = 10_000;
+
 pub type Shared = Arc<Server>;
 
 pub struct Server {
+    folder: LockedFolder,
+    /// The first one is always there, and knows who the admin is. None is ever taken away.
+    networks: RwLock<Vec<Arc<Network>>>,
+    /// Why others are missing.
+    pub(crate) left_out: Vec<String>,
+    /// Held while a network is made.
+    adding: AsyncMutex<()>,
+    /// Says that any network has changed, or that there is a new one.
+    pub(crate) changes: watch::Sender<()>,
+    pub(crate) guard: Mutex<Guard>,
+    /// The same for the requests that the admin's page has signed.
+    admin_guard: Mutex<Guard>,
+    pub(crate) limits: Limits,
+    /// Asked each time, because a certificate can be replaced while we run.
+    entrance: Box<dyn Fn() -> Entrance + Send + Sync>,
+}
+
+pub struct Network {
+    pub(crate) name: DeviceName,
     store: Arc<AsyncMutex<LockedStore>>,
     /// The version of the network that is in the database. Waiting devices watch it.
     pub(crate) version: watch::Sender<u64>,
-    pub(crate) guard: Mutex<Guard>,
-    /// Signs the snapshots.
+    /// The same one as in [`Server`].
+    changes: watch::Sender<()>,
+    /// Signs the snapshots. Each network has its own, so a device's signature also says which
+    /// network it means.
     pub(crate) key: Identity,
-    pub(crate) limits: Limits,
     /// Members that have a newer version than this database ever had.
     ahead: Mutex<BTreeSet<DeviceId>>,
+    /// When each registered device last asked for something.
+    seen: Mutex<HashMap<PeerId, Instant>>,
 }
 
 impl Server {
-    /// The store is a locked one, because two servers on one database would not notice each
+    /// The stores are locked ones, because two servers on one database would not notice each
     /// other's changes.
-    pub fn new(store: LockedStore, limits: Limits) -> Result<Shared, storage::Error> {
+    pub fn new(
+        folder: LockedFolder,
+        stores: Vec<LockedStore>,
+        left_out: Vec<String>,
+        limits: Limits,
+        entrance: impl Fn() -> Entrance + Send + Sync + 'static,
+    ) -> Result<Shared, storage::Error> {
+        let changes = watch::Sender::new(());
+        let networks = stores
+            .into_iter()
+            .map(|store| Network::new(store, changes.clone()))
+            .collect::<Result<_, _>>()?;
+        let (started, clock) = (Instant::now(), SystemTime::now());
         Ok(Arc::new(Self {
-            version: watch::Sender::new(store.version()?),
-            guard: Mutex::new(Guard::new(Instant::now(), SystemTime::now())),
-            key: store.server_key()?,
-            store: Arc::new(AsyncMutex::new(store)),
+            folder,
+            networks: RwLock::new(networks),
+            left_out,
+            adding: AsyncMutex::default(),
+            changes,
+            guard: Mutex::new(Guard::new(started, clock, MOST_REQUESTS)),
+            admin_guard: Mutex::new(Guard::new(started, clock, MOST_ADMIN_REQUESTS)),
             limits,
-            ahead: Mutex::default(),
+            entrance: Box::new(entrance),
         }))
     }
 
     /// Answers requests until the program ends.
     pub async fn serve(self: Shared, listener: TcpListener, acceptor: Acceptor) -> ! {
         let limits = self.limits;
-        let router = Router::new()
-            .merge(admin::routes(&self))
-            .merge(device::routes())
-            .fallback(async || Failure::new(StatusCode::NOT_FOUND, "no_such_page", "no such page"))
-            .method_not_allowed_fallback(async || {
-                Failure::new(
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    "wrong_method",
-                    "this page exists, but not for this method",
-                )
-            })
-            .layer(DefaultBodyLimit::max(LARGEST_BODY))
-            .with_state(self);
-        connections::serve(listener, acceptor, router, limits).await
+        let router = admin::for_token(&self).merge(device::routes());
+        connections::serve(listener, acceptor, finish(router, self), limits).await
+    }
+
+    /// Serves the admin's web page, and what it needs. There is no TLS, so the listener must
+    /// be one that only this computer can reach.
+    pub async fn serve_page(self: Shared, listener: TcpListener) -> ! {
+        let limits = Limits {
+            connections: ADMIN_CONNECTIONS,
+            ..self.limits
+        };
+        let router = admin::for_page(&self).merge(page::routes());
+        connections::serve(listener, Acceptor::plain(), finish(router, self), limits).await
+    }
+
+    pub fn networks(&self) -> Vec<Arc<Network>> {
+        let networks = self.networks.read();
+        networks.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub(crate) fn first(&self) -> Arc<Network> {
+        self.networks().swap_remove(0)
+    }
+
+    pub(crate) fn network(&self, name: &str) -> Result<Arc<Network>, Failure> {
+        let found = self
+            .networks()
+            .into_iter()
+            .find(|n| n.name.as_str() == name);
+        found.ok_or_else(|| {
+            Failure::new(
+                StatusCode::NOT_FOUND,
+                "no_such_network",
+                "there is no network with this name",
+            )
+        })
+    }
+
+    /// What a device needs to ask for a place in this network.
+    pub(crate) fn join(&self, network: &Network) -> Join {
+        (self.entrance)().to(network.key.id())
+    }
+
+    /// Makes a network with the same settings as the first one, and serves it from now on.
+    pub(crate) async fn add(
+        self: &Shared,
+        name: DeviceName,
+        prefix: Prefix,
+    ) -> Result<Arc<Network>, Failure> {
+        let settings = self
+            .first()
+            .store(|store| store.overview(SystemTime::now()))
+            .await?
+            .settings;
+        check_prefix(prefix, &settings).map_err(Failure::bad_request)?;
+        // On a task of its own: if the admin hangs up, the network must still not be left
+        // half made.
+        let server = Arc::clone(self);
+        let work = async move {
+            let _alone = server.adding.lock().await;
+            let networks = server.networks();
+            if networks.iter().any(|network| network.name == name) {
+                return Err(Failure::new(
+                    StatusCode::CONFLICT,
+                    "name_taken",
+                    format!("there is a network {name} already"),
+                ));
+            }
+            if networks.len() >= MOST_NETWORKS {
+                return Err(Failure::new(
+                    StatusCode::CONFLICT,
+                    "too_many_networks",
+                    format!("one server can have {MOST_NETWORKS} networks"),
+                ));
+            }
+            let maker = Arc::clone(&server);
+            let made = spawn_blocking(move || {
+                let store = maker.folder.add(&name, prefix, &settings)?;
+                Network::new(store, maker.changes.clone()).map_err(|error| error.to_string())
+            });
+            let network = made
+                .await
+                .map_err(|panic| Failure::internal(&panic))?
+                .map_err(|why| Failure::internal(&why))?;
+            server
+                .networks
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(Arc::clone(&network));
+            server.changes.send_replace(());
+            Ok(network)
+        };
+        tokio::spawn(work)
+            .await
+            .map_err(|panic| Failure::internal(&panic))?
+    }
+
+    pub(crate) fn guard(&self) -> std::sync::MutexGuard<'_, Guard> {
+        // Every update is a single map operation, so the memory is always intact.
+        self.guard.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn admin_guard(&self) -> std::sync::MutexGuard<'_, Guard> {
+        let guard = self.admin_guard.lock();
+        guard.unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What both listeners have in common.
+fn finish(router: Router<Shared>, server: Shared) -> Router {
+    router
+        .fallback(async || Failure::new(StatusCode::NOT_FOUND, "no_such_page", "no such page"))
+        .method_not_allowed_fallback(async || {
+            Failure::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "wrong_method",
+                "this page exists, but not for this method",
+            )
+        })
+        .layer(DefaultBodyLimit::max(LARGEST_BODY))
+        .with_state(server)
+}
+
+impl Network {
+    fn new(store: LockedStore, changes: watch::Sender<()>) -> Result<Arc<Self>, storage::Error> {
+        Ok(Arc::new(Self {
+            name: store.overview(SystemTime::now())?.name,
+            version: watch::Sender::new(store.version()?),
+            changes,
+            key: store.server_key()?,
+            store: Arc::new(AsyncMutex::new(store)),
+            ahead: Mutex::default(),
+            seen: Mutex::default(),
+        }))
     }
 
     /// Runs `work` with the database, one at a time, on a thread that may wait for the disk.
@@ -92,19 +260,22 @@ impl Server {
     /// Once started, `work` is finished even if the client hangs up or the server is told to
     /// stop. The folder stays locked until then.
     pub(crate) async fn store<T: Send + 'static>(
-        self: &Shared,
+        self: &Arc<Self>,
         work: impl FnOnce(&mut Store) -> Result<T, storage::Error> + Send + 'static,
     ) -> Result<T, Failure> {
         let mut store = Arc::clone(&self.store).lock_owned().await;
-        let server = Arc::clone(self);
+        let network = Arc::clone(self);
         let done = spawn_blocking(move || {
             let result = work(&mut store);
             let version = store.version()?;
-            server.version.send_if_modified(|known| {
+            let is_new = network.version.send_if_modified(|known| {
                 let changed = *known != version;
                 *known = version;
                 changed
             });
+            if is_new {
+                network.changes.send_replace(());
+            }
             result
         });
         match done.await {
@@ -141,9 +312,18 @@ impl Server {
         self.ahead.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn guard(&self) -> std::sync::MutexGuard<'_, Guard> {
-        // Every update is a single map operation, so the memory is always intact.
-        self.guard.lock().unwrap_or_else(PoisonError::into_inner)
+    /// Only for registered devices, or strangers could fill the memory.
+    pub(crate) fn saw(&self, device: PeerId) {
+        self.lock_seen().insert(device, Instant::now());
+    }
+
+    /// How long ago the device asked for something, if it has since the server started.
+    pub(crate) fn silence(&self, device: PeerId) -> Option<Duration> {
+        self.lock_seen().get(&device).map(Instant::elapsed)
+    }
+
+    fn lock_seen(&self) -> std::sync::MutexGuard<'_, HashMap<PeerId, Instant>> {
+        self.seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -171,7 +351,7 @@ impl Failure {
         }
     }
 
-    pub(crate) fn clock(use_time: u64) -> Self {
+    fn clock(use_time: u64) -> Self {
         let mut failure = Self::new(
             StatusCode::UNAUTHORIZED,
             "clock",
@@ -186,7 +366,7 @@ impl Failure {
     }
 
     /// The cause goes to our own log. It is nobody else's business.
-    fn internal(cause: &dyn Error) -> Self {
+    pub(crate) fn internal(cause: &dyn Display) -> Self {
         COMPLAINTS.say(format!("internal error: {cause}"));
         Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -225,6 +405,24 @@ impl From<storage::Error> for Failure {
             | Refusal::LeaseOutOfRange => (StatusCode::BAD_REQUEST, "bad_request"),
         };
         Self::new(status, word, refusal)
+    }
+}
+
+impl From<Stale> for Failure {
+    fn from(stale: Stale) -> Self {
+        match stale {
+            Stale::Clock { use_time } => Self::clock(use_time),
+            Stale::Repeated => Self::new(
+                StatusCode::UNAUTHORIZED,
+                "repeated",
+                "this very request was here before. Each one needs a new nonce",
+            ),
+            Stale::TooMany => Self::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_requests",
+                "this device asks too often. Wait a minute",
+            ),
+        }
     }
 }
 
@@ -270,11 +468,37 @@ impl<S: Send + Sync> FromRequestParts<S> for Id {
     type Rejection = Failure;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Failure> {
-        Path::from_request_parts(parts, state)
-            .await
-            .map(|Path(id)| Self(id))
-            .map_err(|error| Failure::bad_request(error.body_text()))
+        let id = path_part(parts, state, "id").await?.unwrap_or_default();
+        id.parse()
+            .map(Self)
+            .map_err(|_| Failure::bad_request(format!("{id:?} is not the number of anything")))
     }
+}
+
+/// The network that an admin's request is about: the one in its path, or the first one.
+pub(crate) struct Within(pub Arc<Network>);
+
+impl FromRequestParts<Shared> for Within {
+    type Rejection = Failure;
+
+    async fn from_request_parts(parts: &mut Parts, server: &Shared) -> Result<Self, Failure> {
+        match path_part(parts, server, "network").await? {
+            Some(name) => server.network(&name).map(Self),
+            None => Ok(Self(server.first())),
+        }
+    }
+}
+
+async fn path_part(
+    parts: &mut Parts,
+    state: &(impl Send + Sync),
+    name: &str,
+) -> Result<Option<String>, Failure> {
+    let params = RawPathParams::from_request_parts(parts, state)
+        .await
+        .map_err(|error| Failure::bad_request(error.body_text()))?;
+    let part = params.iter().find(|(key, _)| *key == name);
+    Ok(part.map(|(_, value)| value.to_owned()))
 }
 
 /// What stands after the question mark.
@@ -295,6 +519,8 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Params<T> {
 mod tests {
     use std::{sync::mpsc, time::Duration};
 
+    use meshnet_control_domain::ClientTls;
+
     use super::*;
     use crate::folder::Folder;
 
@@ -308,7 +534,11 @@ mod tests {
         let prefix = "10.77.0.0/24".parse().unwrap();
         folder.init(&"home".parse().unwrap(), prefix).unwrap();
 
-        let server = Server::new(folder.open().unwrap(), Limits::default()).unwrap();
+        let locked = folder.lock_all().unwrap();
+        let networks = locked.networks().unwrap();
+        let entrance = || Entrance::direct("127.0.0.1:1".parse().unwrap(), ClientTls::None);
+        let server =
+            Server::new(locked, networks, Vec::new(), Limits::default(), entrance).unwrap();
         let (has_begun, begun) = mpsc::channel();
         let (finish, may_finish) = mpsc::channel::<()>();
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -318,7 +548,7 @@ mod tests {
                 let _ = may_finish.recv();
                 Ok(())
             };
-            server.store(work).await
+            server.first().store(work).await
         });
         begun.recv().unwrap();
         runtime.shutdown_background();

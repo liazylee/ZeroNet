@@ -24,6 +24,8 @@ pub type Error = Box<dyn std::error::Error + Send + Sync>;
 pub struct Answer {
     pub status: u16,
     pub signature: Option<String>,
+    /// On the admin's page, the code of this answer.
+    pub proof: Option<String>,
     pub body: Bytes,
 }
 
@@ -73,12 +75,14 @@ pub async fn send(
         .header(AUTHORIZATION, authorization)
         .body(Full::new(Bytes::from(body.to_owned())))?;
     let answer = sender.send_request(request).await?;
+    let header = |name| match answer.headers().get(name) {
+        Some(value) => value.to_str().map(|value| Some(value.to_owned())),
+        None => Ok(None),
+    };
     Ok(Answer {
         status: answer.status().as_u16(),
-        signature: match answer.headers().get("meshnet-signature") {
-            Some(signature) => Some(signature.to_str()?.to_owned()),
-            None => None,
-        },
+        signature: header("meshnet-signature")?,
+        proof: header("meshnet-proof")?,
         body: answer.into_body().collect().await?.to_bytes(),
     })
 }

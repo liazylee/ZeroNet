@@ -444,6 +444,12 @@ async fn every_admin_page_needs_the_token() {
         ("POST", "/v1/admin/rules".into()),
         ("DELETE", "/v1/admin/rules/1".into()),
         ("GET", "/v1/admin/audit".into()),
+        ("GET", "/v1/admin/networks".into()),
+        ("POST", "/v1/admin/networks".into()),
+        ("GET", "/v1/admin/networks/home/devices".into()),
+        ("DELETE", "/v1/admin/networks/home/rules/1".into()),
+        // Not even whether there is such a network.
+        ("GET", "/v1/admin/networks/none/status".into()),
     ];
     let right = server.token.expose();
     let wrong = [
@@ -484,6 +490,84 @@ async fn every_admin_page_needs_the_token() {
     let page = "/v1/admin/status";
     let (status, _) = common::admin(&server.join, &new, "GET", page, Value::Null).await;
     assert_eq!(status, 200);
+}
+
+/// A device in one network must be nobody in the other, also with the same keys and numbers.
+#[tokio::test]
+async fn networks_on_one_server_know_nothing_of_each_other() {
+    let server = TestServer::start("networks", "10.77.0.0/24");
+    let new = |name: &str, prefix: &str| json!({"name": name, "prefix": prefix});
+    let add = |body| server.admin("POST", "/v1/admin/networks", body);
+    // The same addresses are fine: nobody is in both at once.
+    let (status, lab) = add(new("lab", "10.77.0.0/24")).await;
+    assert_eq!((status, &lab["version"]), (201, &json!(1)), "{lab}");
+    for (body, status, error) in [
+        (new("lab", "10.78.0.0/24"), 409, "name_taken"),
+        (new("home", "10.78.0.0/24"), 409, "name_taken"),
+        (new("Lab 2", "10.78.0.0/24"), 400, "bad_request"),
+        (new("../lab2", "10.78.0.0/24"), 400, "bad_request"),
+        (new("lab2", "10.78.0.1/24"), 400, "bad_request"),
+        (new("lab2", "10.78.0.0/32"), 400, "bad_request"),
+        // Agents refuse public addresses.
+        (new("lab2", "11.0.0.0/24"), 400, "bad_request"),
+    ] {
+        let (is, answer) = add(body.clone()).await;
+        assert_eq!((is, &answer["error"]), (status, &json!(error)), "{body}");
+    }
+    let (_, all) = server.admin("GET", "/v1/admin/networks", Value::Null).await;
+    assert_eq!(all["networks"].as_array().unwrap().len(), 2);
+    assert_eq!(all["networks"][0]["join"], server.join.to_string());
+    assert_eq!(all["networks"][1], lab);
+
+    // The join line alone says which network is meant.
+    let join: meshnet_control_domain::Join = lab["join"].as_str().unwrap().parse().unwrap();
+    assert_ne!(join.server, server.join.server);
+    let mut a = common::TestDevice::new(&join);
+    a.register("a").await;
+    let mut b = common::TestDevice::new(&join);
+    b.register("b").await;
+    let approve = |device: &common::TestDevice, network: &str| {
+        let page = format!("/v1/admin/networks/{network}/devices/{}/approve", device.id);
+        let body = json!({"fingerprint": device.fingerprint()});
+        let server = &server;
+        async move { server.admin("POST", &page, body).await }
+    };
+    let (status, answer) = approve(&a, "home").await;
+    assert_eq!((status, &answer["error"]), (404, &json!("unknown_device")));
+    assert_eq!(approve(&a, "lab").await.0, 200);
+    let (_, answer) = approve(&b, "lab").await;
+    assert!(answer["seconds_since_asked"].as_u64().unwrap() < 60);
+    let rule = json!({"source": a.id, "destination": b.id, "service": "ping"});
+    let page = "/v1/admin/networks/lab/rules";
+    assert_eq!(server.admin("POST", page, rule).await.0, 201);
+    let snapshot = a.snapshot().await;
+    assert_eq!(snapshot.network.name.as_str(), "lab");
+    assert_eq!((snapshot.peers.len(), snapshot.rules.len()), (1, 1));
+
+    // For the first network, with the same keys, it is a stranger.
+    let mut at_home = common::TestDevice {
+        client: common::client::Device {
+            server: server.join.clone(),
+            ..a.client.clone()
+        },
+        ..a.clone()
+    };
+    let refusal = at_home.client.news(None).await.unwrap();
+    assert_eq!(refused(refusal), "not_registered");
+    let (_, home) = server.admin("GET", "/v1/admin/status", Value::Null).await;
+    assert_eq!((&home["rules"], &home["version"]), (&json!(0), &json!(1)));
+    at_home.join(&server.token, "a").await;
+    assert_eq!(at_home.snapshot().await.peers.len(), 0);
+
+    // A change here wakes nobody there.
+    let waiting = a.wait_for_news(snapshot.position());
+    server.join("another").await;
+    assert!(matches!(waiting.await.unwrap(), News::Nothing));
+    for page in ["none/status", "none/rules", "Lab/status"] {
+        let page = format!("/v1/admin/networks/{page}");
+        let (status, answer) = server.admin("GET", &page, Value::Null).await;
+        assert_eq!((status, &answer["error"]), (404, &json!("no_such_network")));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

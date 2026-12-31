@@ -15,7 +15,7 @@ use client::{Answer, Device, News, send};
 use meshnet_control::{
     admin::AdminToken,
     connections::Limits,
-    folder::{self, Folder},
+    folder::{Entrance, Folder},
     server::Server,
 };
 use meshnet_control_domain::{ClientTls, Fingerprint, Identity, Join, Position, Snapshot};
@@ -94,10 +94,12 @@ impl TestServer {
         let token = files
             .init(&"home".parse().unwrap(), prefix.parse().unwrap())
             .unwrap();
-        let mut store = files.open().unwrap();
-        store.apply_settings(settings, SystemTime::now()).unwrap();
-        let key = store.server_key().unwrap().id();
-        let server = Server::new(store, limits).unwrap();
+        let locked = files.lock_all().unwrap();
+        let mut networks = locked.networks().unwrap();
+        networks[0]
+            .apply_settings(settings, SystemTime::now())
+            .unwrap();
+        let key = networks[0].server_key().unwrap().id();
         let (acceptor, tls) = if with_tls {
             let certificate = files.certificate().unwrap();
             let pins = vec![certificate.fingerprint()];
@@ -107,7 +109,12 @@ impl TestServer {
         };
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let join = folder::join(listener.local_addr().unwrap(), key, tls);
+        let entrance = Entrance::direct(listener.local_addr().unwrap(), tls);
+        let join = entrance.to(key);
+        let server = Server::new(locked, networks, Vec::new(), limits, move || {
+            entrance.clone()
+        })
+        .unwrap();
         let (stop, stopped) = oneshot::channel();
         let thread = thread::spawn(move || {
             let runtime = runtime::Builder::new_multi_thread()

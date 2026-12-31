@@ -9,6 +9,11 @@ Group=meshnet
 UMask=0077
 StateDirectory=meshnet
 StateDirectoryMode=0700
+# The server writes here which devices may use the relay, and the relay reads it. It stays
+# when the server stops, or a relay that is started in the meantime would forward for nobody.
+RuntimeDirectory=meshnet-pairs
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
 ExecStart=/opt/meshnet/meshnet-control run /var/lib/meshnet/control
 Restart=on-failure
 RestartSec=2s

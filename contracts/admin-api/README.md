@@ -1,6 +1,6 @@
 # Contract: admin and control server
 
-What the admin can do over HTTP. Built by [feature 06](../../docs/features/06-control-server.md). HTTP/1.1 with JSON, times in seconds since 1970.
+What the admin can do over HTTP. Built by [feature 06](../../docs/features/06-control-server.md) and [feature 11](../../docs/features/11-admin-page.md), the page that uses all of this. HTTP/1.1 with JSON, times in seconds since 1970.
 
 ## Who is the admin
 
@@ -37,11 +37,46 @@ curl -K admin.curl https://meshnet/v1/admin/status
 
 **Do not leave out `pinnedpubkey`.** With `cacert` alone, curl also believes the authorities that your computer trusts anyway, for example one of your company, and each of them can make a certificate for `meshnet`. **Never use `-k` without it:** that sends the token to whoever answers. If the server gets a new certificate, do this again. Each connection carries one request, and the server ends slow ones, see [the other contract](../device-sync/README.md#the-join-line).
 
+**On the server itself there is a second way**, without TLS: the address `admin_listen` in `control.toml`, `127.0.0.1:8071` in a new folder. It serves the [web page](../../docs/features/11-admin-page.md) and everything below, and nothing for devices. The server refuses to start if other computers could reach that address. From elsewhere, use an SSH tunnel.
+
+**It does not accept the token**, because nothing there tells you who has the port. Both sides show that they know it instead. All codes are HMAC-SHA256 in 64 lowercase hexadecimal digits, and the key is the SHA-256 of the token, 32 bytes.
+
+```text
+authorization: MeshNetPage <time>.<nonce>.<code>        in the request
+meshnet-proof: <code>                                   in the answer
+```
+
+The time is in milliseconds since 1970, the nonce 32 lowercase hexadecimal digits, new for each request. The codes are about these lines, with a line feed between them and none at the end:
+
+| Request | Answer |
+|---|---|
+| `MeshNet admin request v1` | `MeshNet admin answer v1` |
+| time | nonce of the request |
+| nonce | status, such as `200` |
+| method, such as `GET` | SHA-256 of the body, in hexadecimal digits |
+| path and query exactly as sent | |
+| SHA-256 of the body, in hexadecimal digits, also if it is empty | |
+
+Believe no answer without the right code, not even a refusal. Only two kinds have none: the answer to a request without a readable header, and 404 `no_such_page` or 405 for a page that does not exist. If the refusal is `clock`, sign again with its `server_time` and a new nonce, as [devices do](../device-sync/README.md#every-request-is-signed).
+
+An example: token `meshnet-admin-example`, time `1798628400000`, nonce `000102030405060708090a0b0c0d0e0f`, `POST /v1/admin/rules?x=1` with the body `{}`. The code of the request begins with `d7f2ef66`, and that of the answer `200` with the body `{}` with `f9562cc9`.
+
+## Networks
+
+One server can have up to 32 networks. They know nothing of each other: the same keys, names and addresses can exist in two of them.
+
+| Request | Body | Answer |
+|---|---|---|
+| `GET /v1/admin/networks` | | `{ "networks": [ ... ], "left_out": [ ... ] }`: the status of each, the first network first, and a sentence for each file that the server cannot use |
+| `POST /v1/admin/networks` | `{ "name": "lab", "prefix": "10.78.0.0/24" }` | 201 and its status. It has the settings of `control.toml`, and is served at once |
+
+**All pages below exist for each network**, as `/v1/admin/networks/{name}/...`, for example `GET /v1/admin/networks/lab/devices`. As they stand here, without a name, they mean the first network, the one that `init` made. A network cannot be renamed, changed or deleted. If the file of one is damaged when the server starts, that network is in `left_out`.
+
 ## Pages
 
 | Request | Body | Answer |
 |---|---|---|
-| `GET /v1/admin/status` | | The network, its version, how many devices are in which state, how many rules and published networks there are, how many addresses cannot be given out yet, and `devices_ahead` |
+| `GET /v1/admin/status` | | The network, its version, how many devices are in which state, how many rules and published networks there are, how many addresses cannot be given out yet, `devices_ahead`, and `join`, the [line for devices](../device-sync/README.md#the-join-line) |
 | `GET /v1/admin/devices` | | `{ "devices": [ ... ] }`. Also `?state=pending`, `approved`, `rejected`, `removed` |
 | `POST /v1/admin/devices/{id}/approve` | `{ "fingerprint": "0bfc-..." }` | The device, now with an address |
 | `POST /v1/admin/devices/{id}/reject` | | The device. Only for one that waits |
@@ -61,9 +96,12 @@ A device:
 {
   "id": 1, "name": "laptop", "state": "approved", "address": "10.77.0.2",
   "fingerprint": "7b98-78ab-3ce2-68cc-c5d1",
-  "path_id": "8139...b394", "tunnel_key": "3p7b...K08=", "registered_at": 1798628400
+  "path_id": "8139...b394", "tunnel_key": "3p7b...K08=", "registered_at": 1798628400,
+  "seconds_since_asked": 3
 }
 ```
+
+`seconds_since_asked` says when this device last proved to the server who it is. `null`: not since the server started. An agent that follows the network asks every five seconds, other devices at least every 25. It says nothing about whether other devices can reach it.
 
 `devices_ahead` in the status is a list of device numbers, normally empty. These members have proved that they hold a newer version than the server knows: an old backup was put back, and `meshnet-control restored` was forgotten. The list starts empty whenever the server starts.
 
@@ -94,7 +132,7 @@ In a rule, `destination` is a number for a device, or an object for machines beh
 
 ## What to rely on
 
-- When an answer says that something was changed, it is on the disk, together with its audit entry. If no answer comes, simply ask again: a repeated request changes nothing and returns what there is. (A rule or a published network that is already deleted gives 404.)
+- When an answer says that something was changed, it is on the disk, together with its audit entry. If no answer comes, simply ask again: a repeated request changes nothing and returns what there is. (Two exceptions: a rule or a published network that is already deleted gives 404, and a network that exists already gives 409 `name_taken`.)
 - **Approving needs the fingerprint**, as the device itself shows it. The server compares, so nobody can approve another device by mistake or because the list changed in the meantime.
 - Approving works from every state. A device that was removed comes back with a new address and without its old rules.
 - A rule allows `source` to use `service` on `destination`. Everything else is forbidden. Both must be members; `destination` can also be [machines behind one](#machines-behind-a-gateway).
@@ -109,14 +147,14 @@ In a rule, `destination` is a number for a device, or an object for machines beh
 | Status | `error` |
 |---|---|
 | 400 | `bad_request` |
-| 401 | `not_admin` |
-| 404 | `unknown_device`, `unknown_rule`, `unknown_network`, `no_such_page` |
+| 401 | `not_admin`; for signed requests also `clock`, `repeated` |
+| 404 | `unknown_device`, `unknown_rule`, `unknown_network` (a published one), `no_such_network`, `no_such_page` |
 | 405 | `wrong_method` |
 | 408 | `too_slow`: the body did not come within 5 seconds |
-| 409 | `wrong_fingerprint`, `wrong_state`, `name_taken`, `tunnel_key_taken`, `no_address`; for networks behind a gateway `overlap`, `not_published`, `hides_server` |
+| 409 | `wrong_fingerprint`, `wrong_state`, `name_taken`, `too_many_networks`, `tunnel_key_taken`, `no_address`; for networks behind a gateway `overlap`, `not_published`, `hides_server` |
 | 413 | `bad_request`: the body is larger than 16 KiB |
 | 500 | `internal`: the server's own log says more |
 
 ## Reserved for later
 
-Several networks, several admins with different rights, and whether a published network really works.
+Several admins with different rights, deleting a network, and whether a published network really works.

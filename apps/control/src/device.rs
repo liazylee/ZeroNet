@@ -1,7 +1,10 @@
 //! What a device may ask: "let me in" and "what is new?"
 //! The contract is `contracts/device-sync/README.md`.
 
-use std::time::{Duration, SystemTime};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 
 use axum::{
     Json, Router,
@@ -16,14 +19,14 @@ use axum::{
 };
 use meshnet_control_domain::{
     Position, Proof, RegistrationAnswer,
-    request::{self, Asked},
+    request::{self, Asked, RequestError},
 };
 use serde::Deserialize;
 use tokio::time::{sleep, timeout};
 
 use crate::{
-    guard::{AHEAD, BEHIND, MOST_REQUESTS, Stale},
-    server::{Failure, Params, Shared, parse, read_body},
+    guard::{AHEAD, BEHIND, MOST_REQUESTS},
+    server::{Failure, Network, Params, Shared, parse, read_body},
 };
 
 /// The server's signature over the exact bytes of the body.
@@ -46,6 +49,8 @@ pub(crate) fn routes() -> Router<Shared> {
 /// A request whose sender is proved. A handler can only learn who asks through this, so it
 /// cannot forget to check.
 struct Signed {
+    /// The one whose key the sender signed for.
+    network: Arc<Network>,
     proof: Proof,
     /// Whether the device was registered before this request.
     is_known: bool,
@@ -67,13 +72,17 @@ impl FromRequest<Shared> for Signed {
             body: &body,
         };
         let header = header.as_ref().and_then(|header| header.to_str().ok());
-        let proof = request::verify(header.unwrap_or_default(), server.key.id(), asked)
+        let (network, proof) = find(server, header.unwrap_or_default(), asked)
             .map_err(|error| Failure::new(StatusCode::UNAUTHORIZED, "signature", error))?;
-        let is_known = server
+        let is_known = network
             .store(move |store| store.is_registered(proof.device))
             .await?;
         admit(server, &proof, is_known)?;
+        if is_known {
+            network.saw(proof.device);
+        }
         Ok(Self {
+            network,
             proof,
             is_known,
             body,
@@ -81,24 +90,26 @@ impl FromRequest<Shared> for Signed {
     }
 }
 
+/// A device does not name its network, but signs for the key in its join line.
+fn find(
+    server: &Shared,
+    header: &str,
+    asked: Asked<'_>,
+) -> Result<(Arc<Network>, Proof), RequestError> {
+    let mut result = Err(RequestError::Malformed);
+    for network in server.networks() {
+        result = request::verify(header, network.key.id(), asked).map(|proof| (network, proof));
+        if !matches!(result, Err(RequestError::BadSignature)) {
+            break;
+        }
+    }
+    result
+}
+
 fn admit(server: &Shared, proof: &Proof, is_known: bool) -> Result<(), Failure> {
+    // Read only now: while we waited for the guard, others may have made it forget.
     let mut guard = server.guard();
-    guard
-        // Read only now: while we waited for the guard, others may have made it forget.
-        .admit(proof, is_known, std::time::Instant::now())
-        .map_err(|stale| match stale {
-            Stale::Clock { use_time } => Failure::clock(use_time),
-            Stale::Repeated => Failure::new(
-                StatusCode::UNAUTHORIZED,
-                "repeated",
-                "this very request was here before. Each one needs a new nonce",
-            ),
-            Stale::TooMany => Failure::new(
-                StatusCode::TOO_MANY_REQUESTS,
-                "too_many_requests",
-                "this device asks too often. Wait a minute",
-            ),
-        })
+    Ok(guard.admit(proof, is_known, std::time::Instant::now())?)
 }
 
 async fn register(
@@ -107,12 +118,14 @@ async fn register(
 ) -> Result<Json<RegistrationAnswer>, Failure> {
     let wish = parse(&request.body)?;
     let path_id = request.proof.device;
-    let device = server
+    let network = &request.network;
+    let device = network
         .store(move |store| store.register(path_id, &wish, SystemTime::now()))
         .await?;
     if !request.is_known {
         // It was a stranger a moment ago, so this request was not remembered yet.
         admit(&server, &request.proof, true)?;
+        network.saw(path_id);
     }
     Ok(Json(RegistrationAnswer {
         device: device.id,
@@ -139,16 +152,17 @@ async fn snapshot(
         .map_err(Failure::bad_request)?;
     let Proof { device, nonce, .. } = request.proof;
     // Reads anew each time: the device may have been removed while it waited.
-    let look = || server.store(move |store| store.snapshot(device, nonce, SystemTime::now()));
+    let network = &request.network;
+    let look = || network.store(move |store| store.snapshot(device, nonce, SystemTime::now()));
     let mut snapshot = look().await?;
 
     if let Some(held) = held {
         let here = snapshot.position();
         if held.generation == here.generation && held.version > here.version {
-            return Err(server.went_back(&snapshot.device, held.version, here.version));
+            return Err(network.went_back(&snapshot.device, held.version, here.version));
         }
         if held == here {
-            let mut version = server.version.subscribe();
+            let mut version = network.version.subscribe();
             // Not "wake me at the next change": one could have come since we looked. This
             // compares first, so it returns at once if we are already behind.
             let news = version.wait_for(|version| *version != held.version);
@@ -161,7 +175,7 @@ async fn snapshot(
         snapshot = look().await?;
     }
 
-    let signed = snapshot.sign(&server.key);
+    let signed = snapshot.sign(&network.key);
     let headers = [
         (CONTENT_TYPE.as_str(), "application/json".to_owned()),
         (SIGNATURE, signed.signature.to_string()),

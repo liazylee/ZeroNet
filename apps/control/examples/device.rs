@@ -11,6 +11,7 @@
 //! The last accepted snapshot is kept in the folder, with its signature beside it.
 
 #[path = "../tests/common/client.rs"]
+#[allow(dead_code)] // the tests need more of it
 mod client;
 
 use std::{

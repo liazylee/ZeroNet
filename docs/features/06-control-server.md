@@ -567,10 +567,10 @@ We also removed or changed 123 single checks in the code, one at a time, and ran
 - **The relay still has its own list** of who may talk to whom, given on its command line. [`meshnet-admin`](10-managed-connections.md#one-server-on-the-internet) writes it from the rules.
 - **You cannot see whether a published network works.** The gateway may be off, unplugged, or not willing.
 - **To move a network to another gateway takes several requests**: withdraw, publish, and each rule again. Visitors can notice the time in between.
-- **One server serves one network**, and its addresses cannot be changed later.
+- **A network cannot be renamed or deleted** through the server, and its addresses cannot be changed later. One server can have [several networks](11-admin-page.md).
 - **You cannot see who is online**, or whether a device has applied its snapshot.
 - **After a restored backup**, device numbers and addresses given out since then are unknown to the server, and it gives them to the next devices at once. Others may know them as somebody else's until their lease ends.
-- **No web page.**
+- **One token for everything.** The [web page](11-admin-page.md) needs it too. There are no separate persons.
 
 **Unproven:** macOS (the server has only run there inside the agent's tests); a power failure (`kill -9` is not one; we only checked that the database is told to wait for the disk each time); more than 300 devices (more than 900 cannot wait at the same time); running for days; a certificate from a real authority in the server itself. With nginx in front of it, and there such a certificate, [it has worked](10-managed-connections.md). No security expert has reviewed this.
 
