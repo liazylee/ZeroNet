@@ -281,7 +281,7 @@ cargo test -p meshnet-engine --test gateway --test gateway_random
 cargo test -p meshnet-agent
 ```
 
-On Linux expect 25 passes (6 and 19), then 15 (13 and 2), then 35. On Windows we expect 36 for the last: two are only about Windows, one only about Linux.
+On Linux expect 25 passes (6 and 19), then 15 (13 and 2), then 35. On Windows it is 36 for the last: two are only about Windows, one only about Linux.
 
 ## 5. Your own gateway
 
