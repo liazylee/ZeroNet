@@ -1,6 +1,6 @@
 # 06: The control server, one place that knows who is in the network
 
-> **The server works, but nothing real uses it yet.** The [agent](05-agent.md) still reads its config file; learning to ask this server is the next step. It was tested in the Linux lab, never on the internet. On Windows its automatic tests ran too, and [one of them fails](../README.md#what-is-open).
+> **Works in the Linux lab, and on a real server** for [three devices that joined through it](10-managed-connections.md). On Windows its automatic tests ran too, and [one of them fails](../README.md#what-is-open).
 
 ## 1. What problem does this solve?
 
@@ -92,7 +92,7 @@ The laptop does not hear that there are 255 more addresses. It has no use for th
 
 **If you withdraw the network, its rules go too.** They could also wait until the network comes back. But perhaps somebody else publishes the same addresses next year, in another building. Then old rights would open a stranger's machine. The server's answer and its log show you every rule that went, so you can add them again. If you remove the gateway itself, look into the log: it has these rules too. (All other rules of a removed device are only counted there.)
 
-**The server alone must not decide this.** Whoever got hold of it could turn your laptop into a door to your home. So the contract says that somebody must allow it on the gateway itself as well. Keeping to that is the device's job, and the agent will learn it in the next step.
+**The server alone must not decide this.** Whoever got hold of it could turn your laptop into a door to your home. So the contract says that somebody must allow it on the gateway itself as well. Keeping to that is the device's job. The agent cannot ask yet, so [it leaves such networks out](10-managed-connections.md).
 
 ### Taking a device out
 
@@ -102,7 +102,7 @@ The laptop is stolen. You remove it.
 2. All waiting devices are woken. The laptop gets `removed`. The desk gets a snapshot without the laptop, and from then on refuses its packets. **The lock is on the desk's door, not on the laptop.**
 3. Its address **rests** for a day, and then may be used again.
 
-And a device that cannot reach the server at that moment? It does not know, and would still let the laptop in. For this, each snapshot has a **lease**: 24 hours, if you do not change it. Without news from the server for that long, a device must stop. Time in which it sleeps counts too. (Keeping to that is the device's job. The agent will learn it in the next step.) This is a compromise, and you decide:
+And a device that cannot reach the server at that moment? It does not know, and would still let the laptop in. For this, each snapshot has a **lease**: 24 hours, if you do not change it. Without news from the server for that long, a device must stop. Time in which it sleeps counts too. (Keeping to that is the device's job, and [the agent does](10-managed-connections.md#when-the-server-does-not-answer).) This is a compromise, and you decide:
 
 | Lease | If the server fails | A removed device can still reach others that lost the server |
 |---|---|---|
@@ -563,8 +563,8 @@ We also removed or changed 123 single checks in the code, one at a time, and ran
 
 **Does not work yet:**
 
-- **The agent does not use the server.** Only the example program does. Whether the lease is kept is up to the device, so nothing enforces it yet.
-- **The relay still has its own list** of who may talk to whom, given on its command line.
+- **Whether the lease is kept is up to the device.** Our agent keeps to it; the server cannot check.
+- **The relay still has its own list** of who may talk to whom, given on its command line. [`meshnet-admin`](10-managed-connections.md#one-server-on-the-internet) writes it from the rules.
 - **You cannot see whether a published network works.** The gateway may be off, unplugged, or not willing.
 - **To move a network to another gateway takes several requests**: withdraw, publish, and each rule again. Visitors can notice the time in between.
 - **One server serves one network**, and its addresses cannot be changed later.
@@ -572,7 +572,7 @@ We also removed or changed 123 single checks in the code, one at a time, and ran
 - **After a restored backup**, device numbers and addresses given out since then are unknown to the server, and it gives them to the next devices at once. Others may know them as somebody else's until their lease ends.
 - **No web page.**
 
-**Unproven:** macOS (the server has never run there); a power failure (`kill -9` is not one; we only checked that the database is told to wait for the disk each time); more than 300 devices (more than 900 cannot wait at the same time); running for days; a proxy in front of the server; a certificate from a real authority. No security expert has reviewed this.
+**Unproven:** macOS (the server has only run there inside the agent's tests); a power failure (`kill -9` is not one; we only checked that the database is told to wait for the disk each time); more than 300 devices (more than 900 cannot wait at the same time); running for days; a certificate from a real authority in the server itself. With nginx in front of it, and there such a certificate, [it has worked](10-managed-connections.md). No security expert has reviewed this.
 
 ## 6. Where is the code?
 

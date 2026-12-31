@@ -1,6 +1,6 @@
 # 08: TLS for the relay
 
-> **Works on Linux and Windows in tests, and between simulated networks in the Linux lab.** It has not run on the real internet. It hides what the relay connection says, **not that two devices know each other**: see [what it does not hide](#what-tls-does-not-hide).
+> **Works on Linux and Windows in tests, and between simulated networks in the Linux lab.** Since the end of 2026 [three devices](10-managed-connections.md) have used it on a real server. It hides what the relay connection says, **not that two devices know each other**: see [what it does not hide](#what-tls-does-not-hide).
 
 ## 1. What problem does this solve?
 
@@ -279,13 +279,13 @@ To see that the tests notice something, we removed these checks from the code on
 
 - **On Windows the key file is not protected.** It gets the permissions of its folder.
 - **The relay does not warn** if others can read an existing `tls.key`.
-- **Changing a certificate needs a restart of every agent, twice.** The [control server](06-control-server.md) can already tell devices about new fingerprints, but the agent does not ask it yet.
+- **Changing a certificate needs a restart of every agent that uses a config file, twice.** Devices that [follow a control server](10-managed-connections.md) hear of new fingerprints by themselves. That has not been tried.
 - **Someone who breaks the relay connection again and again** can still cause other lines in the agent's log: `path is` and `no path`, for each peer. Only the lines about the relay are limited.
 - **Strangers can still fill the relay's 1,000 places** for 5 seconds at a time, and now each of them also costs it a little computing. There is no limit per address.
 - **A recording made today could be read by a future quantum computer.** That is true of the tunnel inside as well.
 - **The login is not tied to the TLS connection.** With a correct fingerprint nothing can stand in between, so this adds little. [Decision 0008](../../records/decisions/0008-relay-tls.md) explains it.
 
-**Unproven:** the real internet; a certificate from a real authority on our relay; proxies in companies that open TLS (a fingerprint should refuse them); many devices connecting at the same moment. No security expert has reviewed this.
+**Unproven:** a certificate from a real authority on our relay; proxies in companies that open TLS (a fingerprint should refuse them); many devices connecting at the same moment. No security expert has reviewed this.
 
 ## 6. Where is the code?
 

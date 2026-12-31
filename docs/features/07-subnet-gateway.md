@@ -383,7 +383,7 @@ warning: 192.168.10.0/24 would not be published: this computer is not in that ne
 - **One gateway per network**, and no way to reach two sites with the same addresses.
 - **Changes are noticed at the next look, up to 5 seconds later.** Only a network with *exactly* the same block wins at once.
 - **One gap in cleaning up.** If another program overwrites our note on a card, and the agent is killed within the next five seconds, nobody knows any more how that card was. It then goes on forwarding until the next reboot.
-- **The agent still reads its config file**, so `publishes` must be written on every device by hand. The [control server](06-control-server.md#a-camera-that-cannot-run-meshnet) can hold and hand out the same since the end of 2026, but the agent does not ask it yet.
+- **It works only with config files**, so `publishes` must be written on every device by hand. The [control server](06-control-server.md#a-camera-that-cannot-run-meshnet) can hold and hand out the same since the end of 2026, but an agent that [joins through it](10-managed-connections.md) leaves these networks out.
 
 **Unproven:** a real site with real machines; the route on Windows; Wi-Fi as the gateway's card; many visitors at once; kernels other than 5.15 and 7.0, which the lab has had. One measurement in the lab, with a release build, gave about 800 Mbit/s to the camera and 700 back. That is one fast computer talking to itself, not a promise.
 

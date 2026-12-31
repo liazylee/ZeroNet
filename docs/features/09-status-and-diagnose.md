@@ -360,7 +360,8 @@ Expect 81 passes on Linux. On Windows it is 74. Two are only about what Windows 
 - **A real agent on Windows.** We have no administrator session. So we could not try the real, protected pipe name, whether a normal user may read from an agent that an administrator started (Microsoft's documentation says yes), and the clash check beside a real card. We did see that a normal user cannot create the protected name: "Access is denied".
 - **Antivirus programs** may not like the pipe.
 - **Suggested commands on Windows.** The quotes follow the rules of its two shells, but nobody has typed such a command there.
-- **macOS.** The agent does not run there. `meshnet` should start and say so, and its tests should pass as on Linux. We only know that the compiler accepts it.
+- **macOS.** The agent runs there since the end of 2026, but nobody has asked it with `meshnet`. If it is not running, `meshnet` still advises that it cannot run on this system, which is no longer true.
+- **An agent that [joined through a control server](10-managed-connections.md).** It answers too, except with `--probe`, while it waits for approval, and after its lease has ended. No test covers it.
 - **Several hundred devices.** The document then becomes larger than the system's buffers. Tested only with one made-up large document.
 - **Computers with very many routes.** Reading them took less than a millisecond here.
 

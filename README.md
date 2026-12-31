@@ -4,7 +4,7 @@ A self-hosted mesh VPN, written in Rust and built from the ground up to learn ho
 
 MeshNet aims to let remote computers reach each other as if they shared one private network. Devices connect directly when they can and fall back to a relay you run yourself when they cannot. Every packet is encrypted and checked against explicit access rules.
 
-> **Status: work in progress.** There is a first program you can run, the [agent](docs/features/05-agent.md). It works between simulated routers in a Linux lab; it has not been tried on the real internet, and its network card has never been created on Windows. The code has not had a security audit. Do not use it to protect anything real.
+> **Status: work in progress.** On 2026-12-31 a Windows, a macOS and a Linux device [joined one network](docs/features/10-managed-connections.md) through a server on the internet and reached each other, directly and over the relay. Linux and macOS did so with a real network card, Windows so far only with the agent's own test pings. The installers have not been run yet. The code has not had a security audit. Do not use it to protect anything real.
 
 ## What is built
 
@@ -14,13 +14,14 @@ MeshNet aims to let remote computers reach each other as if they shared one priv
 | [Finding a path](docs/features/02-finding-a-path.md) | STUN, UDP hole punching, and automatic fallback to a relay | Library and relay server; live demo on Linux with simulated routers |
 | [Addresses and access rules](docs/features/03-addresses-and-access.md) | Virtual address assignment, route conflict detection, default-deny firewall | Library |
 | [Engine](docs/features/04-engine.md) | Joins identity, access rules and tunnel, so no packet skips a check | Library, tested in memory |
-| [Agent](docs/features/05-agent.md) | The program that runs on each device: virtual network card, engine and path finder together | Works in the Linux lab; on Windows only its in-memory tests have run |
-| [Control server](docs/features/06-control-server.md) | One place that knows who is in the network: approval, addresses, rules, signed snapshots, audit log | Works on Linux; on Windows only its automatic tests have run, and one of them fails. The agent does not use it yet |
+| [Agent](docs/features/05-agent.md) | The program that runs on each device: virtual network card, engine and path finder together | Works in the Linux lab, and on Linux and macOS with a real network card. On Windows no card has been created yet |
+| [Control server](docs/features/06-control-server.md) | One place that knows who is in the network: approval, addresses, rules, signed snapshots, audit log | Works on Linux, also on a real server behind nginx; on Windows only its automatic tests have run, and one of them fails |
 | [TLS for the relay](docs/features/08-relay-tls.md) | Protects the connection to the relay; devices recognise their relay by its certificate's fingerprint | Works in tests on Windows and Linux, and in the Linux lab |
 | [Subnet gateway](docs/features/07-subnet-gateway.md) | Reaches one service on a machine that cannot run MeshNet, through a Linux computer beside it | Works in the Linux lab; on Windows only in-memory tests have run |
 | [Status and diagnosis](docs/features/09-status-and-diagnose.md) | `meshnet status`, `peers` and `diagnose` ask the running agent; it warns when another network uses the same addresses | Works in the Linux lab; on Windows tried only with test pipes |
+| [Joining a managed network](docs/features/10-managed-connections.md) | One command joins a device; the admin approves it and decides what it may reach, also while it runs | Tried with three real devices through a public domain. Not yet: a real network card on Windows, and the installers |
 
-Planned: an agent that asks the control server instead of reading a file, a web admin interface, and installers. macOS is a target platform, but nothing has been run on it yet.
+Next: network cards on all three systems at once, and the first run of the installers. Planned: networks behind gateways for managed devices, and a web admin interface.
 
 ## How it fits together
 
@@ -60,13 +61,15 @@ See the engine allow and refuse packets between three simulated devices:
 cargo run -p meshnet-engine --example decisions
 ```
 
+Let two devices join a network on your own computer, with an admin who approves them: [four terminals, no special rights](docs/features/10-managed-connections.md#two-devices-on-one-computer). For real computers there is an [operator's guide](ops/runbooks/three-nodes.md), in Chinese.
+
 Follow a laptop reaching one machine on a factory network:
 
 ```sh
 cargo run -p meshnet-policy --example site_access
 ```
 
-These examples run in memory and change nothing on your system. The live demos, including three complete devices behind simulated routers, need Linux and Docker: `tests/network-lab/run.sh` runs them all. Each [feature page](docs/features/) gives the commands and expected output.
+None of these changes a setting of your system. The live demos, including three complete devices behind simulated routers, need Linux and Docker: `tests/network-lab/run.sh` runs them all. Each [feature page](docs/features/) gives the commands and expected output.
 
 ## Project layout
 
@@ -88,9 +91,13 @@ These examples run in memory and change nothing on your system. The live demos, 
 | `apps/control` | Control server |
 | `contracts/` | The control server's interfaces and the agent's status, for other programs |
 | `db/migrations/` | The form of the control server's database, and the rules that always hold |
+| `deploy/single-vps/` | Control server and relay as services on one computer, behind nginx |
+| `ops/` | The admin's command, and the operator's guide |
+| `packaging/` | Installers for the agent |
 | `tests/network-lab/` | Runs the live demos in containers, without root |
 | `docs/` | Feature guides and the original design |
 | `records/decisions/` | Options compared before building, and why one was chosen |
+| `records/acceptance/` | What was measured on real devices |
 
 Directories holding only a `.gitkeep` are reserved for planned work.
 

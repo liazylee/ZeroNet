@@ -1,14 +1,59 @@
-# 0012. Managed device connections
+# 0012: An agent that follows the control server
 
-Accepted 2026-12-31 for the three-device trial.
+**Status:** accepted, 2026-12-31. The answer to "what if the server does not answer" was revised on the same day, [see below](#what-was-revised). **Feature:** `apps/agent`, `deploy/single-vps`
 
-The first managed mode covers IPv4 device pairs. The file-based mode remains available. The [server contract](../../contracts/device-sync/README.md) and [gateway decision](0011-gateways-in-the-control-server.md) still apply.
+## Question
+The control server hands out signed snapshots ([0006](0006-control-server.md)), and the agent only reads files. How does it ask, when does it stop, and what does it do with a new version? The [contract](../../contracts/device-sync/README.md) binds it.
 
-* **Register again on each invocation.** A signed snapshot identifies the path key. Registration also rejects a replaced tunnel key. The agent computes the fingerprint locally and requires TLS before sending a request. One clock correction per request uses a fresh nonce. Only a signed answer to this request can start or renew a session.
-* **Ask for a full snapshot every five seconds.** For three devices this fits the request budget and avoids a second renewal timer during long polls. The client remembers the generation and version in memory. A refusal, invalid reply or timeout ends the session early. Each request has a 30 second deadline including any retry. Registration and error bodies have a 16 KiB limit, snapshots 4 MiB. No cached configuration can restore access after restart.
-* **Gate packet handling on elapsed time.** Measure from before the request with Linux boot time, Darwin's monotonic clock or Windows system ticks. Check again on receiving a packet and on engine ticks. An outstanding request cannot keep an expired engine running. Sleep and wake on hardware still need testing.
-* **Replace the engine on a new position, retain the card.** The file watcher keeps old rules after a failed reload. A managed agent could thereby keep withdrawn access. Rebuilding costs a new handshake, even for an unrelated version change. A different virtual address or network requires restarting. The same position only renews the lease.
-* **Accept private virtual networks only.** Reuse the config parser and engine checks. Give no remote party control over key filenames, listening addresses or local forwarding. Omit published networks and all subnet rules. Local consent and safe route replacement are future work. The probe option substitutes an ICMP endpoint for the card so the same encrypted path works without system privileges.
-* **Bound UDP work.** On macOS two runs stopped returning pings after about ten seconds. Instrumentation showed even STUN sends waiting over 100 ms repeatedly. Direct nonblocking sends on the same socket let the driver continue servicing the relay and commands. An unavailable socket loses one datagram.
+## Compared
 
-Rollback by stopping managed sessions and using an independently reviewed file configuration. Stop the test relay and server when finished. No database or protocol migration is needed. A removed card no longer intercepts traffic, so stop applications first.
+| When a question fails | For | Against |
+|---|---|---|
+| **Go on until the lease ends, and stop at once only after a refusal** (HTTP 403, 409) | What the lease is for: an outage takes nothing away, a removal does | A removed device that is kept from the server goes on until its lease ends. The others refuse it earlier |
+| Stop after any refusal, invalid answer or timeout | Simplest, and the fastest to forget a right | Each restart of the server ends every agent. The network is never more reliable than one computer |
+
+| When the lease has ended | For | Against |
+|---|---|---|
+| **Stop the engine, keep the card, go on asking** | Nothing passes, and nothing leaks. It recovers by itself | A card that leads nowhere |
+| End the program | Simple | The route goes with the card, and programs send packets for the virtual network out by the ordinary way, unencrypted |
+
+| How to hear of changes | For | Against |
+|---|---|---|
+| **A full snapshot every five seconds** | Each answer renews the lease, so there is one timer. 12 questions a minute, and the server allows 256 | Up to five seconds late; one TLS handshake each time |
+| A question that stays open (`after`), as the contract recommends | Half a second late, fewer handshakes | "Nothing new" does not renew the lease, so a second timer and a second question are needed |
+
+| Using a new version | For | Against |
+|---|---|---|
+| **A new engine, on the same card** | Never a mixture of old and new. If it cannot be built, the old rights are gone too | New sessions for everybody, also after a change that concerns others; open conversations are forgotten |
+| Change the engine in use, as the file watcher does | No interruption | The watcher keeps the old rules if the new ones are no good. Here that would keep a right that was taken away |
+
+## Decision
+The options in bold.
+
+- **`connect` is the only command somebody needs.** It makes keys if there are none, prints the fingerprint, waits for the approval, waits for a server that cannot be reached, and then runs. `join` remains, to look without applying anything.
+- **A device registers at each start.** A snapshot names only the path key. Registration also notices a tunnel key that was replaced.
+- **Only a signed answer to this very question counts**, and none older than the last. The agent corrects its idea of the time once for each question, never the computer's clock. No question may take longer than 30 seconds, no snapshot be larger than 4 MiB, no other answer larger than 16 KiB.
+- **The lease is counted from before the question**, with a clock that runs while the computer sleeps: `CLOCK_BOOTTIME` on Linux, `CLOCK_MONOTONIC` on macOS, `GetTickCount64` on Windows. The loop looks at it before each packet, so a question that hangs cannot keep an engine alive.
+- **Nothing is stored.** After a start the server must answer first.
+- **Private IPv4 networks only, and TLS everywhere**: a join line with `http://` or a relay without TLS is refused. The snapshot goes through the config parser, and the server cannot choose key files, listening addresses or forwarding.
+- **Networks behind gateways are left out**, with their rules, until a person can allow them [on the device itself](0011-gateways-in-the-control-server.md).
+- **`--probe` replaces the card by one that pings**, so that the same way through rules, encryption and relay can be tried without administrator rights.
+- **UDP is sent without waiting.** On macOS two runs went silent after about ten seconds, because single sends took over 100 ms and held up the relay. A full socket now loses one packet instead.
+
+**The server on one computer.** The control server listens on `127.0.0.1` behind nginx, which passes on exactly the two device pages. Devices check a public certificate (`public-ca`), because a proxy such as Cloudflare shows its own and changes it at will. Relay and STUN are reached directly: such a proxy carries only HTTP. The relay still takes its pairs from the command line, so `meshnet-admin` writes them after each change and restarts it if they differ.
+
+## What was revised
+The first version ended the session after any refusal, invalid answer or timeout. We had thought of the safe side only. It contradicted the contract, which gives the device its rights *for the length of the lease*, and the reason why there is one: with five seconds between questions, an outage of a few seconds would have ended every agent, and with it every connection. In the [trial](../acceptance/managed-trio.md) the server was now stopped for 14 seconds. All three agents went on, and none of 52 pings from the Linux device was lost.
+
+Two copies of the program with the change reversed fail the tests: without the look at the lease, `after_the_lease_it_waits_and_goes_on_with_a_new_one`; without the end after a refusal, both tests that remove a device.
+
+## What this does not solve
+- **A refusal is not signed.** Whoever answers in the server's place, such as the proxy, can end an agent with a 403. It gains no access by that.
+- **After a refusal, an error or Ctrl-C the card is gone**, and packets for the virtual network leave by the ordinary way.
+- A new session after every change will be felt in a large network, and by downloads in progress.
+- That clocks go on during sleep was not tried on real hardware.
+
+To go back, stop `connect` and use `meshnet-agent run` with a config file. Neither the protocol nor the database has changed.
+
+## Revisit if
+Changes become frequent, or more than a few dozen devices ask: then ask with `after`, and change the engine in place where a version only adds. Or a refusal gets a signature: then an unsigned 403 can count as an outage.
