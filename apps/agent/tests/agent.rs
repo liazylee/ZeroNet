@@ -17,7 +17,7 @@ use std::{
 
 use common::{Device, Rule};
 use meshnet_agent::{
-    agent::{Failure, Parts, run_while},
+    agent::{Failure, IfRefused, Parts, run_while},
     card::Card,
     config_file::{Reload, watch},
     lans::Found,
@@ -61,6 +61,7 @@ impl Card for FakeCard {
 struct Ready {
     device: Device,
     endpoint: Endpoint,
+    if_refused: IfRefused,
 }
 
 impl Ready {
@@ -78,7 +79,11 @@ impl Ready {
             exclude: Vec::new(),
         });
         let endpoint = endpoint.await.unwrap();
-        Self { device, endpoint }
+        Self {
+            device,
+            endpoint,
+            if_refused: IfRefused::KeepOld,
+        }
     }
 
     fn known(&self) -> Known {
@@ -100,7 +105,11 @@ impl Ready {
         room: usize,
         valid: impl Fn() -> bool + Send + Sync + 'static,
     ) -> Running {
-        let Self { device, endpoint } = self;
+        let Self {
+            device,
+            endpoint,
+            if_refused,
+        } = self;
         let (engine, first_peers) = Engine::new(
             config.parse().unwrap(),
             device.tunnel.clone(),
@@ -133,6 +142,7 @@ impl Ready {
             first_peers,
             endpoint,
             reloads: reload_queue,
+            if_refused,
             config_changed: Box::new(move |config| drop(tell.send(config.clone()))),
             status: publisher,
         };

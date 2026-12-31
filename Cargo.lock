@@ -1095,6 +1095,7 @@ dependencies = [
  "meshnet-tls",
  "route_manager",
  "rustix",
+ "serde",
  "serde_json",
  "tokio",
  "toml",

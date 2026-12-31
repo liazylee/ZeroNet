@@ -1,14 +1,16 @@
 //! Signing in, previewing a grant, and keeping a managed connection current.
 
-mod managed;
+pub(crate) mod managed;
 
 use std::{
+    cell::{Cell, RefCell},
     ffi::OsStr,
     fmt,
+    future::pending,
     io::{self, Write},
     path::Path,
     process::ExitCode,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use http_body_util::{BodyExt, Full};
@@ -22,21 +24,18 @@ use hyper_util::rt::TokioIo;
 use meshnet_agent::keygen::{self, PATH_KEY_FILE, TUNNEL_KEY_FILE};
 use meshnet_control_domain::{
     ClientTls, DeviceId, DeviceName, DeviceState, ErrorAnswer, Fingerprint, Identity, Join, Nonce,
-    Position, Registration, RegistrationAnswer, SignedSnapshot, Snapshot, SnapshotError,
+    Position, Registration, RegistrationAnswer, SignedSnapshot, Snapshot, SnapshotError, SpaceKey,
     request::{self, Asked},
     snapshot::snapshot_target,
 };
 use meshnet_engine::Keys;
-use meshnet_telemetry::printable;
+use meshnet_telemetry::{Lines, printable};
 use meshnet_tls::Connector;
-use tokio::{
-    net::TcpStream,
-    runtime,
-    task::JoinSet,
-    time::{sleep, timeout},
-};
+use tokio::{net::TcpStream, runtime, task::JoinSet, time::timeout};
 
-type Error = Box<dyn std::error::Error + Send + Sync>;
+use managed::{CardKind, Membership, News, Owner, StatusPlace};
+
+pub(crate) type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// The server says no: this device is no member, or its keys do not fit together. Every other
 /// failed question can have passing causes, and then the lease decides how long the last
@@ -65,14 +64,11 @@ pub(super) enum Mode {
 
 pub(super) fn join(
     folder: &Path,
-    line: &OsStr,
+    key: &OsStr,
     name: &OsStr,
     mode: Mode,
 ) -> Result<ExitCode, Error> {
-    let server: Join = line.to_str().ok_or("invalid join line")?.parse()?;
-    if server.tls == ClientTls::None {
-        return Err("join requires an https:// line from the control server".into());
-    }
+    let key = usable_key(key.to_str().ok_or("invalid space key")?)?;
     let name: DeviceName = name.to_str().ok_or("invalid device name")?.parse()?;
     let files = [folder.join(TUNNEL_KEY_FILE), folder.join(PATH_KEY_FILE)];
     let [tunnel, path] = files.clone();
@@ -83,14 +79,10 @@ pub(super) fn join(
     }
     let keys = Keys::from_files(tunnel, path)?;
     super::warn_exposed(keygen::exposed(files));
-    let wish = Registration {
-        name,
-        tunnel_key: keys.tunnel.public_key(),
-        admission: None,
-    };
+    let wish = introduction(&key, name, &keys);
     let fingerprint = Fingerprint::of(keys.path.id(), wish.tunnel_key);
     let client = Client {
-        server,
+        server: key.join,
         path: keys.path,
     };
     let runtime = runtime::Builder::new_multi_thread()
@@ -98,41 +90,160 @@ pub(super) fn join(
         .enable_all()
         .build()?;
     let result = runtime.block_on(async {
-        let mut said = String::new();
-        let (device, first) = loop {
-            let news = match client.sign_in(&wish).await {
-                Ok((device, Some(first))) => break (device, first),
-                Ok((device, None)) if mode == Mode::Preview => {
-                    writeln!(
-                        io::stdout().lock(),
-                        "device fingerprint: {fingerprint}\n{device} is pending. Compare the fingerprint with the admin and repeat after approval."
-                    )?;
-                    return Ok(ExitCode::from(3));
-                }
-                Ok((device, None)) => format!(
-                    "device fingerprint: {fingerprint}\n{device} is pending. Compare the fingerprint with the admin. Waiting for approval"
-                ),
-                Err(error) if mode == Mode::Preview || error.is::<Refused>() => return Err(error),
-                // After a start of the computer, the network may take a while.
-                Err(error) => format!("cannot sign in yet, trying again: {}", printable(&error.to_string())),
-            };
-            if news != said {
-                writeln!(io::stdout().lock(), "{news}")?;
-                said = news;
-            }
-            sleep(managed::ASK_EVERY).await;
-        };
-        writeln!(io::stdout().lock(), "device fingerprint: {fingerprint}\n{device} is approved")?;
         if mode == Mode::Preview {
-            writeln!(io::stdout().lock(), "{}", preview(&first.snapshot))?;
-        } else {
-            managed::connect(&client, keys.tunnel, first, mode).await?;
+            return look(&client, &wish, fingerprint).await;
         }
-        Ok(ExitCode::SUCCESS)
+        let started = Instant::now();
+        let log = Lines::new(io::stdout());
+        let say = {
+            let log = log.clone();
+            move |line: String| log.say(super::log_line(started.elapsed(), &line))
+        };
+        let (card, status) = match mode {
+            Mode::Card => (CardKind::System, StatusPlace::WhileConnected),
+            // A probe is no agent that others can use.
+            _ => {
+                say("probe mode, no system network card".into());
+                (CardKind::Probe, StatusPlace::Nowhere)
+            }
+        };
+        let stop = super::stop_signal()?;
+        let owner = Foreground {
+            wish,
+            fingerprint,
+            log: log.clone(),
+            say: &say,
+            said: RefCell::default(),
+        };
+        let membership = Membership {
+            client,
+            tunnel: keys.tunnel,
+            owner: &owner,
+            card,
+            status,
+            started,
+            say: say.clone(),
+            held: Cell::new(None),
+        };
+        let result = membership.keep(None, stop).await;
+        log.flush();
+        result.map(|()| ExitCode::SUCCESS)
     });
     // A name lookup may continue long after we have given up.
     runtime.shutdown_background();
     result
+}
+
+/// A space key, or a join line. Without TLS, whoever is on the way could read and change
+/// everything.
+pub(crate) fn usable_key(text: &str) -> Result<SpaceKey, Error> {
+    let key: SpaceKey = text.parse()?;
+    if key.join.tls == ClientTls::None {
+        return Err("this space has no TLS, so its key does not start with https://".into());
+    }
+    Ok(key)
+}
+
+/// With what the secret in the key is worth for exactly this device, never the secret itself.
+pub(crate) fn introduction(key: &SpaceKey, name: DeviceName, keys: &Keys) -> Registration {
+    let tunnel_key = keys.tunnel.public_key();
+    let admission = key
+        .secret
+        .map(|secret| secret.admission(key.join.server, keys.path.id(), tunnel_key));
+    Registration {
+        name,
+        tunnel_key,
+        admission,
+    }
+}
+
+/// Asks once, and shows what the server would let this device do.
+async fn look(
+    client: &Client,
+    wish: &Registration,
+    fingerprint: Fingerprint,
+) -> Result<ExitCode, Error> {
+    let (device, grant) = client.sign_in(wish, None).await?;
+    let mut out = io::stdout().lock();
+    writeln!(out, "device fingerprint: {fingerprint}")?;
+    let Some(grant) = grant else {
+        writeln!(
+            out,
+            "{device} is pending. Compare the fingerprint with the admin and repeat after approval."
+        )?;
+        return Ok(ExitCode::from(3));
+    };
+    writeln!(out, "{device} is approved")?;
+    writeln!(out, "{}", preview(&grant.snapshot))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `connect` in a terminal. It ends when somebody has to do something about a problem here, or
+/// the admin does not want this device.
+struct Foreground<'a, S> {
+    wish: Registration,
+    fingerprint: Fingerprint,
+    log: Lines,
+    say: &'a S,
+    /// So that the same trouble is not told again every five seconds.
+    said: RefCell<String>,
+}
+
+impl<S: Fn(String)> Foreground<'_, S> {
+    fn tell(&self, news: String, say: impl Fn(String)) {
+        if *self.said.borrow() != news {
+            say(news.clone());
+            self.said.replace(news);
+        }
+    }
+}
+
+impl<S: Fn(String)> Owner for Foreground<'_, S> {
+    fn hears(&self, news: News) -> Result<(), Error> {
+        let fingerprint = self.fingerprint;
+        let plainly = |line: String| {
+            let lines: Vec<_> = line.split('\n').map(printable).collect();
+            self.log.say(lines.join("\n"));
+        };
+        match news {
+            News::Pending(device) => self.tell(
+                format!(
+                    "device fingerprint: {fingerprint}\n{device} is pending. Compare the fingerprint with the admin. Waiting for approval"
+                ),
+                plainly,
+            ),
+            // After a start of the computer, the network may take a while.
+            News::Unreachable(error) => {
+                self.tell(format!("cannot sign in yet, trying again: {error}"), plainly);
+            }
+            News::Approved(device) => self.tell(
+                format!("device fingerprint: {fingerprint}\n{device} is approved"),
+                plainly,
+            ),
+            News::Connected(_) => self.said.borrow_mut().clear(),
+            News::Changed(_) => {}
+            News::LeaseEnded => self.tell(
+                "the lease ended. Nothing passes until the control server answers".into(),
+                self.say,
+            ),
+            News::Unusable(error) => self.tell(
+                format!(
+                    "this device cannot use what the control server says, so nothing passes: {error}"
+                ),
+                self.say,
+            ),
+            News::Refused(error) | News::InTheWay(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    fn wish(&self) -> Registration {
+        self.wish.clone()
+    }
+
+    async fn hurry(&self) {
+        pending().await
+    }
 }
 
 fn preview(snapshot: &Snapshot) -> String {
@@ -163,26 +274,32 @@ fn refuses(status: StatusCode, word: &str) -> bool {
     }
 }
 
-struct Grant {
+/// What a member may do, and until when.
+pub(crate) struct Grant {
     snapshot: Snapshot,
     expires: Duration,
 }
 
-struct Client {
-    server: Join,
-    path: Identity,
+/// A device that asks one control server about one network.
+pub(crate) struct Client {
+    pub(crate) server: Join,
+    pub(crate) path: Identity,
 }
 
 impl Client {
     /// The device's number, and what it may do if it is a member already.
-    async fn sign_in(&self, wish: &Registration) -> Result<(DeviceId, Option<Grant>), Error> {
+    async fn sign_in(
+        &self,
+        wish: &Registration,
+        held: Option<Position>,
+    ) -> Result<(DeviceId, Option<Grant>), Error> {
         let RegistrationAnswer { device, state } =
             timeout(PATIENCE, self.register(wish))
                 .await
                 .map_err(|_| "the control server took too long")??;
         match state {
             DeviceState::Pending => Ok((device, None)),
-            DeviceState::Approved => Ok((device, Some(self.snapshot(device, None).await?))),
+            DeviceState::Approved => Ok((device, Some(self.snapshot(device, held).await?))),
             DeviceState::Rejected | DeviceState::Removed => {
                 Err(Refused(format!("{device} is {state}")).into())
             }
@@ -294,7 +411,10 @@ impl Client {
                         && word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
                 })
                 .unwrap_or("unexpected_response");
-            let message = format!("{} returned HTTP {status} ({word})", asked.target);
+            let mut message = format!("{} returned HTTP {status} ({word})", asked.target);
+            if status == StatusCode::UNAUTHORIZED && word == "signature" {
+                message += ". The server does not know this space: it no longer exists there, or the key is wrong";
+            }
             return Err(if refuses(status, word) {
                 Refused(message).into()
             } else {

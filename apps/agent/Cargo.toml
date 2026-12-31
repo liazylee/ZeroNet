@@ -16,12 +16,13 @@ meshnet-ipam = { version = "0.2.0", path = "../../crates/ipam" }
 meshnet-telemetry = { version = "0.2.0", path = "../../crates/telemetry" }
 meshnet-tls = { path = "../../crates/tls" }
 route_manager = "0.2.19"
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = "1.2.3"
 tokio = { version = "1.55.1", features = ["macros", "rt-multi-thread", "sync", "time", "signal", "net", "fs"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", features = ["time"] }
+rustix = { version = "1.1", features = ["system", "time"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
