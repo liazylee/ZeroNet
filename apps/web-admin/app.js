@@ -710,6 +710,7 @@ function addDevice({ join, admission }, key, problem, found) {
     found[system]
       ? h("a", { className: "button", href: found[system], download: "" }, say("download_for", text))
       : null;
+  const nothing = !found.windows && !found.macos;
   const install = found.linux
     ? `curl -fO ${location.origin}${found.linux} && tar xzf ${FILES.linux} && sudo ./meshnet/install.sh ${key}`
     : `sudo ./meshnet/install.sh ${key}`;
@@ -727,8 +728,10 @@ function addDevice({ join, admission }, key, problem, found) {
         {},
         say("step_get"),
         h("div", { className: "buttons" }, link("windows", "Windows"), link("macos", "macOS")),
-        found.windows || found.macos ? null : h("p", { className: "help" }, say("no_downloads")),
-        h("p", { className: "help" }, say("unsigned_macos"), h("br"), say("unsigned_windows")),
+        nothing ? h("p", { className: "help" }, say("no_downloads")) : null,
+        ["macos", "windows"].map((system) =>
+          found[system] || nothing ? h("p", { className: "help" }, say(`unsigned_${system}`)) : null,
+        ),
       ),
       h("li", {}, say("step_paste")),
       admission === "approval" ? h("li", {}, say("step_approve")) : null,

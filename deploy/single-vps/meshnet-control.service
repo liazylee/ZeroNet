@@ -9,9 +9,11 @@ Group=meshnet
 UMask=0077
 StateDirectory=meshnet
 StateDirectoryMode=0700
-# The server writes here which devices may use the relay, and the relay reads it. It stays
-# when the server stops, or a relay that is started in the meantime would forward for nobody.
-RuntimeDirectory=meshnet-pairs
+# In the first one the server writes which devices may use the relay, and the relay reads it. In
+# the second one nginx finds the admin's page. Both stay when the server stops. Otherwise a relay
+# that is started in the meantime would forward for nobody. Everybody can look into them, and only
+# this account can put something there.
+RuntimeDirectory=meshnet-pairs meshnet-admin
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
 ExecStart=/opt/meshnet/meshnet-control run /var/lib/meshnet/control
