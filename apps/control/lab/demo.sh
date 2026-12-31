@@ -10,17 +10,19 @@
 #        demo.sh stress   a device written in Python from the contract alone; a full disk; and
 #                         everybody at once (less than a minute; needs python3-cryptography)
 #
-# Run as root in the lab. Everything happens on the loopback card of a network namespace
-# of its own. Everything it creates starts with "ct6" and is removed at the end, also
-# after Ctrl-C.
+# Run as root in the lab (tests/network-lab/run.sh control). Everything happens on the
+# loopback card of a network namespace of its own. Everything it creates starts with "ct6" and
+# is removed at the end, also after Ctrl-C.
 set -euo pipefail
 
 mode=${1:-story}
 case "$mode" in story | stress) ;; *) echo "usage: demo.sh [stress]"; exit 2 ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
+[ "$(id -u)" = 0 ] || { echo "this needs root. Without it: tests/network-lab/run.sh control"; exit 1; }
 export PATH="$PATH:/root/.cargo/bin"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/target-control}"
+command -v cargo >/dev/null || { echo "root has no Rust. Use tests/network-lab/run.sh control instead"; exit 1; }
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/meshnet-target}"
 ns=ct6-demo
 url=http://127.0.0.1:8070
 
@@ -50,7 +52,7 @@ trap 'exit 130' INT TERM
 remove_namespace
 
 echo "building..."
-cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-control --bins --examples
+[ -n "${MESHNET_BUILT:-}" ] || cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-control --bins --examples
 control=$CARGO_TARGET_DIR/debug/meshnet-control device=$CARGO_TARGET_DIR/debug/examples/device
 
 # ---------------------------------------------------------------- small helpers

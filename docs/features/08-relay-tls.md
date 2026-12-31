@@ -96,10 +96,10 @@ A self-made certificate, recognised by its fingerprint, using the rustls library
 
 ### The demo
 
-From PowerShell, in the repository folder. After the first build it takes about half a minute.
+On Linux with Docker, in the repository folder. After the first build it takes about half a minute.
 
-```powershell
-wsl -d MeshNetLab -u root -- bash apps/relay/lab/demo.sh
+```sh
+tests/network-lab/run.sh relay
 ```
 
 It runs seven situations side by side. In each, the laptop's way to the relay leads through an attacker's router. The attacker is a small Python program that shares no code with MeshNet. Real output:
@@ -162,17 +162,15 @@ What to look for:
 
 ### The tests
 
-On Windows, and then in the [lab](../README.md#the-test-lab):
+On Linux or Windows:
 
-```powershell
-$env:Path += ";$HOME\.cargo\bin"
+```sh
 cargo test -p meshnet-tls -p meshnet-relay
-wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-relay-tls /root/.cargo/bin/cargo test -p meshnet-tls -p meshnet-relay
 ```
 
-Expect 33 passes on each: 11 for certificates and fingerprints, 10 for the relay, 9 for both together, 3 for the program `meshnet-relay` itself. One more is skipped because it is slow. It sends almost 18 million small messages over one connection, since a TLS key may only be used for about 17 million, and must then be replaced on the way:
+Expect 38 passes on Linux: 11 for certificates and fingerprints, 12 for the relay, 9 for both together, 6 for the program `meshnet-relay` itself. Two are only for Linux, so on Windows we expect 36. One more is skipped because it is slow. It sends almost 18 million small messages over one connection, since a TLS key may only be used for about 17 million, and must then be replaced on the way:
 
-```powershell
+```sh
 cargo test --release -p meshnet-tls --test tls -- --ignored --nocapture
 ```
 
@@ -180,8 +178,8 @@ It printed `17825792 records in 17.617245s` on Windows and 7.3 seconds in the la
 
 ### What does it cost?
 
-```powershell
-wsl -d MeshNetLab -u root -- bash apps/agent/lab/demo.sh speed
+```sh
+tests/network-lab/run.sh agent speed
 ```
 
 It measures the relay with and without TLS by turns, 5 seconds each way, in a release build. From seven runs, on a computer that was also busy with other work:
@@ -248,7 +246,8 @@ relay = { address = "PUBLIC-ADDRESS-OF-THIS-COMPUTER:8080", name = "my-relay", t
 | `it does not answer like a relay without TLS` | The config says `"none"`, but the relay uses TLS |
 | `no public authority confirms its certificate` | Only with `"public-ca"`: wrong name, expired, or a self-made certificate |
 | `it refuses the login` | TLS is fine. The relay's `--name` or `--allow` does not match |
-| `cannot connect`, or `it does not answer in time` | Wrong address, a firewall, or the relay is not running |
+| `cannot connect` | What follows says why: the name was not found, or the relay is not running, or a firewall keeps it out. If the name has several addresses, each is listed with its own reason |
+| `it does not answer in time` | Something accepts the connection and then says nothing: another program, or an overloaded relay |
 
 [`meshnet diagnose`](09-status-and-diagnose.md) shows the same reason, with what to do about it.
 
@@ -266,6 +265,7 @@ relay = { address = "PUBLIC-ADDRESS-OF-THIS-COMPUTER:8080", name = "my-relay", t
 | No silent fallback: a device that expects TLS tells a plain relay nothing, one without TLS gets nowhere at a relay with TLS, and a config without `tls` is refused | Tests on both systems |
 | Two fingerprints: either is accepted. An expired pinned certificate too | Tests on both systems |
 | A changed certificate drops nobody and is used for new connections; a broken or mixed pair changes nothing. Also when nobody reads the relay's output any more | Tests on both systems, one with 16 clients that connect without pause; Linux lab, seen by `openssl` |
+| The relay goes on while nobody reads its output, for example after Ctrl-S in its terminal. At most one report on traffic waits then, and 1,000 other messages; of later ones only the number is written | Test that starts the program with one worker thread, Linux. By hand on Linux: a stopped terminal, and a pipe on one processor. Before the repair, relay and STUN stood still for everybody |
 | Someone who connects and says nothing delays nobody, and is thrown out after 5 seconds. The same if they stop in the middle of TLS or after it, or send one byte now and then. A device gives up on a silent relay just as fast, and tries again | Tests on both systems |
 | A connection outlives its first TLS key | Slow test, both systems |
 | `"public-ca"` refuses a wrong name, an expired and a self-made certificate | Tests with an authority of our own. Once by hand against two public websites: accepted, and refused under a wrong name |
@@ -281,7 +281,7 @@ To see that the tests notice something, we removed these checks from the code on
 - **The relay does not warn** if others can read an existing `tls.key`.
 - **Changing a certificate needs a restart of every agent, twice.** The [control server](06-control-server.md) can already tell devices about new fingerprints, but the agent does not ask it yet.
 - **Someone who breaks the relay connection again and again** can still cause other lines in the agent's log: `path is` and `no path`, for each peer. Only the lines about the relay are limited.
-- **Strangers can still fill the relay's 1,024 places** for 5 seconds at a time, and now each of them also costs it a little computing. There is no limit per address.
+- **Strangers can still fill the relay's 1,000 places** for 5 seconds at a time, and now each of them also costs it a little computing. There is no limit per address.
 - **A recording made today could be read by a future quantum computer.** That is true of the tunnel inside as well.
 - **The login is not tied to the TLS connection.** With a correct fingerprint nothing can stand in between, so this adds little. [Decision 0008](../../records/decisions/0008-relay-tls.md) explains it.
 

@@ -10,15 +10,17 @@
 # usage: demo.sh         four situations side by side (about a minute)
 #        demo.sh idle    five minutes in which nobody sends anything: any false alarm?
 #
-# Run as root in the lab. Everything it creates starts with "st9" and is removed at the
-# end, also after Ctrl-C.
+# Run as root in the lab (tests/network-lab/run.sh cli). Everything it creates starts with
+# "st9" and is removed at the end, also after Ctrl-C.
 set -euo pipefail
 
 mode=${1:-story}
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
+[ "$(id -u)" = 0 ] || { echo "this needs root. Without it: tests/network-lab/run.sh cli"; exit 1; }
 export PATH="$PATH:/root/.cargo/bin"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/target-local-status}"
+command -v cargo >/dev/null || { echo "root has no Rust. Use tests/network-lab/run.sh cli instead"; exit 1; }
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/meshnet-target}"
 
 exec 9>/run/st9-demo.lock
 flock -n 9 || { echo "another copy of this demo is running"; exit 1; }
@@ -119,6 +121,7 @@ make_internet() { # make_internet NAME
     local ns
     for ns in laptop net server; do
         ip netns add "$net-$ns"
+        ip netns exec "$net-$ns" sysctl -qw net.ipv4.ip_forward=0 # or it does what this computer does
         ip -n "$net-$ns" link set lo up
     done
     connect "$net-laptop" st9eth 10.1.0.2 "$net-net" st9a 10.1.0.1
@@ -252,10 +255,11 @@ crowd() {
     local files_before
     files_before=$(ls "/proc/$first/fd" | wc -l)
     steady_ping laptop 10.77.0.3 1000 >"$dir/quiet"
-    "${nobody[@]}" python3 "$work/bin/crowd.py" "$place" 6 >"$dir/clients" &
+    "${nobody[@]}" python3 "$work/bin/crowd.py" "$place" >"$dir/clients" &
     local clients=$!
     steady_ping laptop 10.77.0.3 1000 >"$dir/busy"
     kill -0 "$clients" 2>/dev/null || fail 'the crowd left before the ping ended'
+    kill "$clients"
     wait "$clients" || fail 'some clients got no answer'
     echo "clients: $(cat "$dir/clients")"
     echo "ping without them: $(cat "$dir/quiet")"
@@ -405,7 +409,7 @@ case "$mode" in
     *) echo "usage: demo.sh [idle]"; exit 2 ;;
 esac
 echo 'building...'
-cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-agent -p meshnet-relay -p meshnet-cli
+[ -n "${MESHNET_BUILT:-}" ] || cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-agent -p meshnet-relay -p meshnet-cli
 # Where "nobody" can reach them. Keys and logs stay in folders that only root can open.
 chmod 711 "$work"
 mkdir "$work/bin"

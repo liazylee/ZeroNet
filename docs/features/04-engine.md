@@ -48,7 +48,7 @@ You are on `laptop` and open a web page on `server`. The engine gets a packet: f
 3. **May `laptop` use TCP port 443 on us?** `server` looks in **its own** copy of the rules.
 4. **Deliver** to the virtual card, where the web server is waiting.
 
-The answer needs no rule of its own: it mirrors a conversation that both sides remember. But `server` cannot use that to start something new.
+The answer needs no rule of its own: it mirrors a conversation that both sides remember. But `server` cannot use that to start something new: a packet that opens a TCP connection never counts as an answer. UDP has no such mark, so there [a small gap remains](03-addresses-and-access.md#5-what-works-what-doesnt-what-is-unproven).
 
 ### Why the receiver's check is the one that matters
 
@@ -74,7 +74,11 @@ Dropping such a packet would add no safety, because the proof is already complet
 
 ### Changing the rules while running
 
-A new config is read and checked **completely** first. One mistake, and the old config stays, untouched. If it is good, permissions are taken away *before* new ones are added. A revoked rule stops its conversations at once, even mid-download; the others do not notice. A device whose key changed is treated as if the old one left and a new one came.
+A new config is read and checked **completely** first. One mistake, and the old config stays, untouched. If it is good, it replaces the old one in a single step, and no packet is decided in between.
+
+A conversation goes on if **both** configs allow it, and otherwise stops at once, even mid-download. So you can change `tcp/443` to `tcp/443-444` and nobody notices. To get this right, new rules are added *before* old ones are removed.
+
+There is one exception. A device that joins, or whose key or address changed, gets its rules *after* everything old is gone. It is treated as if the old one left and a new one came, and must not find the old one's conversations still open. A network that moves to another [gateway](07-subnet-gateway.md) starts anew too, as the same rule now means another device.
 
 Changing *this* device's own id, address, keys or connection settings is refused: that needs a restart.
 
@@ -159,7 +163,9 @@ peer "backup": the tunnel key is already used by peer "server"
 
 `tls` must be there. The [relay's page](08-relay-tls.md#three-things-a-config-can-say) explains its values.
 
-Private keys are never in this file, only the names of files that hold them. Error messages never repeat a key field, because someone may have pasted the wrong key there.
+`network` must be a block that computers can use for a network. `127.0.0.0/8`, for example, always means the computer itself, so it is refused.
+
+Private keys are never in this file, only the names of files that hold them. If somebody pastes one into the wrong field, the config is refused, and the message does not repeat it. Only `tunnel_key` and `path_id` cannot tell: there a private key looks like the public one that belongs there.
 
 ## 4. What did we choose, and what did we reject?
 
@@ -174,10 +180,9 @@ Choices made while building:
 
 ## 5. Try it yourself
 
-Run these in PowerShell from the repository root.
+Run these from the repository root.
 
-```powershell
-$env:Path += ";$HOME\.cargo\bin"
+```sh
 cargo run -q -p meshnet-engine --example decisions
 ```
 
@@ -222,16 +227,15 @@ server counted, for packets coming in: Direction {
 
 Look at step 5: the same packet is allowed out and denied in. In step 6 only `server` got the new config, and that was enough.
 
-**The tests**, on Windows and then in the [Linux lab](../README.md#the-test-lab):
+**The tests**, on Linux or Windows:
 
-```powershell
+```sh
 cargo test -p meshnet-engine
-wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-engine /root/.cargo/bin/cargo test -p meshnet-engine
 ```
 
-Expect 39 passes on each: 1 for the probe secret, 8 for the config, 17 for the engine, 13 for networks behind a gateway. One more is skipped because it waits for the real 90 seconds. To run it, which takes about two and a half minutes, and rarely four:
+Expect 47 passes: 1 for the probe secret, 10 for the config, 21 for the engine, 15 for networks behind a gateway. One more is skipped because it waits for the real 90 seconds. To run it, which takes about two and a half minutes, and rarely four:
 
-```powershell
+```sh
 cargo test -p meshnet-engine --test engine -- --ignored
 ```
 
@@ -246,6 +250,10 @@ cargo test -p meshnet-engine --test engine -- --ignored
 | A modified device cannot use another's address, or use us as a router | A device without any checks of its own |
 | The path id never changes a decision | Datagrams delivered under another device's id, and a stranger's |
 | Revoking a rule, removing a device or replacing its key works at once; other conversations continue | A packet already on its way when the change happens |
+| A conversation survives exactly those changes that allow it, with the same devices | 600 random configs in a row, with new keys, swapped addresses and moving networks, against a simple model |
+| Who only answers can never open a TCP connection back | A sender without any checks, after keeping the conversation alive for a week |
+| A private key in the wrong field is not repeated | Both kinds of key in every line of a config |
+| A change of session keys loses no packet | [Measured once](01-encrypted-tunnel.md#what-works-what-doesnt-what-is-unproven), 430 seconds of real time |
 | A refused config changes nothing | Seven different refusals, with traffic after each |
 | Random and damaged input never crashes it or gets past the rules | 20,000 rounds |
 | A device given up on is found again | Real clock, the slow test above |
@@ -255,6 +263,7 @@ cargo test -p meshnet-engine --test engine -- --ignored
 **Does not work yet:**
 
 - **IPv4 only.**
+- **With UDP, who was asked can come back later** on the same two ports, if it keeps the conversation alive. [More about that](03-addresses-and-access.md#5-what-works-what-doesnt-what-is-unproven).
 - **Network error messages are dropped**, including "your packet is too big".
 - **A few drops are not counted.** The tunnel library keeps at most 256 packets per device while waiting for a handshake, and silently discards the rest.
 - **Replaced keys must be replaced everywhere.** Nothing distributes configs yet; you copy them by hand.

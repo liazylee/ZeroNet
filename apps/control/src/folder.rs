@@ -6,14 +6,16 @@
 
 use std::{
     fs::{self, File, TryLockError},
+    io::Write,
     net::SocketAddr,
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     time::SystemTime,
 };
 
 use meshnet_control_domain::{DeviceName, Identity, Prefix, snapshot::Relay};
 use meshnet_engine::{Config, ConfigError, Connection};
-use meshnet_storage::{LEASES, NewNetwork, Settings, Store};
+use meshnet_storage::{self as storage, LEASES, NewNetwork, Settings, Store};
 use serde::Deserialize;
 use toml::{Table, Value};
 
@@ -53,10 +55,37 @@ struct RawControlFile {
 
 pub struct Folder(PathBuf);
 
-/// Proof that nobody else uses the folder. The system lets go of it when the program ends,
-/// however it ends.
-pub struct Lock {
-    _file: File,
+/// The store of a folder that nobody else uses. The lock is a part of it, so nobody can let
+/// go of the folder while something may still be written. The system does it when the program
+/// ends, however it ends.
+pub struct LockedStore {
+    // Dropped in this order: closing the store still writes.
+    store: Store,
+    _lock: Lock,
+}
+
+/// Lets go of the folder itself. Closing the file is not enough: a program that is being
+/// started at this moment has a copy of it, and would hold the lock until it runs.
+struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+impl Deref for LockedStore {
+    type Target = Store;
+
+    fn deref(&self) -> &Store {
+        &self.store
+    }
+}
+
+impl DerefMut for LockedStore {
+    fn deref_mut(&mut self) -> &mut Store {
+        &mut self.store
+    }
 }
 
 impl Folder {
@@ -66,6 +95,13 @@ impl Folder {
 
     /// Makes a new network in a new or empty folder, and returns the admin's token.
     pub fn init(&self, name: &DeviceName, prefix: Prefix) -> Result<AdminToken, String> {
+        // Every agent refuses such a network, so nothing is made that could never be used.
+        if !prefix.is_for_machines() {
+            return Err(format!(
+                "{prefix} cannot be the virtual network: computers keep these addresses for other\n\
+                 purposes. Take a private block, for example 10.77.0.0/24"
+            ));
+        }
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -76,7 +112,7 @@ impl Folder {
 
         let _lock = self.lock()?;
         let database = self.database();
-        if database.exists() {
+        if is_there(&database)? {
             return Err(format!(
                 "{} already exists; nothing was changed. If you do not have its admin token,\n\
                  make a new one with: meshnet-control new-admin-token",
@@ -86,9 +122,14 @@ impl Folder {
         // The settings first and the database last, each complete or not there at all. So
         // whenever we are interrupted: either there is a network, or `init` can be repeated.
         let settings = self.settings_file();
-        if !settings.exists() {
+        if !is_there(&settings)? {
             let unfinished = settings.with_extension("unfinished");
-            fs::write(&unfinished, FIRST_SETTINGS)
+            File::create(&unfinished)
+                .and_then(|mut file| {
+                    file.write_all(FIRST_SETTINGS.as_bytes())?;
+                    // Or the new name could survive a power failure, and the text not.
+                    file.sync_all()
+                })
                 .and_then(|()| fs::rename(&unfinished, &settings))
                 .map_err(|error| format!("cannot write {}: {error}", settings.display()))?;
         }
@@ -105,14 +146,29 @@ impl Folder {
 
     /// For whoever needs the folder alone. The lock comes first: opening may change the
     /// database, and another server that is running would no longer understand it.
-    ///
-    /// Keep the lock for as long as the store.
-    pub fn open(&self) -> Result<(Lock, Store), String> {
+    pub fn open(&self) -> Result<LockedStore, String> {
         let database = self.existing_database()?;
         let lock = self.lock()?;
-        let store =
-            Store::open(&database).map_err(|error| format!("{}: {error}", database.display()))?;
-        Ok((lock, store))
+        open_locked(&database, lock)
+    }
+
+    /// Like [`Folder::open`], for a database that somebody has just put here. If it is
+    /// damaged, nothing is changed.
+    pub fn open_restored(&self) -> Result<LockedStore, String> {
+        let database = self.existing_database()?;
+        let lock = self.lock()?;
+        Store::check(&database).map_err(|error| {
+            let advice = match error {
+                storage::Error::Damaged(_) => {
+                    "\nNothing was changed. Perhaps the backup was copied over an older folder, and what a\n\
+                     server left there in control.db-wal does not fit. Put the backup into an empty\n\
+                     folder, and run this again there."
+                }
+                _ => "",
+            };
+            format!("{}: {error}{advice}", database.display())
+        })?;
+        open_locked(&database, lock)
     }
 
     /// For a small change next to a server that may be running.
@@ -123,7 +179,7 @@ impl Folder {
 
     fn existing_database(&self) -> Result<PathBuf, String> {
         let database = self.database();
-        if database.exists() {
+        if is_there(&database)? {
             Ok(database)
         } else {
             Err(format!(
@@ -139,7 +195,7 @@ impl Folder {
         let describe = |error| format!("cannot use {}: {error}", path.display());
         let file = File::create(&path).map_err(describe)?;
         match file.try_lock() {
-            Ok(()) => Ok(Lock { _file: file }),
+            Ok(()) => Ok(Lock(file)),
             Err(TryLockError::WouldBlock) => Err(format!(
                 "a control server is running with {}. Stop it first",
                 self.0.display()
@@ -162,6 +218,18 @@ impl Folder {
     fn settings_file(&self) -> PathBuf {
         self.0.join("control.toml")
     }
+}
+
+fn open_locked(database: &Path, lock: Lock) -> Result<LockedStore, String> {
+    let store =
+        Store::open(database).map_err(|error| format!("{}: {error}", database.display()))?;
+    Ok(LockedStore { store, _lock: lock })
+}
+
+/// Not being allowed to look is an error, and not the same as "no".
+fn is_there(file: &Path) -> Result<bool, String> {
+    file.try_exists()
+        .map_err(|error| format!("cannot look for {}: {error}", file.display()))
 }
 
 impl ControlFile {
@@ -252,6 +320,23 @@ mod tests {
             .replace("# relay", "relay");
         let settings = parse(&text).unwrap().settings;
         assert!(settings.stun_server.is_some() && settings.relay.is_some());
+    }
+
+    #[test]
+    fn a_network_that_no_agent_accepts_is_not_even_begun() {
+        let path = std::env::temp_dir().join(format!("ct6-reserved-{}", std::process::id()));
+        for reserved in ["127.0.0.0/8", "0.0.0.0/8", "169.254.0.0/16", "224.0.0.0/8"] {
+            let prefix = reserved.parse().unwrap();
+            let error = Folder::new(&path).init(&"home".parse().unwrap(), prefix);
+            assert!(
+                error
+                    .err()
+                    .unwrap()
+                    .contains("cannot be the virtual network")
+            );
+            assert!(ControlFile::parse(FIRST_SETTINGS, prefix).is_err());
+            assert!(!path.exists());
+        }
     }
 
     /// Opening can change the database. Under a running server of an older version, that

@@ -9,13 +9,15 @@
 # In the fourth, device b is on router a's network too, as 10.1.0.3. Nobody
 # tells a device where the other one is.
 #
-# Run as root in the lab. Everything it creates starts with "cn2" and is
-# removed at the end, also after Ctrl-C.
+# Run as root in the lab (tests/network-lab/run.sh connectivity). Everything it creates starts
+# with "cn2" and is removed at the end, also after Ctrl-C.
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
+[ "$(id -u)" = 0 ] || { echo "this needs root. Without it: tests/network-lab/run.sh connectivity"; exit 1; }
 export PATH="$PATH:/root/.cargo/bin"
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/target-connectivity}"
+command -v cargo >/dev/null || { echo "root has no Rust. Use tests/network-lab/run.sh connectivity instead"; exit 1; }
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/meshnet-target}"
 
 exec 9>/run/cn2-demo.lock
 flock -n 9 || { echo "another copy of this demo is running"; exit 1; }
@@ -39,8 +41,8 @@ trap 'exit 130' INT TERM
 remove_namespaces
 
 echo "building..."
-cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-relay
-cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-connectivity --example peer
+[ -n "${MESHNET_BUILT:-}" ] || cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-relay
+[ -n "${MESHNET_BUILT:-}" ] || cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-connectivity --example peer
 relay_bin=$CARGO_TARGET_DIR/debug/meshnet-relay
 peer_bin=$CARGO_TARGET_DIR/debug/examples/peer
 # Uptime, not the time of day: WSL may adjust the latter while we run.
@@ -98,6 +100,7 @@ scenario() {
     mkdir -p "$dir"
     for ns in a ra net rb b; do
         ip netns add "$n-$ns"
+        ip netns exec "$n-$ns" sysctl -qw net.ipv4.ip_forward=0 # or it does what this computer does
         ip -n "$n-$ns" link set lo up
     done
     if [ "$4" = same-lan ]; then
@@ -134,7 +137,7 @@ scenario() {
 
     # STUN gets a fixed address: on 0.0.0.0 a machine with two network cards may
     # answer from the other card, and router b would drop that as uninvited.
-    ip netns exec "$n-net" "$relay_bin" --tls "$dir/relay-tls" --stun 203.0.113.1:3478 --name lab-relay --allow "$id_a:$id_b" >"$dir/relay.log" 2>&1 &
+    ip netns exec "$n-net" "$relay_bin" --tls "$dir/relay-tls" --stun 203.0.113.1:3478 --name lab-relay --allow "$id_a:$id_b" >"$dir/relay.log" 2>&1 9>&- &
     local relay_pid=$!
     until grep -q '^relay = ' "$dir/relay.log"; do
         kill -0 "$relay_pid" || { cat "$dir/relay.log"; return 1; }
@@ -145,9 +148,9 @@ scenario() {
     local common=(--relay 203.0.113.1:8080 --relay-name lab-relay --stun 203.0.113.1:3478
         --relay-tls "$(grep -o 'sha256:[0-9a-f]*' "$dir/relay.log")"
         --pair-key "$dir/pair.secret" --started "$started" --seconds "$seconds")
-    ip netns exec "$n-a" "$peer_bin" run --name a --key "$dir/a.secret" --peer "$id_b" --bind "$bind_a" "${common[@]}" &
+    ip netns exec "$n-a" "$peer_bin" run --name a --key "$dir/a.secret" --peer "$id_b" --bind "$bind_a" "${common[@]}" 9>&- &
     local a_pid=$!
-    ip netns exec "$n-b" "$peer_bin" run --name b --key "$dir/b.secret" --peer "$id_a" --bind "$bind_b" "${common[@]}" &
+    ip netns exec "$n-b" "$peer_bin" run --name b --key "$dir/b.secret" --peer "$id_a" --bind "$bind_b" "${common[@]}" 9>&- &
     local b_pid=$!
     if [ "$1" = cut ]; then
         sleep 7
@@ -160,8 +163,9 @@ scenario() {
     wait "$a_pid"
     wait "$b_pid"
     sleep 2.2 # the relay reports every two seconds
-    # Its last report, from the most recent "N connected" line on.
-    awk '/connected/ {last = ""; next} {last = last "relay carried:" $0 "\n"} END {printf "%s", last}' "$dir/relay.log"
+    # The last line about each direction. It holds the totals.
+    awk '/ -> / {if (!($1 $3 in last)) way[++ways] = $1 $3; last[$1 $3] = $0}
+        END {for (i = 1; i <= ways; i++) print "relay carried:" last[way[i]]}' "$dir/relay.log"
     kill "$relay_pid"
 }
 

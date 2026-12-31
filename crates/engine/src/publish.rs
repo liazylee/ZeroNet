@@ -2,7 +2,7 @@
 //!
 //! Publishing says "this is the way there". It permits nothing; only rules do.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 
 use meshnet_policy::{DeviceId, Prefix, PrefixError};
 
@@ -33,14 +33,14 @@ impl Published {
     ) -> Result<Vec<Prefix>, ConfigError> {
         let mut own = Vec::with_capacity(list.len());
         for text in list {
-            let prefix = text.parse().map_err(|error| {
+            let prefix: Prefix = text.parse().map_err(|error| {
                 entry.error(match error {
                     // The text is not repeated: it could be anything.
                     PrefixError::Malformed(_) => Problem::MalformedPublishes,
                     error => Problem::Network(error),
                 })
             })?;
-            if !is_a_place(prefix) {
+            if !prefix.is_for_machines() {
                 return Err(entry.error(Problem::NotALan(prefix)));
             }
             if prefix.overlaps(self.network) {
@@ -88,14 +88,4 @@ impl Published {
             None => Ok(()),
         }
     }
-}
-
-/// Whether machines on a network could have these addresses. Loopback means "this same
-/// computer", link-local "this same cable", and from 224 up there are no single machines.
-fn is_a_place(prefix: Prefix) -> bool {
-    let first = prefix.net().network();
-    // No prefix is broader than /8, so the first number is the same for all addresses.
-    !matches!(first.octets()[0], 0 | 127 | 224..)
-        && !prefix.contains(Ipv4Addr::new(169, 254, 0, 0))
-        && !first.is_link_local()
 }

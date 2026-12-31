@@ -79,12 +79,12 @@ For the demo's virtual card we used the `tun` crate over `tun-rs`, which pulled 
 
 ## Try it yourself
 
-Run these in PowerShell from the repository root. The lab is described in the [docs README](../README.md#the-test-lab).
+Run these from the repository root. The demos need Linux with Docker; the lab is described in the [docs README](../README.md#the-test-lab).
 
 **The demo.** It builds two pretend computers inside Linux, joins them with a pretend cable, and starts one end of a tunnel in each. It then pings through the tunnel with a known text inside each ping, while `tcpdump` (a tool that records network traffic) listens both on the cable and inside the tunnel. It takes a few seconds once compiled and removes everything it created.
 
-```powershell
-wsl -d MeshNetLab -u root -- bash crates/tunnel/lab/demo.sh
+```sh
+tests/network-lab/run.sh tunnel
 ```
 
 Real output, shortened where marked `...`. Your keys and times will differ:
@@ -124,11 +124,11 @@ Notice what the wire still reveals: which two addresses are talking, when, and h
 
 **The same demo against someone else's WireGuard.** Linux has its own WireGuard built in, written by other people. With `kernel`, computer B uses that instead of our code. It also copies a 5 MB file over TCP:
 
-```powershell
-wsl -d MeshNetLab -u root -- bash crates/tunnel/lab/demo.sh kernel
+```sh
+tests/network-lab/run.sh tunnel kernel
 ```
 
-The part that differs, from a real run:
+The part that differs, from a real run. It also passes with the WireGuard in Linux 7.0:
 
 ```text
 B uses the WireGuard in Linux 5.15.167.4-microsoft-standard-WSL2
@@ -139,19 +139,17 @@ arrived intact
 PASS
 ```
 
-**The tests.** On Windows, then on Linux. Each run takes about 6 seconds once compiled, because one test waits for a real 5-second retry:
+**The tests.** On Linux or Windows. A run takes about 6 seconds once compiled, because one test waits for a real 5-second retry:
 
-```powershell
-$env:Path += ";$HOME\.cargo\bin"
+```sh
 cargo test -p meshnet-tunnel
-wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-tunnel /root/.cargo/bin/cargo test -p meshnet-tunnel
 ```
 
-Both should end with `test result: ok. 17 passed; 0 failed; 1 ignored` (followed by an empty documentation test section). The ignored test waits 95 real seconds for the tunnel to give up; add `-- --ignored` to run it.
+It should end with `test result: ok. 18 passed; 0 failed; 1 ignored` (followed by an empty documentation test section). The ignored test waits 95 real seconds for the tunnel to give up; add `-- --ignored` to run it.
 
 ## What works, what doesn't, what is unproven
 
-**Works.** "Tests" means the in-memory tests, passing on Windows 11 and on Ubuntu in WSL2. "Demo" means Linux only.
+**Works.** "Tests" means the in-memory tests, passing on Windows 11 and on Ubuntu 24.04. "Demo" means Linux only.
 
 | Claim | Shown by |
 |---|---|
@@ -166,8 +164,11 @@ Both should end with `test result: ok. 17 passed; 0 failed; 1 ignored` (followed
 | 20,000 random or damaged inputs cause no crash | tests |
 | A lost handshake is retried, even while a flood of fake ones arrives | tests |
 | `Tunnel::connect` reaches a peer that was given up on | the slow test |
-| Works with the WireGuard built into Linux: we start, then ping and TCP | demo with `kernel` |
+| Works with the WireGuard built into Linux: we start, then ping and TCP | demo with `kernel`, on Linux 5.15 and 7.0 |
+| Session keys are replaced about every two minutes, and no packet is lost by it | measured once, see below |
 | Private keys do not show up in debug output or parse errors | tests |
+
+**How the change of keys was measured.** Two [engines](04-engine.md) in memory talked for 430 seconds of real time, long enough for three changes, in six ways at once: both sides sending, one side sending with either side having called first, one packet every 47 seconds, silence, and both sides sending while 10% of all datagrams were thrown away. Every packet arrived, except for about 10% in the last case. The longest pause while both were sending was 0.07 seconds. In the silent pair the session ran out after three minutes, and the engine had a new one about 10 seconds later. That program is not part of the tests, because it takes seven minutes.
 
 **Doesn't work yet.** The limit of 256 packets comes from reading boringtun's source, not from a test.
 
@@ -179,7 +180,6 @@ Both should end with `test result: ok. 17 passed; 0 failed; 1 ignored` (followed
 **Unproven.**
 
 - **Virtual cards on Windows and macOS.** Nothing here has touched one. On Windows only the library was tested; on macOS nothing was run, not even a build.
-- **Key rotation.** WireGuard replaces session keys about every 2 minutes. boringtun does this, but none of our runs lasted long enough to see it.
 - **Speed.** Not measured. Each packet is copied into new memory, and one lock covers the whole tunnel in the demo.
 - **Real networks.** The demo's cable is virtual and perfect.
 - **Working with other WireGuard programs.** Only the one in Linux was tried, only with us starting the connection. The official apps for Windows, macOS and phones were not.

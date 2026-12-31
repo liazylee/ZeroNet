@@ -51,8 +51,8 @@ A download from `server` is running, allowed by a rule. You open the **server's*
 
 1. **Noticed.** Twice a second the agent reads the file and compares. It acts only when two looks in a row see the same new text, because an editor may still be busy writing.
 2. **Checked, completely.** A typing mistake? Then nothing changes at all, and the log says what is wrong: `config not used, the old one stays in force: rule 2: no device is named "sever"`.
-3. **Taken away first.** The rule is removed together with every conversation that depended on it, including your download. From this moment the server drops its packets, in both directions.
-4. **Then the rest.** Peers that left are forgotten by the path finder, and only then are new ones added. So at no moment is something allowed that neither the old nor the new file allows.
+3. **The rules change in one step.** The old rule goes, together with every conversation that no rule of the new file allows, including your download. A conversation that both files allow does not notice. From this moment the server drops its packets, in both directions.
+4. **Then the rest.** Peers that left are forgotten by the path finder, and only then are new ones added. No packet is judged before all of this is done, so at no moment is something allowed that neither the old nor the new file allows.
 5. **What you see.** The log says `config reloaded: 1 rule removed`. The download gets no "connection closed". It simply hears nothing any more, and gives up after a while. A ping under another rule continues.
 
 It takes up to about a second. `laptop` was not told, and need not be: **the lock is on the server's door.**
@@ -64,6 +64,22 @@ Two limits. What already arrived cannot be taken back. And changing the device's
 If direct UDP stops, the path finder notices after two seconds and uses the relay. Programs see a short pause. The TCP connection survives, because the virtual addresses at both ends never changed.
 
 If the relay is gone too, the agent keeps trying. When a path returns, it tells the engine, which then starts a handshake if there is no session, instead of waiting up to a minute for its routine check.
+
+### When another program changes the card
+
+The system sends packets for `10.77.0.0/24` into our card only as long as two things are there: our address on the card, and the route. Another program can take either away, for example a network manager that "cleans up", or somebody who types `ip address flush`. Then these packets go where all others go: out to your router, **unencrypted**. Nothing fails loudly, so you would not notice.
+
+So every five seconds the agent looks, puts back what is missing, and says so: `another program had deleted the route. It is back`. If the card has another address of the virtual network in place of ours, that one goes: programs would send from it, and the engine refuses every sender but ours. To be sure, the agent removes every address of the virtual network that the system lists before ours, even one that no program would send from. One that is listed after ours stays. If all that is not possible, for example because somebody has switched the card off, the log says why, and warns that packets may leave unencrypted. When the card is on again, everything goes on.
+
+This is a repair, not a wall. **About five seconds of such packets can leave your computer unencrypted**, and more while the card is off. On a [gateway](07-subnet-gateway.md) it can be longer by the time that the program `nft` needs, because the same look checks the kernel's rules. That is a small part of a second normally; with an `nft` that we made take three seconds, we measured 6.8. The programs that sent them usually get no answer, since nobody out there has these addresses.
+
+If that is too much for you, there is a wall that needs no firewall, one line for your own virtual network:
+
+```sh
+sudo ip route add unreachable 10.77.0.0/24 metric 4278198272
+```
+
+Of two routes for the same addresses, the system takes the one with the lower number. That is the agent's, as long as it is there. When it is gone, this one says "no route to host" instead of letting the packets out. We tried it in the lab. It lasts until the computer restarts, and the agent leaves it alone.
 
 ### When something cannot keep up
 
@@ -78,6 +94,8 @@ One loop that owns the engine, and the tun-rs library for the card: compared in 
 - **The card hides behind two functions**, "receive" and "send". Tests put a fake card there, so the real loop is tested without administrator rights.
 - **The card is also the lock.** The system gives a card to one program at a time and takes it back when that program ends, however it ends. An agent keeps it until everything it changed is put back. If the last one is not finished yet, the next one waits for it, at most five seconds.
 - **Closing the terminal is a request to stop**, like Ctrl-C, so that it can clean up. An agent started with `nohup` goes on.
+- **A thread of its own writes the log.** After Ctrl-S in the terminal, or if the program at the other end of a pipe has stopped, writing waits. When the loop wrote its lines itself, that stopped all traffic, and even the request to stop was not heard. Now up to 1000 lines wait for the reader. Further ones are dropped, and the log says how many are missing. At the end the agent waits for its last lines, but at most a second.
+- **When everything is put back, the program ends.** It does not wait for a name server that may never answer.
 - **Few log lines.** Path changes, reloads and counters. Never single packets, since anyone who sends us rubbish could then fill the disk. Counters are printed only when packets were dropped, and less and less often if that goes on. Lines about the relay are [limited too](08-relay-tls.md#3-what-did-we-choose-and-what-did-we-reject).
 - **On Windows, `wintun.dll` is loaded only from the program's own folder.** A DLL runs with all our rights. Searching for it could find somebody else's.
 
@@ -89,13 +107,13 @@ In our tests two agents sometimes had a path but no session, for up to a minute.
 
 ### The demo
 
-From PowerShell, in the repository folder. After the first build it takes about half a minute.
+On Linux with Docker, in the repository folder. After the first build it takes about half a minute.
 
-```powershell
-wsl -d MeshNetLab -u root -- bash apps/agent/lab/demo.sh
+```sh
+tests/network-lab/run.sh agent
 ```
 
-It builds three small internets side by side, each with two home routers, and removes them afterwards. `laptop` and `server` are behind different routers; `guest` is directly on the internet. Every device is a separate process with its own card. The programs that use the network are the ordinary `ping` and a small Python file copier.
+It builds five small internets side by side, each with two home routers, and removes them afterwards. `laptop` and `server` are behind different routers; `guest` is directly on the internet. Every device is a separate process with its own card. The programs that use the network are the ordinary `ping` and a small Python file copier.
 
 Real output:
 
@@ -165,6 +183,36 @@ the internet dropped 1329 of 26518 packets: 5.0%
 RESULT: PASS
 ```
 
+Two situations were added later. This output is from Ubuntu 24.04 with kernel 7.0, without the totals:
+
+```text
+=== Another program changes the virtual card
+--- ip address flush dev meshnet0
+[    5.00s] 10.77.0.0/24: another program had changed the address of the card meshnet0. It is 10.77.0.2 again
+ping: 3 packets transmitted, 3 received, 0% packet loss, time 408ms
+--- ip address add 10.77.0.99/24 dev meshnet0
+    ip address del 10.77.0.2/24 dev meshnet0
+[   10.00s] 10.77.0.0/24: another program had changed the address of the card meshnet0. It is 10.77.0.2 again
+ping: 3 packets transmitted, 3 received, 0% packet loss, time 414ms
+--- ip route del 10.77.0.0/24 dev meshnet0
+[   15.00s] 10.77.0.0/24: another program had deleted the route. It is back
+ping: 3 packets transmitted, 3 received, 0% packet loss, time 412ms
+--- ip link set meshnet0 down
+[   20.00s] 10.77.0.0/24: cannot add the route: Network is down (os error 100). As long as this lasts, packets for other devices may leave this computer UNENCRYPTED
+[   30.01s] 10.77.0.0/24: the way into the card is open again
+ping: 3 packets transmitted, 3 received, 0% packet loss, time 401ms
+until the agent looked again, 3 pings for the server went to the router, unencrypted; afterwards 0
+RESULT: PASS
+
+=== Nobody reads the log, and no name server answers
+--- 1. Nobody reads the log of the laptop, as after Ctrl-S in its terminal
+ping: 10 packets transmitted, 10 received, 0% packet loss, time 1806ms
+asked to stop, it was gone within 1030 ms
+--- 2. The relay has a name, and the only name server does not answer
+asked to stop, it was gone within 0 ms
+RESULT: PASS
+```
+
 What to look for:
 
 - **1 and 2: who carried it?** We do not take our own log's word. The relay counts what it passes on, and a counter in the middle of the pretend internet counts direct UDP. First the relay carried the file, then almost nothing. It is a little more than 3,000,000 bytes because every packet gets an envelope.
@@ -172,13 +220,14 @@ What to look for:
 - **4: revoking.** The 41 packets that the server refused to send are the server's system trying again and again to continue the stopped download.
 - **5: the secret.** A recognisable text was in the pings and the files. The capture in the middle contains all traffic, by relay and direct, and the text is not in it. On the virtual card, before encryption, it is there hundreds of thousands of times, so the search does work.
 - **The cut.** The pause is two seconds at most until the path changes, plus the time until TCP tries again. TCP waits longer after each failure. In eleven runs we saw 1.6 to 3.4 seconds.
+- **The changed card.** The demo sends one ping at once after each change. Three of the four got out unencrypted, counted at the first router the laptop's packets come to. The one from the wrong address `10.77.0.99` did go into the card, where the engine refused it.
 - **"IPv6, not supported"** is normal: Linux tries IPv6 on every new card, unasked.
 
 Two more situations take longer, so they are separate:
 
-```powershell
-wsl -d MeshNetLab -u root -- bash apps/agent/lab/demo.sh outage
-wsl -d MeshNetLab -u root -- bash apps/agent/lab/demo.sh speed
+```sh
+tests/network-lab/run.sh agent outage
+tests/network-lab/run.sh agent speed
 ```
 
 **`outage`** stops everything, relay included, for two minutes. In two runs the first ping was answered 1.8 to 6.4 seconds after the internet came back, both with programs trying all the while and with nobody trying. In the second run a download that had been under way also finished intact, after a pause of 122 seconds. In the first, our copier had been told to give up after 120.
@@ -197,15 +246,13 @@ One longer run, 260 seconds at full speed on the direct path, moved 27 GB at abo
 
 ### The tests
 
-On Windows, and then in the lab:
+On Linux or Windows:
 
-```powershell
-$env:Path += ";$HOME\.cargo\bin"
+```sh
 cargo test -p meshnet-agent
-wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-agent /root/.cargo/bin/cargo test -p meshnet-agent
 ```
 
-Expect 33 passes on Windows and 31 on Linux. The extra two are about things that only Windows lacks: `wintun.dll`, and the ability to be a gateway.
+Expect 35 passes on Linux. On Windows we expect 36, but have not run them since the last four were added: two are about things that only Windows lacks, `wintun.dll` and the ability to be a gateway, and one is about routes that only Linux has.
 
 ## 5. Two machines by hand
 
@@ -296,6 +343,9 @@ The agent's log says the same in fewer words:
 | `relay: connected`, but no `path is` line | The other agent is not running, or a key or `path_id` was copied wrongly |
 | `path is`, but no answer to ping | A missing rule: look at "refused by the rules" on both sides. Or the server's own firewall |
 | `cannot create the virtual card` | Not root, or another agent is running |
+| `another program had changed the address`, or `had deleted the route`, again and again | Another program manages the card `meshnet0`. Tell it to leave this one alone |
+| `packets for other devices may leave this computer UNENCRYPTED` | The line says why. `Network is down`: switch the card on, with `sudo ip link set meshnet0 up` |
+| `lines are missing here: nobody was reading` | The terminal was stopped with Ctrl-S, or the program that reads the log was. The traffic went on |
 
 ### Windows
 
@@ -315,11 +365,14 @@ The agent's log says the same in fewer words:
 | One TCP connection survives a cut of the direct path, 5% loss, and a two-minute outage | Linux lab, checksum compared |
 | A full queue drops and counts; the loop goes on | In memory, both systems |
 | Stopping removes the card; a card that disappears ends the program with a reason | In memory on both systems; real card in the Linux lab |
+| The address or the route of the card is taken away, or the card is switched off and on: it works again, and the log says so | Linux lab, packets counted at the router; decisions also in memory, in random order |
+| Nobody reads the log: traffic and stopping work all the same. No name server answers: it still stops at once | Linux lab |
 | A closed terminal stops it cleanly, but not if it was started with `nohup`; a hurried restart waits for the last one | Linux lab, in the [gateway's demo](07-subnet-gateway.md#the-demo) |
 
 **What is not safe:**
 
 - **Not everything is hidden.** The relay connection is protected by [TLS](08-relay-tls.md), but whoever is on the way sees that you use the relay, when and how much. Attempts to connect directly show the device's id.
+- **Packets can leave unencrypted for about five seconds** if another program takes the address or the route of the card away, and for as long as the card is switched off. [More above](#when-another-program-changes-the-card), also how to prevent it. `meshnet diagnose` does not show it; only the log does.
 - **Whoever can edit the config decides everything.** Protect the file like a key.
 - **Secret keys lie unencrypted on disk.** On Linux only your own user can read them, and `check` and `run` warn if others can. On **Windows they get whatever permissions the folder has**; the program neither sets nor checks them.
 - **The agent runs as root the whole time**, although it needs that only to create the card.
@@ -350,7 +403,8 @@ In reading order:
 6. [`status.rs`](../../apps/agent/src/status.rs) and [`clashes.rs`](../../apps/agent/src/clashes.rs): what the agent [says about itself](09-status-and-diagnose.md), and networks with our addresses.
 7. [`keygen.rs`](../../apps/agent/src/keygen.rs) and [`report.rs`](../../apps/agent/src/report.rs): key files, and counters in words.
 8. [`tests/agent.rs`](../../apps/agent/tests/agent.rs): whole agents with fake cards.
-9. [`lab/demo.sh`](../../apps/agent/lab/demo.sh): the demo.
+9. [`lines.rs`](../../crates/telemetry/src/lines.rs): the log that waits for nobody.
+10. [`lab/demo.sh`](../../apps/agent/lab/demo.sh): the demo.
 
 ## 8. Words to know
 

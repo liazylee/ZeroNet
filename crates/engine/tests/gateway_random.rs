@@ -13,8 +13,8 @@ use std::{
 };
 
 use common::{Device, Rule};
-use meshnet_engine::{Config, Destination, PeerId};
-use net::{Net, ip_packet};
+use meshnet_engine::{Config, Destination, DropReason, PeerId, PublicKey, ReceiveError};
+use net::{Net, ip_packet, rogue};
 
 struct Random(u64);
 impl Random {
@@ -309,4 +309,152 @@ fn whatever_moves_nothing_arrives_that_is_not_permitted_right_now() {
         "{applied} configs, {delivered} delivered, {answered} answered, {waited} waited for a handshake"
     );
     assert!(delivered > steps / 200 && answered > 5 && waited > 5);
+}
+
+type Identity = (PublicKey, PeerId, Ipv4Addr);
+
+/// Which keys and address a config gives to the device `id`.
+fn identity(config: &Config, id: u64) -> Option<Identity> {
+    let peer = config.peers().iter().find(|peer| peer.id.0 == id)?;
+    Some((peer.tunnel_key, peer.path_id, peer.address))
+}
+
+/// The laptop asks, and its config changes at random. An answer must get in exactly if every
+/// config since the question permits the question, and still means the same device by it.
+#[test]
+fn a_conversation_survives_exactly_the_reloads_that_permit_it() {
+    let mut random = Random(0x5DEE_CE66_D123_4567);
+    let mut all = [
+        Device::new("laptop", 1),
+        Device::new("g1", 2),
+        Device::new("g2", 3),
+        Device::new("guest", 4),
+    ];
+    let mut net = Net {
+        now: Instant::now(),
+        nodes: Vec::new(),
+    };
+    let laptop = all[0].clone();
+    net.join(&laptop, laptop.config(&[], &[]));
+    let now = net.now;
+    // The others run software that sends anything.
+    let mut others: HashMap<u64, meshnet_tunnel::Tunnel> = HashMap::new();
+    // Each question, whom it went to, and who that was. `None` once it was closed.
+    let mut asked: Vec<(Request, u64, Option<Identity>)> = Vec::new();
+    let (mut survived, mut closed, mut port) = (0, 0, 10_000);
+    let mut world = random_world(&mut random);
+    for step in 0..600 {
+        match random.below(12) {
+            0 => {
+                let id = 1 + random.below(3);
+                let fresh = Device::new("", 0);
+                match random.below(3) {
+                    0 => all[id].tunnel = fresh.tunnel,
+                    1 => all[id].path = fresh.path,
+                    _ => {
+                        let other = 1 + random.below(3);
+                        (all[id].ip, all[other].ip) = (all[other].ip, all[id].ip);
+                    }
+                }
+                others.remove(&all[id].id);
+            }
+            1..4 => world = random_world(&mut random),
+            _ => {}
+        }
+        // Else an answer could count as a request of its own.
+        world
+            .rules
+            .retain(|(_, destination, _)| *destination != "laptop");
+        // Mostly the same rules for the same places, a little wider or narrower.
+        for rule in &mut world.rules {
+            if rule.2 != "ping" && random.one_in(3) {
+                rule.2 = ["tcp/80", "tcp"][random.below(2)];
+            }
+        }
+        let mut seen: Vec<Rule> = Vec::new();
+        world.rules.retain(|rule| {
+            !seen.contains(rule) && {
+                seen.push(*rule);
+                true
+            }
+        });
+        let config = config_for(&mut random, &laptop, &all, &world);
+        let _ = net.engine(&laptop).apply(now, config.clone()).unwrap();
+        for (request, peer, who) in &mut asked {
+            let permitted = permits(&config, 1, request.to, request.service) == Some(*peer);
+            if !permitted || *who != identity(&config, *peer) {
+                *who = None;
+            }
+        }
+
+        for _ in 0..3 {
+            port += 1;
+            let hosts: Vec<_> = HOSTS
+                .into_iter()
+                .chain(all[1..].iter().map(|d| d.ip))
+                .collect();
+            let request = Request {
+                from: 1,
+                source: laptop.ip,
+                port,
+                to: hosts[random.below(hosts.len())],
+                service: [80, 22][random.below(2)],
+            };
+            let packet = tcp((laptop.ip, port), (request.to, request.service));
+            let peer = permits(&config, 1, request.to, request.service);
+            let sent = net.engine(&laptop).from_tun(now, &packet);
+            assert_eq!(sent.is_ok(), peer.is_some(), "step {step}: {request:?}");
+            if let Some(peer) = peer {
+                asked.push((request, peer, identity(&config, peer)));
+            }
+        }
+        asked.drain(..asked.len().saturating_sub(30));
+
+        for (request, peer, who) in &asked {
+            if identity(&config, *peer).is_none() {
+                assert_eq!(*who, None);
+                continue; // It cannot even send.
+            }
+            let device = &all[*peer as usize - 1];
+            let answer = tcp((request.to, request.service), (laptop.ip, request.port));
+            // A new session where the laptop has forgotten the old one.
+            let output = loop {
+                let other = others
+                    .entry(*peer)
+                    .or_insert_with(|| rogue(device, &laptop, "0.0.0.0/0"));
+                let key = laptop.tunnel.public_key();
+                let connected = other.peer_stats(&key).unwrap().handshake_age.is_some();
+                if connected {
+                    let bytes = other.send(&answer).unwrap().unwrap().bytes;
+                    let output = net
+                        .engine(&laptop)
+                        .from_network(now, device.path_id(), &bytes);
+                    let forgotten = DropReason::Decrypt(ReceiveError::NoSession);
+                    if output.dropped != Some(forgotten) {
+                        break output;
+                    }
+                }
+                *other = net.intruder(device, &laptop);
+                if other.peer_stats(&key).unwrap().handshake_age.is_none() {
+                    // Too many handshakes in this second.
+                    std::thread::sleep(Duration::from_millis(200));
+                    let _ = net.engine(&laptop).tick(now);
+                }
+            };
+            assert_eq!(
+                output.to_tun.is_some(),
+                who.is_some(),
+                "step {step}: the answer to {request:?} from {}: {:?}",
+                device.name,
+                output.dropped
+            );
+            *if who.is_some() {
+                &mut survived
+            } else {
+                &mut closed
+            } += 1;
+        }
+    }
+    println!("{survived} answers got in, {closed} did not");
+    assert!(survived > 500 && closed > 500, "{survived} {closed}");
 }

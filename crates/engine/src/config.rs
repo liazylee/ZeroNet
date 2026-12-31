@@ -113,6 +113,12 @@ pub enum Problem {
     NameIsAddress,
     #[error("{0}")]
     Network(PrefixError),
+    #[error(
+        "{0} cannot be the virtual network: computers keep these addresses for other purposes. Take a private block, for example 10.77.0.0/24"
+    )]
+    ReservedNetwork(Prefix),
+    #[error("a key file entry must be the name of the file, not the key itself")]
+    KeyAsFileName,
     #[error("address must be one IPv4 address; a network behind this device goes into publishes")]
     MalformedAddress,
     #[error("{address} is outside the network {network}")]
@@ -180,10 +186,10 @@ struct RawConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawDevice {
-    name: String,
+    name: Text,
     id: u64,
     address: String,
-    network: String,
+    network: Text,
     tunnel_key_file: PathBuf,
     path_key_file: PathBuf,
     #[serde(default)]
@@ -193,8 +199,8 @@ struct RawDevice {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRelay {
-    address: String,
-    name: String,
+    address: Text,
+    name: Text,
     tls: Option<ClientTls>,
 }
 
@@ -204,8 +210,8 @@ impl TryFrom<RawRelay> for Relay {
     /// Going without TLS must be written down. It never follows from saying nothing.
     fn try_from(raw: RawRelay) -> Result<Self, Self::Error> {
         Ok(Self {
-            address: raw.address,
-            name: raw.name,
+            address: raw.address.0,
+            name: raw.name.0,
             tls: raw.tls.ok_or(
                 "the relay needs a `tls` entry. Copy it from the line that the relay prints when it \
                  starts: tls = [\"sha256:...\"]. Or write tls = \"public-ca\" if it has a \
@@ -218,7 +224,7 @@ impl TryFrom<RawRelay> for Relay {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawPeer {
-    name: String,
+    name: Text,
     id: u64,
     tunnel_key: String,
     path_id: String,
@@ -232,9 +238,56 @@ struct RawPeer {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRule {
-    source: String,
-    destination: String,
-    service: String,
+    source: Text,
+    destination: Text,
+    service: Text,
+}
+
+/// A text that an error or the log may repeat. So it is refused if somebody pasted a key
+/// there, which could be a private one.
+#[derive(Deserialize)]
+#[serde(try_from = "String")]
+struct Text(String);
+
+impl TryFrom<String> for Text {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        if holds_key(&text) {
+            Err(MISPLACED_KEY)
+        } else {
+            Ok(Self(text))
+        }
+    }
+}
+
+const MISPLACED_KEY: &str =
+    "there is a key where none belongs. It is not repeated here, because it may be a private one";
+
+/// 32 bytes in base64, or 64 hexadecimal digits. Private and public keys look the same. The
+/// "=" at the end of base64 may be missing: a double click often leaves it out.
+fn is_key(text: &str) -> bool {
+    text.parse::<PublicKey>().is_ok()
+        || (text.len() == 43 && format!("{text}=").parse::<PublicKey>().is_ok())
+        || text.parse::<PeerId>().is_ok()
+}
+
+/// Whether a key stands anywhere in `text`, as in `tcp/<key>`.
+fn holds_key(text: &str) -> bool {
+    let is_key_of = |length| {
+        let part = move |start| text.get(start..start + length);
+        (0..text.len()).filter_map(part).any(is_key)
+    };
+    // Without its "=", a key must stand alone. Else every long word would hold one.
+    let is_edge = |c: Option<char>| c.is_none_or(|c| !c.is_ascii_alphanumeric());
+    let stands_alone = |start: usize| {
+        text.get(start..start + 43).is_some_and(|part| {
+            is_edge(text[..start].chars().next_back())
+                && is_edge(text[start + 43..].chars().next())
+                && is_key(part)
+        })
+    };
+    is_key_of(44) || is_key_of(64) || (0..text.len()).any(stands_alone)
 }
 
 impl Default for Connection {
@@ -261,13 +314,25 @@ impl FromStr for Config {
         let network: Prefix = raw
             .device
             .network
+            .0
             .parse()
             .map_err(|error| own.error(Problem::Network(error)))?;
+        if !network.is_for_machines() {
+            return Err(own.error(Problem::ReservedNetwork(network)));
+        }
+        // Not a `Text`, as a folder on the way there may be named after a hash.
+        let files = [&raw.device.tunnel_key_file, &raw.device.path_key_file];
+        if files
+            .iter()
+            .any(|file| file.to_str().is_some_and(|text| is_key(text.trim())))
+        {
+            return Err(own.error(Problem::KeyAsFileName));
+        }
         let mut published = Published::new(network);
         let device = Device {
             publishes: published.add(DeviceId(raw.device.id), raw.device.publishes, &own)?,
             address: member_address(&raw.device.address, network, &own)?,
-            name: raw.device.name,
+            name: raw.device.name.0,
             id: DeviceId(raw.device.id),
             network,
             tunnel_key_file: raw.device.tunnel_key_file,
@@ -287,8 +352,9 @@ impl FromStr for Config {
         let mut devices = HashMap::from([(device.name.clone(), device.id)]);
         let mut peers = Vec::with_capacity(raw.peers.len());
         for raw in raw.peers {
-            let entry = Entry::Peer(raw.name.clone());
-            check_name(&raw.name, &entry)?;
+            let name = raw.name.0;
+            let entry = Entry::Peer(name.clone());
+            check_name(&name, &entry)?;
             let peer = Peer {
                 id: DeviceId(raw.id),
                 tunnel_key: raw
@@ -302,7 +368,7 @@ impl FromStr for Config {
                 address: member_address(&raw.address, network, &entry)?,
                 static_addresses: raw.static_addresses,
                 publishes: published.add(DeviceId(raw.id), raw.publishes, &entry)?,
-                name: raw.name,
+                name,
             };
             names.claim(peer.name.clone(), &entry)?;
             ids.claim(peer.id, &entry)?;
@@ -339,30 +405,31 @@ impl FromStr for Config {
         let mut rules: Vec<RuleEntry> = Vec::with_capacity(raw.rules.len());
         for (index, raw) in raw.rules.into_iter().enumerate() {
             let entry = Entry::Rule(index + 1);
-            let source = match devices.get(&raw.source) {
+            let source = match devices.get(&raw.source.0) {
                 Some(&id) => id,
-                None if looks_like_address(&raw.source) => {
-                    return Err(entry.error(Problem::AddressAsSource(raw.source)));
+                None if looks_like_address(&raw.source.0) => {
+                    return Err(entry.error(Problem::AddressAsSource(raw.source.0)));
                 }
-                None => return Err(entry.error(Problem::UnknownDevice(raw.source))),
+                None => return Err(entry.error(Problem::UnknownDevice(raw.source.0))),
             };
-            let destination = match devices.get(&raw.destination) {
+            let destination = match devices.get(&raw.destination.0) {
                 Some(&id) => Destination::Device(id),
-                None if looks_like_address(&raw.destination) => {
-                    let prefix = one_address_or_block(&raw.destination)
+                None if looks_like_address(&raw.destination.0) => {
+                    let prefix = one_address_or_block(&raw.destination.0)
                         .map_err(|error| entry.error(Problem::Network(error)))?;
                     let gateway = published
                         .gateway_to(prefix)
                         .ok_or_else(|| entry.error(Problem::NotPublished(prefix)))?;
                     Destination::Subnet { gateway, prefix }
                 }
-                None => return Err(entry.error(Problem::UnknownDevice(raw.destination))),
+                None => return Err(entry.error(Problem::UnknownDevice(raw.destination.0))),
             };
             let rule = RuleEntry {
                 source,
                 destination,
                 service: raw
                     .service
+                    .0
                     .parse()
                     .map_err(|error| entry.error(Problem::Service(error)))?,
             };
@@ -527,7 +594,8 @@ fn one_address_or_block(text: &str) -> Result<Prefix, PrefixError> {
 }
 
 /// `toml`'s own message quotes the offending line, which could hold a misplaced secret.
-/// This keeps the line number and what was expected, but no values.
+/// This keeps the line number and what was expected, but no values. It may name a field that
+/// does not exist, unless that is a key.
 fn syntax_error(text: &str, error: &toml::de::Error) -> ConfigError {
     let start = error.span().map_or(0, |span| span.start);
     let line = 1 + text.bytes().take(start).filter(|&b| b == b'\n').count();
@@ -539,6 +607,11 @@ fn syntax_error(text: &str, error: &toml::de::Error) -> ConfigError {
             None => kind.to_owned(),
         },
         _ => message.to_owned(),
+    };
+    let message = if holds_key(&message) {
+        MISPLACED_KEY.to_owned()
+    } else {
+        message
     };
     ConfigError::Syntax { line, message }
 }

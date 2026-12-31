@@ -46,7 +46,7 @@ Planned: an agent that asks the control server instead of reading a file, a web 
 
 ## Getting started
 
-You need a recent stable [Rust toolchain](https://rustup.rs/) with support for the 2024 edition.
+You need a recent stable [Rust toolchain](https://rustup.rs/) with support for the 2024 edition, and a C compiler (on Ubuntu: `sudo apt install build-essential`).
 
 ```sh
 git clone https://github.com/liazylee/ZeroNet.git
@@ -66,7 +66,7 @@ Follow a laptop reaching one machine on a factory network:
 cargo run -p meshnet-policy --example site_access
 ```
 
-These examples run in memory and change nothing on your system. The live demos, including three complete devices behind simulated routers (`apps/agent/lab/demo.sh`), need Linux and root; each [feature page](docs/features/) gives the commands and expected output.
+These examples run in memory and change nothing on your system. The live demos, including three complete devices behind simulated routers, need Linux and Docker: `tests/network-lab/run.sh` runs them all. Each [feature page](docs/features/) gives the commands and expected output.
 
 ## Project layout
 
@@ -88,6 +88,7 @@ These examples run in memory and change nothing on your system. The live demos, 
 | `apps/control` | Control server |
 | `contracts/` | The control server's interfaces and the agent's status, for other programs |
 | `db/migrations/` | The form of the control server's database, and the rules that always hold |
+| `tests/network-lab/` | Runs the live demos in containers, without root |
 | `docs/` | Feature guides and the original design |
 | `records/decisions/` | Options compared before building, and why one was chosen |
 

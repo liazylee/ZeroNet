@@ -38,9 +38,13 @@ Smaller things, each explained on its page:
 |---|---|
 | UDP answers over 1252 bytes from a machine behind a gateway are lost. This matters for cameras | [07](features/07-subnet-gateway.md) |
 | Direct test messages show the sender's path id to anybody on the way | [08](features/08-relay-tls.md) |
-| Somebody who keeps breaking a connection can fill the agent's log with `path is` and `no path` lines | [08](features/08-relay-tls.md) |
+| Somebody who keeps breaking a connection can fill the agent's log with `path is` and `no path` lines, about nine times faster if there is no relay | [08](features/08-relay-tls.md) |
+| The relay's log grows by about 100 MB a day for 40 connected pairs, also when nobody uses them | [02](features/02-finding-a-path.md) |
+| On IPv6 paths with small packets, full packets can still be lost while the path counts as good | [02](features/02-finding-a-path.md) |
+| `meshnet status` and `diagnose` do not show that another program closed the way into the virtual card. Only the log does | [05](features/05-agent.md) |
+| An `unreachable` or `blackhole` route in the table `default` keeps the way to a published network closed, though the kernel would ask it last | [07](features/07-subnet-gateway.md) |
 | If the clocks of two devices were both set back, an attacker with recordings can keep them apart | [04](features/04-engine.md) |
-| No real network card yet on Windows, none at all on macOS; nothing tried on the real internet | [05](features/05-agent.md) |
+| No real network card yet on Windows, none at all on macOS; nothing tried on the real internet. Since the move to Linux at the end of 2026, new code is only compiled for Windows, not run there | [05](features/05-agent.md) |
 | No system service, no installer, no web page | [plan](TODO/12-开发顺序与验证计划.md) |
 
 One test has an unexplained failure in its past: `an_edited_file_takes_access_away_and_a_broken_one_changes_nothing` in `apps/agent` failed 12 times in one series of 1,500 runs under load ("no packet arrived"), and never in more than 4,000 runs since. If you see it, keep the output.
@@ -59,30 +63,41 @@ A feature is finished only when its page is, and its commands have been run as w
 
 ## The test lab
 
-`MeshNetLab` is an Ubuntu system in WSL2 where we can be root, create virtual network cards, and simulate routers with network namespaces. From PowerShell: `wsl -d MeshNetLab -u root`. The repository is at `/mnt/c/Users/ADMIN/Documents/jobs/MeshNet`; Rust is in `/root/.cargo/bin`.
+The demos create virtual network cards and simulate routers with network namespaces, which needs root. `tests/network-lab/run.sh` gives them that without touching your computer: each runs in a Docker container of its own, without a network and with the repository read-only.
+
+```sh
+tests/network-lab/run.sh                 # all seven, side by side, about a minute after the first build
+tests/network-lab/run.sh agent outage    # one of them, with its option
+tests/network-lab/run.sh shell           # a root shell in the lab
+```
+
+You need Linux, a Rust toolchain from [rustup](https://rustup.rs) and [Docker](https://docs.docker.com/engine/install/). After a fresh installation, `sudo usermod -aG docker $USER` and a new login let you use it. Whoever may use Docker is as powerful as root. The kernel is your own; it loads modules such as `nf_tables`, or WireGuard for `tunnel kernel`, when a demo asks for them.
+
+What is built stays in a Docker volume, 1 to 3 GB for each copy of the repository, also after a git worktree is deleted. This removes the one of the copy you are in, and without the last part of the filter those of all copies:
+
+```sh
+docker volume ls -q --filter "label=meshnet-lab=$PWD" | xargs -r docker volume rm
+```
+
+Without Docker, for example in a virtual machine, root can run the scripts directly. Root itself needs Rust then, and on Ubuntu 24.04 the packages that `tests/network-lab/Dockerfile` lists: `bash apps/agent/lab/demo.sh`. They build into `/root/meshnet-target`, which stays until you delete it.
+
+Until the end of 2026 the lab was an Ubuntu in WSL2 with kernel 5.15, and the outputs on the feature pages are from there unless they say otherwise.
 
 Traps we found:
+- A new network namespace starts with the IPv4 settings of the **computer**, not with the kernel's defaults. Where Docker runs, forwarding is on, so every simulated laptop is a router. Our demos switch it off first. WSL hid this.
 - A simulated router must **drop** uninvited incoming packets in its `input` chain, or hole punching fails for a reason real routers don't have.
-- This kernel has no `netem`. Packet loss can be made with an nft rule (`numgen random mod 100 < 5 drop`); delay must be injected in our own test code.
+- The WSL kernel has no `netem`, so packet loss is made with an nft rule (`numgen random mod 100 < 5 drop`), and delay is injected in our own test code.
 - The clock in WSL can jump. We measured 12.5 seconds ahead for a tenth of a second, every five seconds. Measure time with `/proc/uptime`, not the time of day, and suspect the clock when a test fails once in fifty runs.
 - Network namespaces do not separate processes: `pkill` in one also hits programs in the others.
+- Two fixed durations that should overlap will one day not, on a busy computer. Let one end the other.
 
-## Running everything on another computer
+## Running the tests
 
-**Tests**, on Linux, macOS or Windows, with a stable [Rust](https://rustup.rs) and a C compiler:
+On Linux, macOS or Windows, with a stable [Rust](https://rustup.rs) and a C compiler:
 
 ```sh
 cargo test --workspace
 cargo test --release --workspace -- --ignored   # the slow ones, about four minutes
-```
-
-**Demos**, only on Linux and only as root, best in a virtual machine. They create network namespaces and remove them again. Root itself needs Rust. On Ubuntu 24.04:
-
-```sh
-apt install build-essential nftables iproute2 iputils-ping tcpdump conntrack iperf3 curl openssl python3 python3-cryptography
-for demo in crates/tunnel crates/connectivity crates/gateway apps/relay apps/agent apps/control apps/cli; do
-    bash $demo/lab/demo.sh || echo "FAILED: $demo"
-done
 ```
 
 On macOS nothing has ever been run. The compiler accepts everything for Apple Silicon. `meshnet-agent run` says that it is not supported there.

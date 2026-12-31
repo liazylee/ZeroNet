@@ -1,7 +1,7 @@
 //! The rules, as text for the program `nft`. Everything in the text comes from checked
 //! types, so nothing else can get into it.
 
-use std::{fmt, fmt::Write, str::FromStr};
+use std::{fmt, fmt::Write, net::Ipv4Addr, str::FromStr};
 
 use meshnet_ipam::Prefix;
 use thiserror::Error;
@@ -40,6 +40,8 @@ impl fmt::Display for CardName {
 pub struct Mesh {
     pub card: CardName,
     pub network: Prefix,
+    /// This computer's own address in there.
+    pub address: Ipv4Addr,
 }
 
 /// A network of real machines, and the card that leads to it.
@@ -61,10 +63,20 @@ pub fn removal() -> &'static str {
 /// The whole table, replacing an older one in a single step.
 ///
 /// `guarded` are cards that forward only because we switched it on. Machines there could
-/// now use this computer as a router to its other networks, which they could not before.
+/// now use this computer as a router, which they could not before: into its other networks,
+/// but also out by the same card, under its name and past whatever stops them there.
 /// So whatever comes from there goes into the mesh as an answer, or nowhere.
+///
+/// The exception is a bridge. The kernel may show us what its own ports say to each other,
+/// which is nothing that we have made possible. We do not tell that from routing by the same
+/// card, so on a bridge that stays open. The rule must name what is allowed:
+/// `iifkind != "bridge"` is never true for a real network card, as that has no kind at all.
 pub fn render(mesh: &Mesh, lans: &[Lan], guarded: &[&CardName]) -> String {
-    let Mesh { card, network } = mesh;
+    let Mesh {
+        card,
+        network,
+        address,
+    } = mesh;
     let mut accept = String::new();
     let mut hide = String::new();
     for Lan { card: lan, prefix } in lans {
@@ -74,11 +86,19 @@ pub fn render(mesh: &Mesh, lans: &[Lan], guarded: &[&CardName]) -> String {
     }
     let mut guard = String::new();
     for lan in guarded {
-        let _ = writeln!(guard, r#"        iifname "{lan}" counter drop"#);
+        let _ = writeln!(
+            guard,
+            r#"        iifname "{lan}" meta iifkind "bridge" oifname "{lan}" counter accept
+        iifname "{lan}" counter drop"#
+        );
     }
     // Virtual addresses come out of the mesh card, where the engine has checked them, or from
     // this computer itself. Anybody else only claims to have one. This is decided first of
     // all, so it protects what we forward, and also the programs on this computer.
+    //
+    // What was sent to this computer's own virtual address can still be forwarded: Docker
+    // gives it to a container. The engine has allowed exactly that address and port, and
+    // Docker's own rules decide about the rest.
     //
     // The policies must be "accept": the chains see all packets of this computer, not only
     // ours. `forward` runs before the usual ones (priority 0), so that its counters also show
@@ -91,7 +111,8 @@ pub fn render(mesh: &Mesh, lans: &[Lan], guarded: &[&CardName]) -> String {
     }}
     chain forward {{
         type filter hook forward priority filter - 5; policy accept;
-{accept}        oifname "{card}" ct state established,related counter accept
+{accept}        iifname "{card}" ct status dnat ct original ip daddr {address} counter accept
+        oifname "{card}" ct state established,related counter accept
         iifname "{card}" counter drop
         oifname "{card}" counter drop
 {guard}    }}
@@ -112,6 +133,7 @@ mod tests {
         let mesh = Mesh {
             card: "meshnet0".parse().unwrap(),
             network: "10.77.0.0/24".parse().unwrap(),
+            address: "10.77.0.10".parse().unwrap(),
         };
         let lan = |card: &str, prefix: &str| Lan {
             card: card.parse().unwrap(),
@@ -132,9 +154,11 @@ table ip meshnet {
         type filter hook forward priority filter - 5; policy accept;
         iifname "meshnet0" oifname "eth0" ip saddr 10.77.0.0/24 ip daddr 192.168.10.0/24 counter accept
         iifname "meshnet0" oifname "eth1.7" ip saddr 10.77.0.0/24 ip daddr 172.16.5.8/32 counter accept
+        iifname "meshnet0" ct status dnat ct original ip daddr 10.77.0.10 counter accept
         oifname "meshnet0" ct state established,related counter accept
         iifname "meshnet0" counter drop
         oifname "meshnet0" counter drop
+        iifname "eth0" meta iifkind "bridge" oifname "eth0" counter accept
         iifname "eth0" counter drop
     }
     chain postrouting {

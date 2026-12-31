@@ -7,6 +7,9 @@ use meshnet_telemetry::{Clash, Overlap, Text};
 
 use crate::local_networks::LocalNetwork;
 
+/// Of the route that the system makes itself when a card gets an address.
+const OUR_METRIC: u32 = 0;
+
 /// `ours` is the virtual network, `others` must not contain it.
 pub fn find(ours: Prefix, others: &[LocalNetwork]) -> Vec<Clash> {
     // One virtual network and one computer, so the numbers do not matter.
@@ -30,19 +33,23 @@ pub fn find(ours: Prefix, others: &[LocalNetwork]) -> Vec<Clash> {
             },
         })
     };
-    others.iter().filter_map(clash).collect()
+    let others = others
+        .iter()
+        .filter(|other| other.competes_with(ours.prefix, OUR_METRIC));
+    others.filter_map(clash).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::local_networks::Reach;
 
     #[test]
     fn only_overlapping_networks_clash_and_the_smaller_one_wins() {
         let network = |prefix: &str| LocalNetwork {
             prefix: prefix.parse().unwrap(),
             interface: Some("eth0".into()),
-            attached: true,
+            reach: Reach::Attached,
         };
         let others = [
             "10.0.0.0/8",
@@ -64,5 +71,20 @@ mod tests {
                 ("10.77.0.64/26".into(), Overlap::InsideOurs, true),
             ]
         );
+    }
+
+    /// Somebody wants these packets never to leave in clear text. That is no clash.
+    #[test]
+    fn a_safety_net_under_the_virtual_network_is_no_clash() {
+        let ours: Prefix = "10.77.0.0/24".parse().unwrap();
+        let clashes = |metric| {
+            let hole = LocalNetwork {
+                prefix: ours,
+                interface: None,
+                reach: Reach::Nowhere { metric },
+            };
+            find(ours, &[hole]).len()
+        };
+        assert_eq!((clashes(0), clashes(4_278_198_272)), (1, 0));
     }
 }

@@ -49,6 +49,8 @@ Say a laptop must reach one machine at a factory. Three things can go wrong:
 
 **E answers.** No rule lets E talk to B, and none is needed: the answer is an exact mirror of a remembered flow. A flow is forgotten after a period of silence.
 
+One packet is never an answer, even if it is such a mirror: the one that opens a TCP connection (it carries the mark SYN, without ACK). It always needs a rule. Otherwise E could keep the flow alive with empty answers, and days later connect to whatever program on B uses that port by then.
+
 **The rule is revoked.** Flows that depended on it close at once, even in the middle of a download. If another rule also permits a flow, it continues under that one.
 
 ### When do two blocks conflict?
@@ -74,15 +76,16 @@ Choices made while building:
 - **Released addresses rest.** Other machines may still believe `10.10.0.3` is B. The caller says until when. Never-used addresses are handed out first.
 - **Impossible rules cannot be written.** Ping has no ports, so the type for ping has nowhere to put one. `ping/443` fails when it is read, not when it is used.
 - **No route broader than `/8`.** Refusing only `0.0.0.0/0` is not enough: publishing `0.0.0.0/1` and `128.0.0.0/1` captures the whole internet too.
+- **One call takes away everything that goes at the same time.** Each such call looks at every open flow, and no packet is decided meanwhile.
 - **When unsure, deny.** A large packet can be split into fragments, and only the first carries the ports. A rule about port 443 cannot judge the others, so they are refused.
 
 ## 4. Try it yourself
 
-You need Rust. Run these in PowerShell from the repository root.
+You need Rust. Run these from the repository root.
 
 ### The factory story
 
-```powershell
+```sh
 cargo run -q -p meshnet-policy --example site_access
 ```
 
@@ -134,16 +137,15 @@ Look at the two lines where C sends a packet. In the second, C copied B's addres
 
 ### The tests
 
-```powershell
+```sh
 cargo test -p meshnet-ipam -p meshnet-policy
-wsl -d MeshNetLab -u root -- env CARGO_TARGET_DIR=/root/target-policy /root/.cargo/bin/cargo test -p meshnet-ipam -p meshnet-policy
 ```
 
-The first runs on Windows, the second in the [Linux lab](../README.md#the-test-lab). Each should report 30 passed tests: 7 + 7 for `ipam`, 11 + 5 for `policy`.
+On Linux or Windows, it should report 34 passed tests: 8 + 7 for `ipam`, 13 + 6 for `policy`.
 
 ### Is it fast enough?
 
-```powershell
+```sh
 cargo run -q --release -p meshnet-policy --example timing
 ```
 
@@ -161,7 +163,7 @@ conflict check, 300 routes          6814.1 ns   (slowest run 10972.6)
 
 Your numbers will differ. These are from Windows 11 on an Intel i9-12900KS while other builds were running, and Windows runs varied by about a factor of two. The same program in the Linux lab, on the same computer, took 268 ns for the slowest "allow" and 1.7 µs for the conflict check.
 
-What it means: a full 1 Gbit/s connection carries about 89,000 large packets per second, one every 11 µs (11,000 ns). Across all our runs, the worst typical decision, with 299 rules to scan, took 0.2 to 1.1 µs. **For a few hundred peers a plain scan is fast enough.** Revoking a rule with 50,000 open flows took 10 to 45 ms, and no packet can be decided during that pause.
+What it means: a full 1 Gbit/s connection carries about 89,000 large packets per second, one every 11 µs (11,000 ns). Across all our runs, the worst typical decision, with 299 rules to scan, took 0.2 to 1.1 µs. **For a few hundred peers a plain scan is fast enough.** Revoking a rule with 50,000 open flows took 10 to 45 ms, and no packet can be decided during that pause. A new config costs one such pause, however much it changes: with 299 peers and as many rules replaced, 19 ms on Linux. It used to be one pause for each rule, 1.6 seconds in all.
 
 ## 5. What works, what doesn't, what is unproven
 
@@ -173,6 +175,7 @@ What it means: a full 1 Gbit/s connection carries about 89,000 large packets per
 | Small pools are right: `/30` and `/31` hold one device, `/32` is refused | Filled each one completely |
 | All five conflict cases, and order never matters | One test per case, then every pair of blocks among 32 addresses |
 | Default deny, exact replies, expiry, revocation | One test each, then 100,000 random steps against a simple model |
+| Only a rule lets a TCP connection be opened | Every combination of the eight TCP flags, and in the random steps |
 | Reading a packet never crashes | 2 million random or damaged packets, and one captured from a real `ping` |
 
 **Does not work yet:**
@@ -182,6 +185,7 @@ What it means: a full 1 Gbit/s connection carries about 89,000 large packets per
 - **IPv4 only.** Of the protocols, only TCP, UDP and ping can be allowed.
 - **Network error messages are refused**, including "your packet is too big". Some connections could stall until that is handled.
 - **E cannot start a conversation with B.** It has no identity of its own to put in a rule.
+- **With UDP, an answer and a new question look the same.** Whoever was asked can keep the flow open by sending at least once in each period, and so reach whatever program uses that port of the asker later. Nothing else is open to it: not another port, and not another machine.
 - **Closed TCP connections are not noticed.** Their flow stays until it times out.
 - **No limit per device.** One permitted device could fill the flow table and block new flows for everyone.
 - **An approved route is not checked here.** For this part, a rule can name any block behind a gateway. The [config](04-engine.md#3-the-config-file) allows only blocks that this gateway publishes. Whether it may publish them, nobody decides yet. The [control server](06-control-server.md) shall do that one day, but does not know such blocks so far.

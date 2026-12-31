@@ -2,9 +2,13 @@
 
 use meshnet_telemetry::{
     Lan, LanState, Location, Path, Peer, Relay, RelayProblemKind, RelayState, Session, Status,
+    printable,
 };
 
-use crate::view::duration;
+use crate::{
+    shell,
+    view::{duration, width},
+};
 
 /// How long things may take after a start before their absence means something.
 const STARTING: u64 = 15;
@@ -54,11 +58,15 @@ fn problem(about: impl ToString, seen: impl Into<String>, advice: &str) -> Findi
 }
 
 pub fn not_running(place: &Location) -> Finding {
-    let seen = format!("not running: nobody answers at {place}");
+    let seen = format!(
+        "not running: nobody answers at {}",
+        printable(&place.to_string())
+    );
+    let run = shell::meshnet_agent(&format!("run <config>{}", shell::socket_option(place)));
     let start = if cfg!(windows) {
-        "start it in a terminal opened with \"Run as administrator\": meshnet-agent run <config>"
+        format!("start it in a terminal opened with \"Run as administrator\": {run}")
     } else if cfg!(target_os = "linux") {
-        "start it: sudo meshnet-agent run <config>"
+        format!("start it: sudo {run}")
     } else {
         let advice = "nothing: the agent does not run on this operating system yet, only on \
                       Linux and Windows";
@@ -103,8 +111,11 @@ fn agent(status: &Status) -> Vec<Finding> {
         all.push(problem(
             "config",
             "the file was changed, but the agent cannot use it. The old one stays in force",
-            "run meshnet-agent check <config>, which names the mistake. If it finds none, the \
-             change needs a restart of the agent",
+            &format!(
+                "run {}, which names the mistake. If it finds none, the change needs a restart \
+                 of the agent",
+                shell::meshnet_agent("check <config>")
+            ),
         ));
     }
     all
@@ -205,7 +216,7 @@ fn stun(status: &Status) -> Option<Finding> {
         None if status.agent.uptime_seconds < STARTING => return None,
         None => note(
             about,
-            format!("the STUN server {server} has not answered"),
+            format!("the STUN server {server} does not answer"),
             "check the server, and that UDP may leave this network. Until then peers may be \
              reached only over the relay",
         ),
@@ -233,6 +244,11 @@ fn peer(peer: &Peer, status: &Status) -> Finding {
         } else if peer.last_answer_seconds.is_some() {
             "look at that computer: is it on, does it have internet, does its agent run? \
              There, too, meshnet diagnose helps"
+        } else if status.relay.is_none() {
+            "without a relay, one of the two must know where the other is: add \
+             `static_addresses` to the [[peers]] entry, here or there, or set up a relay. If that \
+             is done, check that the agent runs there, and that each config has the other's \
+             tunnel_key and path_id"
         } else {
             "check that the agent runs there, that each config has the other's tunnel_key and \
              path_id, and that the relay allows this pair"
@@ -338,7 +354,9 @@ fn losses(status: &Status) -> Vec<Finding> {
              and the relay",
         ),
         (
-            dropped.sending_too_fast + dropped.arriving_too_fast,
+            dropped
+                .sending_too_fast
+                .saturating_add(dropped.arriving_too_fast),
             "dropped, because they came faster than this computer could handle",
             "nothing: programs notice and slow down. If transfers are too slow, give this \
              computer less to do",
@@ -404,8 +422,7 @@ pub fn problem_count(problems: usize) -> String {
 }
 
 pub fn report(findings: &[Finding]) -> String {
-    let width = findings.iter().map(|f| f.about.chars().count()).max();
-    let width = width.unwrap_or(0);
+    let width = width(findings.iter().map(|finding| finding.about.as_str()));
     let mut text = String::new();
     for finding in findings {
         let level = match finding.level {
@@ -501,8 +518,24 @@ mod tests {
         expect(
             &after(never(60)),
             "Problem server: has never answered",
-            "tunnel_key and path_id",
+            "that the relay allows this pair",
         );
+    }
+
+    #[test]
+    fn without_a_relay_nobody_is_told_to_look_at_it() {
+        let found = after(|status| {
+            status.relay = None;
+            status.peers[0].last_answer_seconds = None;
+            status.peers[0].path = None;
+            status.peers[0].session = Session::Missing { for_seconds: 60 };
+        });
+        let [_, peer] = &found[..] else {
+            panic!("{found:#?}")
+        };
+        assert!(peer.starts_with("Problem server: has never answered"));
+        assert!(peer.contains("`static_addresses`"), "{peer}");
+        assert!(!peer.contains("relay allows"), "{peer}");
     }
 
     #[test]

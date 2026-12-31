@@ -14,6 +14,10 @@ struct State {
     said: Vec<String>,
     fails: Option<&'static str>,
     blockers: Vec<Blocker>,
+    /// Another program has removed this device's address from the card.
+    no_address: bool,
+    /// Or the route to the virtual network.
+    no_way_in: bool,
 }
 
 #[derive(Clone, Default)]
@@ -49,13 +53,32 @@ impl Fake {
             .map(|(prefix, card, attached)| LocalNetwork {
                 prefix: prefix.parse().unwrap(),
                 interface: Some((*card).into()),
-                attached: *attached,
+                reach: match attached {
+                    true => Reach::Attached,
+                    false => Reach::Router,
+                },
             });
         self.with(|state| state.networks = networks.collect());
     }
 }
 
 impl System for Fake {
+    fn restore_address(&mut self) -> io::Result<bool> {
+        if !self.with(|state| state.no_address) {
+            return Ok(false);
+        }
+        self.ask("address", String::new())?;
+        // The route comes with it.
+        self.with(|state| (state.no_address, state.no_way_in) = (false, false));
+        Ok(true)
+    }
+
+    fn restore_way_in(&mut self) -> io::Result<()> {
+        self.ask("way in", String::new())?;
+        self.with(|state| state.no_way_in = false);
+        Ok(())
+    }
+
     fn local_networks(&mut self) -> io::Result<Vec<LocalNetwork>> {
         self.with(|state| match state.fails {
             Some("networks") => Err(io::Error::other("no")),
@@ -64,7 +87,13 @@ impl System for Fake {
     }
 
     fn own_routes(&mut self) -> io::Result<BTreeSet<Prefix>> {
-        Ok(self.with(|state| state.routes.clone()))
+        Ok(self.with(|state| {
+            let mut routes = state.routes.clone();
+            if !state.no_way_in {
+                routes.insert("10.77.0.0/24".parse().unwrap());
+            }
+            routes
+        }))
     }
 
     fn add_route(&mut self, to: Prefix) -> io::Result<()> {
@@ -224,6 +253,43 @@ fn the_computers_own_network_goes_first_whenever_it_appears() {
     }
 }
 
+/// Such a route has the better number, so ours would be there and do nothing.
+#[test]
+fn a_route_that_throws_the_same_addresses_away_goes_first_too() {
+    let fake = Fake::default();
+    let throws_away = |prefix: &str, metric| {
+        fake.with(|state| {
+            state.networks = vec![LocalNetwork {
+                prefix: prefix.parse().unwrap(),
+                interface: None,
+                reach: Reach::Nowhere { metric },
+            }];
+        });
+    };
+    let mut lookout = lookout(&fake, config(&[], &[LAN]));
+    for prefix in [LAN, "192.168.10.128/25"] {
+        throws_away(prefix, 0);
+        lookout.look().unwrap();
+        assert_eq!(fake.asked(), ["forward "], "no route");
+        let why = format!(
+            "192.168.10.0/24: not reachable through gate, because a route of this computer throws away what goes to {prefix}. Its own routes go first"
+        );
+        assert_eq!(fake.said(), [why]);
+    }
+    // Ours is the smaller one, and wins. Or it has the better number.
+    for (prefix, metric) in [("192.168.0.0/16", 0), (LAN, 4_278_198_272)] {
+        throws_away(prefix, metric);
+        lookout.look().unwrap();
+        assert_eq!(
+            fake.said(),
+            ["192.168.10.0/24: the way there is through gate"]
+        );
+        throws_away(LAN, 0);
+        lookout.look().unwrap();
+        assert_eq!(fake.said().len(), 1);
+    }
+}
+
 #[test]
 fn a_route_that_somebody_deletes_is_put_back() {
     let fake = Fake::default();
@@ -246,6 +312,64 @@ fn a_route_that_somebody_deletes_is_put_back() {
     lookout.look().unwrap();
     assert_eq!(fake.asked(), ["exclude 10.77.0.0", "forward "]);
     assert_eq!(fake.said(), [""; 0]);
+}
+
+/// Otherwise packets for other devices would leave this computer as they are.
+#[test]
+fn the_way_into_the_virtual_network_is_put_back() {
+    let fake = Fake::default();
+    let mut lookout = lookout(&fake, config(&[], &[]));
+    let program = "10.77.0.0/24: another program had";
+    let address =
+        format!("{program} changed the address of the card meshnet0. It is 10.77.0.2 again");
+    let route = format!("{program} deleted the route. It is back");
+    lookout.look().unwrap();
+    assert_eq!(
+        (fake.asked(), fake.said()),
+        (vec!["forward ".into()], vec![])
+    );
+
+    for _ in 0..2 {
+        fake.with(|state| (state.no_address, state.no_way_in) = (true, true));
+        lookout.look().unwrap();
+        lookout.look().unwrap();
+        assert_eq!(fake.asked(), ["address ", "forward ", "forward "]);
+        assert_eq!(fake.said(), [address.as_str()], "once for each time");
+        fake.with(|state| state.no_way_in = true);
+        lookout.look().unwrap();
+        lookout.look().unwrap();
+        assert_eq!(fake.asked(), ["way in ", "forward ", "forward "]);
+        assert_eq!(fake.said(), [route.as_str()]);
+    }
+
+    // The card is down. That can last, and it is said once.
+    fake.with(|state| (state.no_way_in, state.fails) = (true, Some("way in")));
+    for _ in 0..3 {
+        lookout.look().unwrap();
+        assert_eq!(fake.asked(), ["way in ", "forward "], "tried each time");
+    }
+    let why =
+        "As long as this lasts, packets for other devices may leave this computer UNENCRYPTED";
+    let line = format!("10.77.0.0/24: cannot add the route: no. {why}");
+    assert_eq!(fake.said(), [line]);
+    // It is up again, and the system itself has put the route back.
+    fake.with(|state| state.no_way_in = false);
+    for _ in 0..2 {
+        lookout.look().unwrap();
+    }
+    assert_eq!(
+        fake.said(),
+        ["10.77.0.0/24: the way into the card is open again"]
+    );
+
+    fake.with(|state| (state.no_address, state.fails) = (true, Some("address")));
+    for _ in 0..2 {
+        lookout.look().unwrap();
+    }
+    fake.with(|state| state.fails = None);
+    lookout.look().unwrap();
+    let line = format!("10.77.0.0/24: cannot give the card its address back: no. {why}");
+    assert_eq!(fake.said(), [line, address]);
 }
 
 #[test]
@@ -478,7 +602,8 @@ async fn publishing_without_linux_is_refused_with_a_reason() {
         exclude: Vec::new(),
     });
     let excluder = endpoint.await.unwrap().excluder();
-    let mut computer = ThisComputer::new(&config(&[LAN], &[]), excluder, drop).unwrap();
+    let mut computer =
+        ThisComputer::new(&config(&[LAN], &[]), excluder, || Ok(false), drop).unwrap();
     assert!(computer.forward(&[]).is_ok());
     let lan = Lan {
         card: "eth0".parse().unwrap(),

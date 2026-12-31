@@ -4,6 +4,7 @@
 //! number, `tag`, that the kernel keeps for whoever needs one and does not use itself. So
 //! the note cannot outlive the card, or be taken for a note about another one. Whoever
 //! finds such a note at the start knows that the last run was killed, and puts things back.
+//! Only the note for all cards together can come from elsewhere, see [`Gateway::withdraw`].
 //!
 //! ```text
 //! publish:   note --> rules --> forwarding on
@@ -218,7 +219,8 @@ impl<N: Nft> Gateway<N> {
     /// Forwards to exactly these LANs. Call it again when they change, and from time to
     /// time: it repairs what others changed.
     ///
-    /// After [`Error::TagInUse`], nothing is changed and nothing is forwarded.
+    /// After [`Error::TagInUse`], nothing is changed and nothing is forwarded. Nor is it if the
+    /// rules cannot be sent and the old ones may be gone.
     pub fn publish(&mut self, lans: &[Lan]) -> Result<Report, Error> {
         if lans.is_empty() {
             self.withdraw()?;
@@ -235,9 +237,7 @@ impl<N: Nft> Gateway<N> {
             return Err(error);
         }
 
-        let seen = self.nft.list().and_then(|listing| {
-            foreign::read(&listing, &self.mesh.card).map_err(|e| Error::Nft(e.to_string()))
-        });
+        let seen = self.look();
         let mut restored = false;
         if self.in_force.is_some() && seen.as_ref().is_ok_and(|seen| !seen.own_table) {
             self.in_force = None;
@@ -254,7 +254,12 @@ impl<N: Nft> Gateway<N> {
                 self.changed.remove(card);
             }
         }
-        self.set_tag(ALL_CARDS, MARK | i32::from(self.in_force.is_some()))?;
+        // Also those of a killed process that nobody could look for so far.
+        let may_be_there = match &seen {
+            Ok(seen) => seen.own_table,
+            Err(_) => self.in_force.is_some() || self.tag(ALL_CARDS)? == MARK | 1,
+        };
+        self.set_tag(ALL_CARDS, MARK | i32::from(may_be_there))?;
         let mut guarded = Vec::new();
         for card in &used {
             // A card that was pulled out and put back is another one, as it comes.
@@ -275,10 +280,17 @@ impl<N: Nft> Gateway<N> {
             }
         }
 
-        // Never forward without the rules.
+        // Never forward without the rules. If nobody can tell whether they are still there,
+        // they are sent again: an nft without JSON cannot list them.
         let text = ruleset::render(&self.mesh, lans, &guarded);
-        if self.in_force.as_ref() != Some(&text) {
-            self.nft.apply(&text)?;
+        if seen.is_err() || self.in_force.as_ref() != Some(&text) {
+            if let Err(error) = self.nft.apply(&text) {
+                if !seen.is_ok_and(|seen| seen.own_table) {
+                    // What fails here fails again at the next look, or at the end.
+                    let _ = self.withdraw();
+                }
+                return Err(error);
+            }
             self.in_force = Some(text);
             self.set_tag(ALL_CARDS, MARK | 1)?;
         }
@@ -300,26 +312,48 @@ impl<N: Nft> Gateway<N> {
         };
         // Any trace of ours will do. Somebody may have overwritten one of them.
         let changed = self.all_changed()?;
-        if !is_ours(state) && changed.is_empty() && self.in_force.is_none() {
-            return Ok(false);
+        let mut put_back = true;
+        if changed.is_empty() && self.in_force.is_none() {
+            if !is_ours(state) {
+                return Ok(false);
+            }
+            // Only the tag for all cards. A new network namespace begins with a copy of what
+            // the first one has there, so it may be about a gateway in that one. Whether
+            // there is anything of ours here, only the rules can tell.
+            put_back = match self.look().map(|seen| seen.own_table) {
+                Ok(false) => {
+                    self.clear_tag(ALL_CARDS)?;
+                    return Ok(false);
+                }
+                // The tag stays for a start that can look.
+                Err(Error::NftMissing) => return Ok(false),
+                found => found.is_ok(),
+            };
         }
         let everywhere = self.forwards_everywhere()?;
         for (card, before) in &changed {
             self.set_forwarding(card, before.followed(everywhere).card)?;
         }
         let removed = self.nft.apply(ruleset::removal());
+        // These notes have done their work. The one for all cards stays until the rules are
+        // certainly gone.
+        for card in changed.keys() {
+            self.clear_tag(&card.to_string())?;
+        }
+        self.changed.clear();
         // If they never were in force, that may be because nft is missing or does not work.
         // Then there is nothing to remove either.
         if state != MARK || self.in_force.is_some() {
             removed?;
         }
         self.in_force = None;
-        for card in changed.keys() {
-            self.clear_tag(&card.to_string())?;
-        }
-        self.changed.clear();
         self.clear_tag(ALL_CARDS)?;
-        Ok(true)
+        Ok(put_back)
+    }
+
+    fn look(&mut self) -> Result<foreign::Seen, Error> {
+        let listing = self.nft.list()?;
+        foreign::read(&listing, &self.mesh.card).map_err(|error| Error::Nft(error.to_string()))
     }
 
     /// Whether every place for a note is free, or has one of ours.
