@@ -57,7 +57,7 @@ The time is in milliseconds since 1970, the nonce 32 lowercase hexadecimal digit
 | path and query exactly as sent | |
 | SHA-256 of the body, in hexadecimal digits, also if it is empty | |
 
-Believe no answer without the right code, not even a refusal. Only an answer to a request without a readable header has none. If the refusal is `clock`, sign again with its `server_time` and a new nonce, as [devices do](../device-sync/README.md#every-request-is-signed).
+Believe no answer without the right code, not even a refusal. Only two kinds have none: the answer to a request without a readable header, and 404 `no_such_page` or 405 for a page that does not exist. If the refusal is `clock`, sign again with its `server_time` and a new nonce, as [devices do](../device-sync/README.md#every-request-is-signed).
 
 An example: token `meshnet-admin-example`, time `1798628400000`, nonce `000102030405060708090a0b0c0d0e0f`, `POST /v1/admin/rules?x=1` with the body `{}`. The code of the request begins with `d7f2ef66`, and that of the answer `200` with the body `{}` with `f9562cc9`.
 

@@ -70,7 +70,7 @@ The server restarts, or the tunnel drops, and in that moment another program tak
 
 Our first repair was half of one. The page asked "show me that you know the token" before each request, and sent the token if the answer was right. The tester put a program **in between**. It passed the question on to the real server, handed the right answer back, and got the token.
 
-So now the token does not travel at all. Page and server both know it. The page calculates a code from the token and the request: this page, this body, this time, this random number. The server does the same and compares. Its answer carries a code too. Whoever is in between can read what is said, but not ask for anything, change a word, or learn the token. This is the same idea as [the requests of a device](06-control-server.md#why-every-question-is-signed-too), only with one secret that both know in place of two keys.
+So now the token does not travel at all. Page and server both know it. The page calculates a code from the token and the request: this page, this body, this time, this random number. The server does the same and compares. Its answer carries a code too. Whoever is in between can read what is said, but not ask for anything, change a word, or learn the token. What remains is to hold a request back: the server accepts it up to a minute later, for example an approval that you have taken back by then. This is the same idea as [the requests of a device](06-control-server.md#why-every-question-is-signed-too), only with one secret that both know in place of two keys.
 
 It has a price: the page keeps the token nowhere, so **after a reload you must type it again**. What a browser stores for an address can be read by whoever has this address the next time.
 

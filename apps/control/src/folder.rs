@@ -319,7 +319,9 @@ impl LockedFolder {
         let mut networks = vec![self.open(&first)?];
         let taken = name_of(&networks[0], &first)?;
         for database in databases {
-            let network = match self.try_open(&database) {
+            // All of it is read once: damage in the middle would otherwise show only later, in
+            // something that concerns the other networks too.
+            let network = match Store::check(&database).and_then(|()| self.try_open(&database)) {
                 Ok(network) => network,
                 Err(error) if error.is_about_the_file() => {
                     left_out.push(format!("{}: {error}", database.display()));

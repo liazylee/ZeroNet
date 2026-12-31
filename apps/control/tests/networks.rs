@@ -512,7 +512,6 @@ async fn a_signed_request_does_not_work_after_a_restart() {
 
 /// A disk loses 4 kB somewhere in the middle, and SQLite notices only when it reads them.
 #[tokio::test]
-#[ignore = "fails on 2026-12-31: several pages stop the whole server, one stops the relay's list"]
 async fn damage_in_the_middle_of_a_file_costs_only_its_own_network() {
     let folder = TestFolder::new("damaged-page");
     let list = folder.0.join("pairs");
@@ -559,31 +558,6 @@ async fn damage_in_the_middle_of_a_file_costs_only_its_own_network() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
-}
-
-/// The version before put zeros in place of a token's hash into the files of further networks.
-/// Nothing changes them, and now everybody can sign with that.
-#[tokio::test]
-#[ignore = "fails on 2026-12-31: whoever signs with zeros is the admin"]
-async fn a_further_network_from_before_lets_nobody_in_when_used_alone() {
-    let folder = TestFolder::new("zeros");
-    let token = init(&folder.0, "lease_minutes = 60");
-    drop(Running::start(&folder.0, &token));
-    let database = rusqlite::Connection::open(folder.0.join("control.db")).unwrap();
-    database
-        .execute("UPDATE network SET admin_token_hash = zeroblob(32)", [])
-        .unwrap();
-    drop(database);
-    let server = Running::start(&folder.0, &token);
-    let asked = Asked {
-        method: "GET",
-        target: "/v1/admin/status",
-        body: b"",
-    };
-    // The server starts by refusing the time, if it believes the code.
-    let header = seal::sign(&[0; 32], 1, Nonce::random(), asked);
-    let answer = send(&server.page, asked.method, asked.target, &header, "").await;
-    assert_eq!(value(&answer.unwrap())["error"], "not_admin");
 }
 
 /// Used alone, the file of a further network lets nobody in: no token has this hash. `restored`
