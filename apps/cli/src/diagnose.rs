@@ -1,12 +1,12 @@
 //! What the facts in the document mean: what was looked at, what was seen, what to do.
 
 use meshnet_telemetry::{
-    Lan, LanState, Location, Path, Peer, Relay, RelayProblemKind, RelayState, Session, Status,
+    Lan, LanState, Path, Peer, Relay, RelayProblemKind, RelayState, Session, State, Status,
     printable,
 };
 
 use crate::{
-    shell,
+    Places, phase, shell,
     view::{duration, width},
 };
 
@@ -33,7 +33,7 @@ pub struct Finding {
     pub advice: Option<String>,
 }
 
-fn good(about: impl ToString, seen: impl Into<String>) -> Finding {
+pub fn good(about: impl ToString, seen: impl Into<String>) -> Finding {
     Finding {
         level: Level::Good,
         about: about.to_string(),
@@ -42,7 +42,7 @@ fn good(about: impl ToString, seen: impl Into<String>) -> Finding {
     }
 }
 
-fn note(about: impl ToString, seen: impl Into<String>, advice: &str) -> Finding {
+pub fn note(about: impl ToString, seen: impl Into<String>, advice: &str) -> Finding {
     Finding {
         level: Level::Note,
         advice: Some(advice.into()),
@@ -50,19 +50,32 @@ fn note(about: impl ToString, seen: impl Into<String>, advice: &str) -> Finding 
     }
 }
 
-fn problem(about: impl ToString, seen: impl Into<String>, advice: &str) -> Finding {
+pub fn problem(about: impl ToString, seen: impl Into<String>, advice: &str) -> Finding {
     Finding {
         level: Level::Problem,
         ..note(about, seen, advice)
     }
 }
 
-pub fn not_running(place: &Location) -> Finding {
+pub fn not_running(places: &Places) -> Finding {
+    let place = places.status().or_else(|| places.commands());
     let seen = format!(
         "not running: nobody answers at {}",
-        printable(&place.to_string())
+        printable(&place.unwrap_or_default().to_string())
     );
-    let run = shell::meshnet_agent(&format!("run <config>{}", shell::socket_option(place)));
+    if *places == Places::default() {
+        let advice = format!(
+            "if MeshNet is installed here, start it: {}{}. If it stops again, its log says why",
+            if cfg!(windows) {
+                "open the MeshNet app, or "
+            } else {
+                ""
+            },
+            shell::START_THE_SERVICE
+        );
+        return problem("agent", seen, &advice);
+    }
+    let run = shell::meshnet_agent(&format!("run <config>{}", shell::socket_option(places)));
     let start = if cfg!(windows) {
         format!("start it in a terminal opened with \"Run as administrator\": {run}")
     } else {
@@ -70,23 +83,35 @@ pub fn not_running(place: &Location) -> Finding {
     };
     let advice = format!(
         "{start}. If it runs already, its log says why it does not answer, or it was started \
-         with another --socket"
+         at another place"
     );
     problem("agent", seen, &advice)
 }
 
-pub fn findings(status: &Status) -> Vec<Finding> {
+/// `state` comes from a service, whose peers and rules come from an admin. Otherwise they are
+/// in a config file.
+pub fn findings(status: &Status, state: Option<&State>, places: &Places) -> Vec<Finding> {
+    let is_managed = state.is_some();
     let mut all = agent(status);
+    all.extend(state.and_then(|state| phase::joining(state, places)));
     all.extend(addresses(status));
     all.push(relay(status.relay.as_ref()));
     all.extend(stun(status));
     if status.peers.is_empty() {
-        let advice = "add a [[peers]] entry to the config for each other device";
-        all.push(note("peers", "there are none in the config", advice));
+        all.push(if is_managed {
+            note(
+                "peers",
+                "no rule of this space allows anything between this device and another one",
+                "ask the admin, who can allow it on the page",
+            )
+        } else {
+            let advice = "add a [[peers]] entry to the config for each other device";
+            note("peers", "there are none in the config", advice)
+        });
     }
-    all.extend(status.peers.iter().map(|one| peer(one, status)));
+    all.extend(status.peers.iter().map(|one| peer(one, status, is_managed)));
     all.extend(status.lans.iter().map(lan));
-    all.extend(rules(status));
+    all.extend(rules(status, is_managed));
     all.extend(losses(status));
     all
 }
@@ -219,7 +244,7 @@ fn stun(status: &Status) -> Option<Finding> {
     })
 }
 
-fn peer(peer: &Peer, status: &Status) -> Finding {
+fn peer(peer: &Peer, status: &Status, is_managed: bool) -> Finding {
     let name = &peer.name;
     let relay_down = status
         .relay
@@ -240,6 +265,9 @@ fn peer(peer: &Peer, status: &Status) -> Finding {
         } else if peer.last_answer_seconds.is_some() {
             "look at that computer: is it on, does it have internet, does its agent run? \
              There, too, meshnet diagnose helps"
+        } else if is_managed {
+            "look at that computer: is it on, and does MeshNet run there? It may also be in \
+             another space or paused. There, too, meshnet diagnose helps"
         } else if status.relay.is_none() {
             "without a relay, one of the two must know where the other is: add \
              `static_addresses` to the [[peers]] entry, here or there, or set up a relay. If that \
@@ -308,31 +336,37 @@ fn lan(lan: &Lan) -> Finding {
     }
 }
 
-fn rules(status: &Status) -> Vec<Finding> {
+fn rules(status: &Status, is_managed: bool) -> Vec<Finding> {
     let about = "rules";
     let (outgoing, incoming) = (&status.packets.outgoing, &status.packets.incoming);
     let mut all = Vec::new();
     if incoming.refused > 0 {
-        all.push(note(
-            about,
-            format!(
-                "{} from peers refused by this device",
-                packets(incoming.refused)
-            ),
-            "nothing, if somebody tried what is not allowed. If it should be, add a rule to \
-             the config of this device",
-        ));
+        let advice = match is_managed {
+            true => {
+                "nothing, if somebody tried what is not allowed. If it should be, ask the admin"
+            }
+            false => {
+                "nothing, if somebody tried what is not allowed. If it should be, add a rule to \
+                 the config of this device"
+            }
+        };
+        let count = packets(incoming.refused);
+        let seen = format!("{count} from peers refused by this device");
+        all.push(note(about, seen, advice));
     }
     if outgoing.refused > 0 {
-        all.push(note(
-            about,
-            format!(
-                "{} to peers refused by this device",
-                packets(outgoing.refused)
-            ),
-            "nothing, unless a program here should reach a peer and cannot. Then add a rule to \
-             the config of both devices",
-        ));
+        let advice = match is_managed {
+            true => {
+                "nothing, unless a program here should reach a peer and cannot. Then ask the admin"
+            }
+            false => {
+                "nothing, unless a program here should reach a peer and cannot. Then add a rule \
+                 to the config of both devices"
+            }
+        };
+        let count = packets(outgoing.refused);
+        let seen = format!("{count} to peers refused by this device");
+        all.push(note(about, seen, advice));
     }
     if all.is_empty() {
         all.push(good(about, "no packet was refused by this device"));
@@ -445,7 +479,14 @@ mod tests {
     fn healthy() -> Status {
         let page = include_str!("../../../contracts/local-ipc/README.md");
         let (_, rest) = page.split_once("```json").unwrap();
-        Status::from_json(rest.split_once("```").unwrap().0).unwrap()
+        let mut status = Status::from_json(rest.split_once("```").unwrap().0).unwrap();
+        // The example does not change with each release.
+        status.agent.release = env!("CARGO_PKG_VERSION").into();
+        status
+    }
+
+    fn found(status: &Status) -> Vec<Finding> {
+        findings(status, None, &Places::default())
     }
 
     /// Changes something and returns what is no longer good, as "LEVEL about: seen, advice".
@@ -453,7 +494,7 @@ mod tests {
         let mut status = healthy();
         status.packets = Default::default();
         change(&mut status);
-        findings(&status)
+        found(&status)
             .into_iter()
             .filter(|finding| finding.level != Level::Good)
             .map(|f| {
@@ -704,7 +745,7 @@ mod tests {
         let mut status = healthy();
         status.agent.config_refused = true;
         status.peers[0].last_answer_seconds = Some(90);
-        let report = report(&findings(&status));
+        let report = report(&found(&status));
         assert!(report.ends_with("\n\n2 problems found"), "{report}");
         assert!(report.contains("\nPROBLEM  server     last answered 1 min 30 s ago\n"));
     }
