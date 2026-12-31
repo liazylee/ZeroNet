@@ -15,9 +15,10 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use meshnet_control_domain::{
-    DeviceId, DeviceName, ErrorAnswer, Identity, Join, PeerId, Prefix, snapshot::Device,
+    ClientTls, DeviceId, DeviceName, ErrorAnswer, Identity, Join, JoinSecret, PeerId, Prefix,
+    SpaceKey, snapshot::Device,
 };
-use meshnet_storage::{self as storage, Refusal, Store};
+use meshnet_storage::{self as storage, Access, Refusal, Store};
 use meshnet_telemetry::Lines;
 use meshnet_tls::Acceptor;
 use serde::de::DeserializeOwned;
@@ -30,7 +31,7 @@ use tokio::{
 
 use crate::{
     admin,
-    connections::{self, Limits},
+    connections::{self, Limits, Listener},
     device,
     folder::{Entrance, LockedFolder, LockedStore, check_prefix},
     guard::{Guard, MOST_REQUESTS, Stale},
@@ -53,11 +54,11 @@ pub type Shared = Arc<Server>;
 
 pub struct Server {
     folder: LockedFolder,
-    /// The first one is always there, and knows who the admin is. None is ever taken away.
+    /// The first one is always there, and knows who the admin is.
     networks: RwLock<Vec<Arc<Network>>>,
     /// Why others are missing.
     pub(crate) left_out: Vec<String>,
-    /// Held while a network is made.
+    /// Held while a network is made or deleted, so nobody uses a name meanwhile.
     adding: AsyncMutex<()>,
     /// Says that any network has changed, or that there is a new one.
     pub(crate) changes: watch::Sender<()>,
@@ -71,7 +72,8 @@ pub struct Server {
 
 pub struct Network {
     pub(crate) name: DeviceName,
-    store: Arc<AsyncMutex<LockedStore>>,
+    /// `None` once the network is deleted. Whoever still holds this one finds that out here.
+    store: Arc<AsyncMutex<Option<LockedStore>>>,
     /// The version of the network that is in the database. Waiting devices watch it.
     pub(crate) version: watch::Sender<u64>,
     /// The same one as in [`Server`].
@@ -118,18 +120,20 @@ impl Server {
     pub async fn serve(self: Shared, listener: TcpListener, acceptor: Acceptor) -> ! {
         let limits = self.limits;
         let router = admin::for_token(&self).merge(device::routes());
-        connections::serve(listener, acceptor, finish(router, self), limits).await
+        let listener = Listener::Tcp(listener, acceptor);
+        connections::serve(listener, finish(router, self), limits).await
     }
 
     /// Serves the admin's web page, and what it needs. There is no TLS, so the listener must
-    /// be one that only this computer can reach.
-    pub async fn serve_page(self: Shared, listener: TcpListener) -> ! {
+    /// be one that only this computer can reach. Each has places of its own: strangers who come
+    /// through a proxy cannot take those of the other.
+    pub async fn serve_page(self: Shared, listener: Listener) -> ! {
         let limits = Limits {
             connections: ADMIN_CONNECTIONS,
             ..self.limits
         };
         let router = admin::for_page(&self).merge(page::routes());
-        connections::serve(listener, Acceptor::plain(), finish(router, self), limits).await
+        connections::serve(listener, finish(router, self), limits).await
     }
 
     pub fn networks(&self) -> Vec<Arc<Network>> {
@@ -146,13 +150,7 @@ impl Server {
             .networks()
             .into_iter()
             .find(|n| n.name.as_str() == name);
-        found.ok_or_else(|| {
-            Failure::new(
-                StatusCode::NOT_FOUND,
-                "no_such_network",
-                "there is no network with this name",
-            )
-        })
+        found.ok_or_else(Failure::gone)
     }
 
     /// What a device needs to ask for a place in this network.
@@ -160,11 +158,39 @@ impl Server {
         (self.entrance)().to(network.key.id())
     }
 
+    /// The space's key, if it is good for anything.
+    pub(crate) fn key(&self, network: &Network, secret: JoinSecret) -> Result<String, Failure> {
+        let join = self.join(network);
+        if join.tls == ClientTls::None {
+            return Err(Failure::new(
+                StatusCode::CONFLICT,
+                "no_tls",
+                "devices reach this server without TLS, so there is no key",
+            ));
+        }
+        let key = SpaceKey {
+            join,
+            secret: Some(secret),
+        };
+        let text = key.to_string();
+        // For example, if nobody has said under which address devices can reach us.
+        if text.parse() != Ok(key) {
+            return Err(Failure::new(
+                StatusCode::CONFLICT,
+                "no_join",
+                "a key needs the address at which devices reach this server. Write it into \
+                 control.toml, as `join`, with at most four fingerprints",
+            ));
+        }
+        Ok(text)
+    }
+
     /// Makes a network with the same settings as the first one, and serves it from now on.
     pub(crate) async fn add(
         self: &Shared,
         name: DeviceName,
         prefix: Prefix,
+        access: Access,
     ) -> Result<Arc<Network>, Failure> {
         let settings = self
             .first()
@@ -182,19 +208,19 @@ impl Server {
                 return Err(Failure::new(
                     StatusCode::CONFLICT,
                     "name_taken",
-                    format!("there is a network {name} already"),
+                    format!("there is a space {name} already"),
                 ));
             }
             if networks.len() >= MOST_NETWORKS {
                 return Err(Failure::new(
                     StatusCode::CONFLICT,
                     "too_many_networks",
-                    format!("one server can have {MOST_NETWORKS} networks"),
+                    format!("one server can have {MOST_NETWORKS} spaces"),
                 ));
             }
             let maker = Arc::clone(&server);
             let made = spawn_blocking(move || {
-                let store = maker.folder.add(&name, prefix, &settings)?;
+                let store = maker.folder.add(&name, prefix, &settings, access)?;
                 Network::new(store, maker.changes.clone()).map_err(|error| error.to_string())
             });
             let network = made
@@ -208,6 +234,54 @@ impl Server {
                 .push(Arc::clone(&network));
             server.changes.send_replace(());
             Ok(network)
+        };
+        tokio::spawn(work)
+            .await
+            .map_err(|panic| Failure::internal(&panic))?
+    }
+
+    /// Deletes a network that has no members. Whoever asks for something in it at this moment is
+    /// either done before we look, or finds it closed: nobody becomes a member of a file that is
+    /// on its way out.
+    pub(crate) async fn delete(self: &Shared, name: &str) -> Result<(), Failure> {
+        let server = Arc::clone(self);
+        let name = name.to_owned();
+        // On a task of its own, as in `add`.
+        let work = async move {
+            let _alone = server.adding.lock().await;
+            let network = server.network(&name)?;
+            if Arc::ptr_eq(&network, &server.first()) {
+                return Err(Failure::new(
+                    StatusCode::CONFLICT,
+                    "first_network",
+                    "the first space stays: it knows who the admin is",
+                ));
+            }
+            let mut place = Arc::clone(&network.store).lock_owned().await;
+            let (closer, closing) = (Arc::clone(&server), Arc::clone(&network));
+            let close = move || {
+                let overview = place.as_ref().ok_or_else(Failure::gone)?;
+                let overview = overview.overview(SystemTime::now())?;
+                if overview.members() > 0 {
+                    return Err(Failure::new(
+                        StatusCode::CONFLICT,
+                        "has_members",
+                        "this space still has members. Remove them first",
+                    ));
+                }
+                let result = closer.folder.delete(&closing.name, &mut place);
+                result.map_err(|why| Failure::internal(&why))
+            };
+            let done = spawn_blocking(close).await;
+            let result = done.unwrap_or_else(|panic| Err(Failure::internal(&panic)));
+            if network.store.lock().await.is_none() {
+                let networks = server.networks.write();
+                networks
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .retain(|other| !Arc::ptr_eq(other, &network));
+                server.changes.send_replace(());
+            }
+            result
         };
         tokio::spawn(work)
             .await
@@ -247,7 +321,7 @@ impl Network {
             version: watch::Sender::new(store.version()?),
             changes,
             key: store.server_key()?,
-            store: Arc::new(AsyncMutex::new(store)),
+            store: Arc::new(AsyncMutex::new(Some(store))),
             ahead: Mutex::default(),
             seen: Mutex::default(),
         }))
@@ -266,7 +340,10 @@ impl Network {
         let mut store = Arc::clone(&self.store).lock_owned().await;
         let network = Arc::clone(self);
         let done = spawn_blocking(move || {
-            let result = work(&mut store);
+            let Some(store) = store.as_deref_mut() else {
+                return Err(Failure::gone());
+            };
+            let result = work(store);
             let version = store.version()?;
             let is_new = network.version.send_if_modified(|known| {
                 let changed = *known != version;
@@ -276,12 +353,10 @@ impl Network {
             if is_new {
                 network.changes.send_replace(());
             }
-            result
+            result.map_err(Failure::from)
         });
-        match done.await {
-            Ok(result) => result.map_err(Failure::from),
-            Err(panic) => Err(Failure::internal(&panic)),
-        }
+        done.await
+            .unwrap_or_else(|panic| Err(Failure::internal(&panic)))
     }
 
     /// `device` has proved who it is, and names a version that this server never gave out.
@@ -331,6 +406,8 @@ impl Network {
 /// that or fail because of it. Whoever ends the program should flush this.
 pub static COMPLAINTS: LazyLock<Lines> = LazyLock::new(|| Lines::new(std::io::stderr()));
 
+const GONE: &str = "no_such_network";
+
 /// Any answer that is not a success. Always JSON, always with a word for programs and a
 /// sentence for people.
 #[derive(Debug)]
@@ -349,6 +426,19 @@ impl Failure {
                 server_time: None,
             },
         }
+    }
+
+    /// There is no such network, or no longer.
+    fn gone() -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            GONE,
+            "there is no space with this name",
+        )
+    }
+
+    pub(crate) fn is_gone(&self) -> bool {
+        self.answer.error == GONE
     }
 
     fn clock(use_time: u64) -> Self {
@@ -516,7 +606,7 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for Params<T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{sync::mpsc, time::Duration};
 
     use meshnet_control_domain::ClientTls;
@@ -561,5 +651,105 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    /// A server of a new folder, which devices reach by `entrance`.
+    pub(crate) fn server(name: &str, entrance: Entrance) -> (std::path::PathBuf, Shared) {
+        let path = std::env::temp_dir().join(format!("ct12-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let folder = Folder::new(&path);
+        let prefix = "10.77.0.0/24".parse().unwrap();
+        folder.init(&"home".parse().unwrap(), prefix).unwrap();
+        let locked = folder.lock_all().unwrap();
+        let networks = locked.networks().unwrap();
+        let entrance = move || entrance.clone();
+        let server = Server::new(locked, networks, Vec::new(), Limits::default(), entrance);
+        (path, server.unwrap())
+    }
+
+    /// A key in which something is missing would be sent around, and no device could use it.
+    #[tokio::test]
+    async fn there_is_a_key_only_if_devices_can_use_it() {
+        let pins = |n: u8| (0..n).map(|n| meshnet_tls::Fingerprint::of(&[n])).collect();
+        for (address, tls, expected) in [
+            ("mesh.example.org:443", ClientTls::PublicCa, None),
+            ("192.0.2.1:8070", ClientTls::Pinned(pins(4)), None),
+            (
+                "192.0.2.1:8070",
+                ClientTls::Pinned(pins(5)),
+                Some("no_join"),
+            ),
+            ("192.0.2.1:8070", ClientTls::None, Some("no_tls")),
+            // It listens on every address, and nobody said which one others can reach.
+            ("0.0.0.0:8070", ClientTls::Pinned(pins(1)), Some("no_join")),
+        ] {
+            let entrance = match address.parse() {
+                Ok(listen) => Entrance::direct(listen, tls),
+                Err(_) => Entrance {
+                    address: address.into(),
+                    tls,
+                },
+            };
+            let (path, server) = server("key", entrance);
+            let key = server.key(&server.first(), JoinSecret::generate());
+            assert_eq!(key.err().map(|no| no.answer.error).as_deref(), expected);
+            drop(server);
+            std::fs::remove_dir_all(&path).unwrap();
+        }
+    }
+
+    /// The page can be reached from the internet. Whoever sends anything there must not make us
+    /// look into the database, which has one place for all.
+    #[tokio::test]
+    async fn an_unreadable_request_never_reaches_the_database() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let entrance = Entrance::direct("127.0.0.1:1".parse().unwrap(), ClientTls::None);
+        let (path, server) = server("unreadable", entrance);
+        let (tcp, page) = (listener().await, listener().await);
+        let addresses = [tcp.local_addr().unwrap(), page.local_addr().unwrap()];
+        tokio::spawn(server.clone().serve(tcp, Acceptor::plain()));
+        let page = Listener::Tcp(page, Acceptor::plain());
+        tokio::spawn(server.clone().serve_page(page));
+
+        // Somebody has the database, and does not let go of it.
+        let place = server.first().store.clone().lock_owned().await;
+        let ask = async |address, authorization: &str| {
+            let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+            let request = format!(
+                "GET /v1/admin/status HTTP/1.1\r\nhost: x\r\nauthorization: {authorization}\r\n\r\n"
+            );
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            let read = stream.read_to_string(&mut answer);
+            timeout(Duration::from_secs(1), read)
+                .await
+                .is_ok()
+                .then_some(answer)
+        };
+        let code = "0".repeat(64);
+        for bad in [
+            "",
+            "Basic YTpi",
+            "meshnet-admin-x",
+            "MeshNetPage",
+            "MeshNetPage 1.2.3",
+            &format!("MeshNetPage x.{}.{code}", &code[..32]),
+        ] {
+            for address in addresses {
+                let answer = ask(address, bad).await.expect("an answer without waiting");
+                assert!(answer.starts_with("HTTP/1.1 401"), "{bad}: {answer}");
+            }
+        }
+        // These could be right, so somebody has to look.
+        let signed = format!("MeshNetPage 1.{}.{code}", &code[..32]);
+        assert_eq!(ask(addresses[0], "Bearer x").await, None);
+        assert_eq!(ask(addresses[1], &signed).await, None);
+        drop(place);
+        assert!(ask(addresses[1], &signed).await.is_some());
+        let _ = std::fs::remove_dir_all(&path);
+    }
+
+    async fn listener() -> TcpListener {
+        TcpListener::bind("127.0.0.1:0").await.unwrap()
     }
 }

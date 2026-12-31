@@ -46,30 +46,62 @@ nav a.current { color: var(--text); font-weight: 600; border-color: var(--main);
 code { font-family: ui-monospace, Consolas, Menlo, monospace; font-size: 13px; }
 .copyable { display: flex; gap: 8px; align-items: start; margin: 2px 0 8px; }
 .copyable code { flex: 1; min-width: 0; overflow-wrap: anywhere; background: var(--back); border-radius: 4px; padding: 6px 8px; }
-.system { border-top: 1px solid var(--line); margin: 0; padding: 8px 0; }
-.system > span { font-size: 13px; color: var(--faint); }
+ol { padding-left: 20px; margin: 8px 0; }
+li { margin-bottom: 8px; }
 
-.scroll { overflow-x: auto; }
 table { border-collapse: collapse; width: 100%; }
 th, td { text-align: left; padding: 6px 12px 6px 0; border-bottom: 1px solid var(--line); vertical-align: middle; }
 th { font-size: 13px; color: var(--faint); font-weight: 500; }
 
 form label { display: grid; gap: 2px; margin-bottom: 12px; align-content: start; }
 form label > span { font-size: 13px; }
-label.check, form label.check { display: flex; gap: 6px; align-items: center; margin: 0; }
+label.check, form label.check { display: flex; gap: 6px; align-items: start; margin: 0; }
+label.check input { margin-top: 4px; }
+form.narrow > label.check, form.narrow > details { margin-bottom: 16px; }
+fieldset { border: 0; padding: 0; margin: 0 0 16px; }
+legend { padding: 0; margin-bottom: 4px; font-weight: 600; }
+form label.choice { display: flex; gap: 8px; align-items: start; margin: 0; padding: 6px 0; }
+label.choice input { margin-top: 5px; }
+label.choice > span, label.check > span { font-size: inherit; }
+.choice small, .check small { display: block; }
 [hidden] { display: none !important; }
 .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: start; margin-top: 16px; }
 .row > .check, .row > button { margin-top: 24px; }
 
 input, select, button { font: inherit; color: inherit; border: 1px solid var(--line); border-radius: 6px; padding: 5px 10px; background: var(--card); }
 input:disabled { opacity: .5; }
-button { cursor: pointer; background: var(--main); color: var(--on-main); border-color: var(--main); }
+button, a.button { cursor: pointer; background: var(--main); color: var(--on-main); border: 1px solid var(--main); }
+a.button { display: inline-block; border-radius: 6px; padding: 5px 10px; text-decoration: none; }
 button.quiet { background: transparent; color: var(--main); border-color: var(--line); font-size: 13px; }
 button:disabled, .settling button { opacity: .5; cursor: default; }
 :focus-visible { outline: 2px solid var(--main); outline-offset: 2px; }
-.buttons { display: flex; gap: 8px; }
+.buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+li .buttons { margin: 6px 0; }
 
 details { margin-top: 16px; }
 summary { cursor: pointer; font-weight: 600; }
+details.card > summary { font-size: 17px; }
+details.card[open] > summary { margin-bottom: 12px; }
+
+dialog { max-width: min(440px, 92vw); background: var(--card); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 20px; }
+dialog::backdrop { background: rgb(0 0 0 / 45%); }
+dialog p { margin-top: 0; }
+dialog .buttons { justify-content: end; margin-top: 20px; }
 
 #message { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); max-width: 90vw; background: var(--card); color: var(--bad); border: 1px solid var(--bad); border-radius: 8px; padding: 10px 16px; }
+
+/* On a phone, each row of a table is a block with a line for each cell. */
+@media (max-width: 640px) {
+  header { flex-wrap: wrap; }
+  #trouble { order: 1; flex-basis: 100%; }
+  #trouble:empty { display: none; }
+  #language { margin-left: auto; }
+  .card { padding: 12px; }
+  thead { display: none; }
+  tr { display: block; padding: 8px 0; border-bottom: 1px solid var(--line); }
+  td { display: flex; gap: 8px; border: 0; padding: 2px 0; overflow-wrap: anywhere; }
+  td::before { content: attr(data-head); flex: 0 0 84px; font-size: 13px; color: var(--faint); }
+  td[data-head=""]::before { content: none; }
+  .row { flex-direction: column; align-items: stretch; }
+  .row > .check, .row > button { margin-top: 0; }
+}

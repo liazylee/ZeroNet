@@ -1,17 +1,22 @@
-//! Device-to-device sessions. Keep the system card while replacing a policy, but
-//! never keep a previous engine alive if its successor cannot be installed.
+//! One device in one network: from the first question to the control server until somebody
+//! stops it. Keep the system card while replacing a policy, but never keep a previous engine
+//! alive if its successor cannot be installed.
+//!
+//! `connect` and the service both use it. They differ in what they do about a problem, and
+//! that is for their [`Owner`] to say.
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     future::{Future, pending},
     io,
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
+    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use meshnet_agent::{
-    agent::{self, Failure, Parts},
+    agent::{self, Failure, IfRefused, Parts},
     card::{self, Card as _},
     clashes,
     lans::Found,
@@ -19,9 +24,11 @@ use meshnet_agent::{
     probe_card::ProbeCard,
     status::{Publisher, Sources},
 };
-use meshnet_control_domain::{ClientTls, Destination, DeviceId, DeviceName, Position, Snapshot};
+use meshnet_control_domain::{
+    ClientTls, Destination, DeviceId, DeviceName, Position, Prefix, Registration, Snapshot,
+};
 use meshnet_engine::{Config, Device, Engine, PeerChanges, PrivateKey};
-use meshnet_telemetry::{Lines, Listener, Location, serve};
+use meshnet_telemetry::{Document, Listener, Location, serve};
 use serde_json::json;
 use tokio::{
     net::lookup_host,
@@ -29,14 +36,16 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-use super::{Client, Error, Grant, Mode, PATIENCE, Refused};
+use super::{Client, Error, Grant, PATIENCE, Refused};
 
-pub(super) const ASK_EVERY: Duration = Duration::from_secs(5);
+pub(crate) const ASK_EVERY: Duration = Duration::from_secs(5);
+/// The admin may change their mind, but that takes a while.
+const ASK_AFTER_A_REFUSAL: Duration = Duration::from_secs(60);
 
 // These clocks include sleep. A lease is measured from before the request,
 // independently of the wall clock and the answer's issued_at.
 #[cfg(unix)]
-pub(super) fn now() -> Duration {
+pub(crate) fn now() -> Duration {
     use rustix::time::{ClockId, clock_gettime};
     #[cfg(target_os = "linux")]
     let clock = ClockId::Boottime;
@@ -47,7 +56,7 @@ pub(super) fn now() -> Duration {
 
 #[cfg(windows)]
 #[allow(unsafe_code)]
-pub(super) fn now() -> Duration {
+pub(crate) fn now() -> Duration {
     // SAFETY: this reads the system tick counter and has no pointer arguments.
     Duration::from_millis(unsafe {
         windows_sys::Win32::System::SystemInformation::GetTickCount64()
@@ -118,100 +127,442 @@ fn config(snapshot: &Snapshot) -> Result<Config, Error> {
     Ok(toml::to_string(&document)?.parse()?)
 }
 
-pub(super) async fn connect(
-    client: &Client,
-    tunnel: PrivateKey,
-    mut grant: Grant,
-    mode: Mode,
-) -> Result<(), Error> {
-    let started = Instant::now();
-    let log = Lines::new(io::stdout());
-    let say = {
-        let log = log.clone();
-        move |line: String| log.say(crate::log_line(started.elapsed(), &line))
-    };
-    let stop = crate::stop_signal()?;
-    tokio::pin!(stop);
-    let device = grant.snapshot.device.id;
-    let held = Cell::new(grant.snapshot.position());
-    let mut card: Option<(Device, Option<Arc<card::SystemCard>>)> = None;
-    let mut said = String::new();
-    loop {
-        // The card stays while nothing may pass. Without it, programs would send packets for
-        // the virtual network out unencrypted.
-        let why = match prepare(client, &tunnel, &grant.snapshot) {
-            Err(error) => {
-                format!(
-                    "this device cannot use what the control server says, so nothing passes: {error}"
-                )
+/// What happened between this device and its network.
+pub(crate) enum News<'a> {
+    /// Waits for the admin.
+    Pending(DeviceId),
+    Approved(DeviceId),
+    /// The control server could not be asked, or gave no valid answer.
+    Unreachable(&'a Error),
+    /// The admin has rejected or removed this device, or its keys do not fit together.
+    Refused(Error),
+    /// Packets can pass, as this snapshot says.
+    Connected(&'a Snapshot),
+    /// The same network with other members or rules. Nothing was interrupted.
+    Changed(&'a Snapshot),
+    /// Nothing passes until the control server answers.
+    LeaseEnded,
+    /// The control server says something that this device cannot use, so nothing passes.
+    Unusable(Error),
+    /// Something on this computer is in the way, so nothing passes.
+    InTheWay(Error),
+}
+
+/// Whoever wants this device in a network.
+pub(crate) trait Owner {
+    /// With an error, it ends here. Otherwise it is tried again after a while.
+    fn hears(&self, news: News) -> Result<(), Error>;
+
+    /// How this device introduces itself. Asked for each time, because somebody may bring a
+    /// new key.
+    fn wish(&self) -> Registration;
+
+    /// Completes when there is a reason not to wait any longer.
+    async fn hurry(&self);
+}
+
+/// Where the document for `meshnet status` goes.
+pub(crate) enum StatusPlace {
+    Nowhere,
+    /// The usual place, and only while packets can pass.
+    WhileConnected,
+    /// Somebody else always answers. The document is empty while nothing passes.
+    Always(watch::Sender<Option<Document>>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CardKind {
+    System,
+    /// The same, and the Windows firewall lets in what the virtual network sends to it.
+    SystemWithOpenDoor,
+    /// Pings by itself, and changes nothing on this computer.
+    Probe,
+}
+
+/// A place in the network, as far as we know.
+pub(crate) struct Member {
+    device: DeviceId,
+    grant: Grant,
+}
+
+pub(crate) struct Membership<'a, O, S> {
+    pub(crate) client: Client,
+    pub(crate) tunnel: PrivateKey,
+    pub(crate) owner: &'a O,
+    pub(crate) card: CardKind,
+    pub(crate) status: StatusPlace,
+    pub(crate) started: Instant,
+    pub(crate) say: S,
+    /// The newest snapshot seen. The server must never go back behind it.
+    pub(crate) held: Cell<Option<Position>>,
+}
+
+/// Why nothing passes any more.
+enum Over {
+    Stopped,
+    Refused(Error),
+    /// The running engine could not take this one. A new engine may.
+    Replaced(Box<Grant>),
+    Expired,
+    Failed(Failure),
+}
+
+/// Everything goes when this is dropped: first the door, then the card.
+struct Held {
+    #[cfg(windows)]
+    _door: Option<crate::windows::firewall::Door>,
+    own: (Ipv4Addr, Prefix),
+    system: Arc<card::SystemCard>,
+}
+
+impl<O: Owner, S: Fn(String) + Clone + Send + Sync + 'static> Membership<'_, O, S> {
+    /// Runs until `stop` completes, or until the owner has had enough. Then everything is put
+    /// back.
+    ///
+    /// The card stays while nothing may pass. Without it, programs would send packets for the
+    /// virtual network out unencrypted.
+    pub(crate) async fn keep(
+        &self,
+        mut member: Option<Member>,
+        stop: impl Future<Output = ()>,
+    ) -> Result<(), Error> {
+        let mut stop = std::pin::pin!(stop);
+        let mut card = None;
+        loop {
+            let member = match member.take() {
+                Some(member) => member,
+                None => tokio::select! {
+                    () = &mut stop => return Ok(()),
+                    member = self.ask_to_join() => member?,
+                    never = discard(&mut card) => never,
+                },
+            };
+            match self.stay(member, &mut card, stop.as_mut()).await? {
+                None => return Ok(()),
+                // It may be only a server that has lost its memory. So ask again at once.
+                Some(refused) => self.owner.hears(News::Refused(refused))?,
             }
-            Ok(ready) => {
-                let own = ready.config.device();
-                if card.is_none() {
-                    card = Some((own.clone(), system_card(client, own, mode, &say).await?));
-                }
-                let (first, system) = card.as_ref().expect("made above");
-                if (own.address, own.network) != (first.address, first.network) {
-                    return Err("the network or address changed, reconnect".into());
-                }
-                if !grant.snapshot.device.publishes.is_empty()
-                    || ready.config.rules().len() != grant.snapshot.rules.len()
-                {
-                    say("gateway networks and their rules were left out".into());
-                }
-                say(format!(
-                    "using signed snapshot {}: {}",
-                    grant.snapshot.position(),
-                    crate::summary(&ready.config)
-                ));
-                said.clear();
-                let expires = Cell::new(grant.expires);
-                let current = ready.config.clone();
-                let mut next = None;
-                let until_change = async {
-                    tokio::select! {
-                        _ = &mut stop => {},
-                        update = follow(client, &current, (device, &held), &expires, &say) => next = Some(update),
-                    }
-                };
-                let valid = || now() < expires.get();
-                let result = session(
-                    client,
-                    ready,
-                    system.as_ref(),
-                    started,
-                    &say,
-                    until_change,
-                    valid,
-                )
-                .await?;
-                match (next, result) {
-                    (Some(update), _) => {
-                        grant = update?;
-                        continue;
-                    }
-                    (None, Ok(())) => break,
-                    (None, Err(Failure::Expired)) => {
-                        "the lease ended. Nothing passes until the control server answers".into()
-                    }
-                    (None, Err(failure)) => return Err(failure.into()),
-                }
-            }
-        };
-        if why != said {
-            say(why.clone());
-            said = why;
         }
-        let system = card.as_ref().and_then(|(_, system)| system.as_deref());
-        grant = tokio::select! {
-            _ = &mut stop => break,
-            update = renew(client, device, &held, &say) => update?,
-            error = discard(system) => return Err(error.into()),
-        };
     }
-    drop(card);
-    log.flush();
-    Ok(())
+
+    /// Asks until the control server lets this device in.
+    pub(crate) async fn ask_to_join(&self) -> Result<Member, Error> {
+        loop {
+            let wait = match self
+                .client
+                .sign_in(&self.owner.wish(), self.held.get())
+                .await
+            {
+                Ok((device, Some(grant))) => {
+                    self.held.set(Some(grant.snapshot.position()));
+                    self.owner.hears(News::Approved(device))?;
+                    return Ok(Member { device, grant });
+                }
+                Ok((device, None)) => {
+                    self.owner.hears(News::Pending(device))?;
+                    ASK_EVERY
+                }
+                Err(error) if error.is::<Refused>() => {
+                    self.owner.hears(News::Refused(error))?;
+                    ASK_AFTER_A_REFUSAL
+                }
+                Err(error) => {
+                    self.owner.hears(News::Unreachable(&error))?;
+                    ASK_EVERY
+                }
+            };
+            tokio::select! {
+                () = sleep(wait) => {}
+                () = self.owner.hurry() => {}
+            }
+        }
+    }
+
+    /// Whether this membership would work on this computer. Changes nothing.
+    pub(crate) async fn try_on(&self, member: &Member) -> Result<(), Error> {
+        let ready = self.prepare(&member.grant.snapshot)?;
+        if self.card != CardKind::Probe {
+            self.look_for_obstacles(ready.config.device()).await?;
+        }
+        Ok(())
+    }
+
+    /// Returns when `stop` completes, or with the refusal that has ended the membership.
+    async fn stay(
+        &self,
+        Member { device, mut grant }: Member,
+        card: &mut Option<Held>,
+        mut stop: Pin<&mut impl Future<Output = ()>>,
+    ) -> Result<Option<Error>, Error> {
+        loop {
+            match self.prepare(&grant.snapshot) {
+                Err(error) => self.owner.hears(News::Unusable(error))?,
+                Ok(ready) => {
+                    let fitted = tokio::select! {
+                        () = &mut stop => return Ok(None),
+                        fitted = self.fit_card(card, ready.config.device()) => fitted,
+                    };
+                    if let Err(error) = fitted {
+                        self.owner.hears(News::InTheWay(error))?;
+                    } else {
+                        let system = card.as_ref().map(|held| &held.system);
+                        let over = self
+                            .connected(ready, &grant, device, system, stop.as_mut())
+                            .await;
+                        match over {
+                            Ok(Over::Stopped) => return Ok(None),
+                            Ok(Over::Refused(error)) => return Ok(Some(error)),
+                            Ok(Over::Replaced(next)) => {
+                                grant = *next;
+                                continue;
+                            }
+                            Ok(Over::Expired) => self.owner.hears(News::LeaseEnded)?,
+                            Ok(Over::Failed(failure)) => {
+                                if matches!(failure, Failure::Card(_)) {
+                                    *card = None;
+                                }
+                                self.owner.hears(News::InTheWay(failure.into()))?;
+                            }
+                            Err(error) => self.owner.hears(News::InTheWay(error))?,
+                        }
+                    }
+                }
+            }
+            grant = tokio::select! {
+                () = &mut stop => return Ok(None),
+                next = self.renew(device) => match next {
+                    Ok(next) => next,
+                    Err(refused) => return Ok(Some(refused)),
+                },
+                never = discard(card) => never,
+            };
+        }
+    }
+
+    fn prepare(&self, snapshot: &Snapshot) -> Result<Ready, Error> {
+        let config = config(snapshot)?;
+        let (engine, first_peers) = Engine::new(
+            config.clone(),
+            self.tunnel.clone(),
+            self.client.path.id(),
+            Instant::now(),
+        )?;
+        Ok(Ready {
+            config,
+            engine,
+            first_peers,
+        })
+    }
+
+    /// The card that is there already, or a new one if there is none or it has another address.
+    async fn fit_card(&self, card: &mut Option<Held>, own: &Device) -> Result<(), Error> {
+        let place = (own.address, own.network);
+        if self.card == CardKind::Probe || card.as_ref().is_some_and(|held| held.own == place) {
+            return Ok(());
+        }
+        // There cannot be two with the same name.
+        *card = None;
+        self.look_for_obstacles(own).await?;
+        let system = Arc::new(card::create(own, &self.say).await?);
+        #[cfg(windows)]
+        let _door = (self.card == CardKind::SystemWithOpenDoor)
+            .then(|| crate::windows::firewall::Door::open(own, &self.say))
+            .flatten();
+        *card = Some(Held {
+            #[cfg(windows)]
+            _door,
+            own: place,
+            system,
+        });
+        Ok(())
+    }
+
+    async fn look_for_obstacles(&self, own: &Device) -> Result<(), Error> {
+        let networks = local_networks(card::NAME)?;
+        if let Some(clash) = clashes::find(own.network, &networks).first() {
+            return Err(format!("virtual network conflicts with {clash}").into());
+        }
+        let servers = timeout(PATIENCE, lookup_host(&self.client.server.address)).await??;
+        if servers
+            .into_iter()
+            .any(|a| matches!(a.ip(), IpAddr::V4(ip) if own.network.contains(ip)))
+        {
+            return Err("control server inside the virtual network".into());
+        }
+        Ok(())
+    }
+
+    /// Runs one engine until `stop` completes, the lease ends or something breaks.
+    async fn connected(
+        &self,
+        ready: Ready,
+        grant: &Grant,
+        device: DeviceId,
+        system: Option<&Arc<card::SystemCard>>,
+        stop: Pin<&mut impl Future<Output = ()>>,
+    ) -> Result<Over, Error> {
+        let Ready {
+            config,
+            engine,
+            first_peers,
+        } = ready;
+        let endpoint = crate::endpoint(&config, self.client.path.clone()).await?;
+        self.describe(&grant.snapshot, &config);
+        self.owner.hears(News::Connected(&grant.snapshot))?;
+        let sources = Sources {
+            started: self.started,
+            listening: endpoint.local_address(),
+            public_address: endpoint.public_address(),
+            networks: watch::channel(Found::default()).1,
+        };
+        let mut server = None;
+        let status = match &self.status {
+            StatusPlace::Always(latest) => Publisher::to(sources, latest.clone()),
+            StatusPlace::Nowhere => Publisher::new(sources).0,
+            StatusPlace::WhileConnected => {
+                let (status, latest) = Publisher::new(sources);
+                match Listener::bind(&Location::default()) {
+                    Ok(listener) => server = Some(tokio::spawn(serve(listener, latest))),
+                    Err(error) => (self.say)(format!("`meshnet status` will not work: {error}")),
+                }
+                status
+            }
+        };
+        let card = Arc::new(if let Some(card) = system {
+            ManagedCard::System(card.clone())
+        } else {
+            let peers = config.peers().iter().map(|p| p.address).collect();
+            ManagedCard::Probe(ProbeCard::new(
+                config.device().address,
+                peers,
+                self.say.clone(),
+            ))
+        });
+        let (reloads, reload_queue) = mpsc::channel(1);
+        let (tell, mut in_force) = mpsc::unbounded_channel();
+        let same_card = Arc::clone(&card);
+        let parts = Parts {
+            card,
+            engine,
+            first_peers,
+            endpoint,
+            reloads: reload_queue,
+            // Here an old config must not outlive a new one.
+            if_refused: IfRefused::Stop,
+            config_changed: Box::new(move |config| {
+                same_card.config_changed(config);
+                let _ = tell.send(());
+            }),
+            status,
+        };
+
+        let expires = Cell::new(grant.expires);
+        let next = RefCell::new(None);
+        let refused = RefCell::new(None);
+        let until_the_end = async {
+            tokio::select! {
+                () = stop => {}
+                error = self.follow(config, device, &expires, &next, reloads, &mut in_force) => {
+                    *refused.borrow_mut() = Some(error);
+                }
+            }
+        };
+        let valid = || now() < expires.get();
+        let (_, result) = agent::run_while(parts, &self.say, until_the_end, valid).await;
+        if let StatusPlace::Always(latest) = &self.status {
+            latest.send_replace(Some(Arc::from("")));
+        }
+        if let Some(server) = server {
+            server.abort();
+            // The place is free when this returns, so before the next round needs it.
+            let _ = server.await;
+        }
+        Ok(match (refused.into_inner(), next.into_inner(), result) {
+            (Some(error), ..) => Over::Refused(error),
+            (None, _, Ok(())) => Over::Stopped,
+            (None, Some(next), Err(_)) => Over::Replaced(Box::new(next)),
+            (None, None, Err(Failure::Expired)) => Over::Expired,
+            (None, None, Err(failure)) => Over::Failed(failure),
+        })
+    }
+
+    /// Asks every five seconds, and hands what is new for this device to the running engine.
+    /// Every change in the network gives everybody a new version. If ours says the same as
+    /// before, it only renews the lease. Ends with a refusal.
+    ///
+    /// `next` holds a snapshot that is not in force yet. Only when it is, its lease counts:
+    /// the old rules must not live on under the new lease. If the engine cannot take it, or
+    /// nobody can read it, the session ends and `next` stays for whoever comes after.
+    async fn follow(
+        &self,
+        mut current: Config,
+        device: DeviceId,
+        expires: &Cell<Duration>,
+        next: &RefCell<Option<Grant>>,
+        reloads: mpsc::Sender<Result<Config, String>>,
+        in_force: &mut mpsc::UnboundedReceiver<()>,
+    ) -> Error {
+        loop {
+            let grant = match self.renew(device).await {
+                Ok(grant) => grant,
+                Err(refused) => return refused,
+            };
+            let new = config(&grant.snapshot);
+            if new.as_ref().is_ok_and(|new| *new == current) {
+                expires.set(grant.expires);
+                continue;
+            }
+            *next.borrow_mut() = Some(grant);
+            let new = new.map_err(|error| error.to_string());
+            if reloads.send(new.clone()).await.is_err() || in_force.recv().await.is_none() {
+                return pending().await; // The session is over, and says why itself.
+            }
+            let grant = next.borrow_mut().take().expect("put there above");
+            expires.set(grant.expires);
+            current = new.expect("the engine has taken it");
+            self.describe(&grant.snapshot, &current);
+            // Nothing about this can be a reason to end.
+            let _ = self.owner.hears(News::Changed(&grant.snapshot));
+        }
+    }
+
+    /// Asks until there is a valid answer. A server that restarts or a lost connection takes
+    /// nothing away: that is what the lease is for. Only a refusal ends this.
+    async fn renew(&self, device: DeviceId) -> Result<Grant, Error> {
+        let mut failing = false;
+        loop {
+            sleep(ASK_EVERY).await;
+            match self.client.snapshot(device, self.held.get()).await {
+                Ok(grant) => {
+                    if failing {
+                        (self.say)("the control server answers again".into());
+                    }
+                    self.held.set(Some(grant.snapshot.position()));
+                    return Ok(grant);
+                }
+                Err(error) if error.is::<Refused>() => return Err(error),
+                Err(error) => {
+                    if !failing {
+                        (self.say)(format!(
+                            "no valid answer from the control server, asking again: {error}"
+                        ));
+                    }
+                    failing = true;
+                }
+            }
+        }
+    }
+
+    fn describe(&self, snapshot: &Snapshot, config: &Config) {
+        if !snapshot.device.publishes.is_empty() || config.rules().len() != snapshot.rules.len() {
+            (self.say)("gateway networks and their rules were left out".into());
+        }
+        (self.say)(format!(
+            "using signed snapshot {}: {}",
+            snapshot.position(),
+            crate::summary(config)
+        ));
+    }
 }
 
 /// What a snapshot allows this device, ready to run.
@@ -221,171 +572,28 @@ struct Ready {
     first_peers: PeerChanges,
 }
 
-fn prepare(client: &Client, tunnel: &PrivateKey, snapshot: &Snapshot) -> Result<Ready, Error> {
-    let config = config(snapshot)?;
-    let (engine, first_peers) = Engine::new(
-        config.clone(),
-        tunnel.clone(),
-        client.path.id(),
-        Instant::now(),
-    )?;
-    Ok(Ready {
-        config,
-        engine,
-        first_peers,
-    })
-}
-
-async fn system_card(
-    client: &Client,
-    own: &Device,
-    mode: Mode,
-    say: &impl Fn(String),
-) -> Result<Option<Arc<card::SystemCard>>, Error> {
-    if mode != Mode::Card {
-        say("probe mode, no system network card".into());
-        return Ok(None);
-    }
-    let networks = local_networks(card::NAME)?;
-    if let Some(clash) = clashes::find(own.network, &networks).first() {
-        return Err(format!("virtual network conflicts with {clash}").into());
-    }
-    let servers = timeout(PATIENCE, lookup_host(&client.server.address)).await??;
-    if servers
-        .into_iter()
-        .any(|a| matches!(a.ip(), IpAddr::V4(ip) if own.network.contains(ip)))
-    {
-        return Err("control server inside the virtual network".into());
-    }
-    Ok(Some(Arc::new(card::create(own, say).await?)))
-}
-
-/// Runs one engine until `until_change` completes or the lease ends.
-async fn session(
-    client: &Client,
-    ready: Ready,
-    system: Option<&Arc<card::SystemCard>>,
-    started: Instant,
-    say: &(impl Fn(String) + Clone + Send + Sync + 'static),
-    until_change: impl Future<Output = ()>,
-    valid: impl Fn() -> bool,
-) -> Result<Result<(), Failure>, Error> {
-    let Ready {
-        config,
-        engine,
-        first_peers,
-    } = ready;
-    let endpoint = crate::endpoint(&config, client.path.clone()).await?;
-    let (status, latest_status) = Publisher::new(Sources {
-        started,
-        listening: endpoint.local_address(),
-        public_address: endpoint.public_address(),
-        networks: watch::channel(Found::default()).1,
-    });
-    let card = if let Some(card) = system {
-        ManagedCard::System(card.clone())
-    } else {
-        let peers = config.peers().iter().map(|p| p.address).collect();
-        ManagedCard::Probe(ProbeCard::new(config.device().address, peers, say.clone()))
-    };
-    let parts = Parts {
-        card: Arc::new(card),
-        engine,
-        first_peers,
-        endpoint,
-        reloads: mpsc::channel(1).1,
-        config_changed: Box::new(|_| {}),
-        status,
-    };
-    // `meshnet status` asks here. A probe is no agent that others can use.
-    let server = match system.map(|_| Listener::bind(&Location::default())) {
-        Some(Ok(listener)) => Some(tokio::spawn(serve(listener, latest_status))),
-        Some(Err(error)) => {
-            say(format!("`meshnet status` will not work: {error}"));
-            None
-        }
-        None => None,
-    };
-    let (_, result) = agent::run_while(parts, say, until_change, valid).await;
-    if let Some(server) = server {
-        server.abort();
-        // The place is free when this returns, so before the next round needs it.
-        let _ = server.await;
-    }
-    Ok(result)
-}
-
 /// Takes what programs send while nothing may pass. It must not go out later, when nobody
-/// expects it any more. Ends only if the card is gone.
-async fn discard(card: Option<&card::SystemCard>) -> io::Error {
-    let Some(card) = card else {
-        return pending().await;
-    };
-    let mut buffer = vec![0; 65_536];
-    loop {
-        if let Err(error) = card.recv(&mut buffer).await {
-            return error;
-        }
+/// expects it any more. Never ends: a card that has gone is forgotten.
+async fn discard(card: &mut Option<Held>) -> ! {
+    if let Some(held) = card {
+        let mut buffer = vec![0; 65_536];
+        while held.system.recv(&mut buffer).await.is_ok() {}
+        *card = None;
     }
-}
-
-/// Asks every five seconds, and returns when something changes for this device. Every change
-/// in the network gives everybody a new version. If ours says the same as before, it only
-/// renews the lease, because a new engine would interrupt every open connection.
-async fn follow(
-    client: &Client,
-    current: &Config,
-    (device, held): (DeviceId, &Cell<Position>),
-    expires: &Cell<Duration>,
-    say: &impl Fn(String),
-) -> Result<Grant, Error> {
-    loop {
-        let next = renew(client, device, held, say).await?;
-        match config(&next.snapshot) {
-            Ok(same) if same == *current => expires.set(next.expires),
-            // Also one that we cannot use: what it replaces is no longer allowed.
-            _ => return Ok(next),
-        }
-    }
-}
-
-/// Asks until there is a valid answer. A server that restarts or a lost connection takes
-/// nothing away: that is what the lease is for. Only a refusal ends this.
-///
-/// `held` is the newest position seen. The server must never go back behind it.
-async fn renew(
-    client: &Client,
-    device: DeviceId,
-    held: &Cell<Position>,
-    say: &impl Fn(String),
-) -> Result<Grant, Error> {
-    let mut failing = false;
-    loop {
-        sleep(ASK_EVERY).await;
-        match client.snapshot(device, Some(held.get())).await {
-            Ok(grant) => {
-                if failing {
-                    say("the control server answers again".into());
-                }
-                held.set(grant.snapshot.position());
-                return Ok(grant);
-            }
-            Err(error) if error.is::<Refused>() => return Err(error),
-            Err(error) => {
-                if !failing {
-                    say(format!(
-                        "no valid answer from the control server, asking again: {error}"
-                    ));
-                }
-                failing = true;
-            }
-        }
-    }
+    pending().await
 }
 
 enum ManagedCard {
     System(Arc<card::SystemCard>),
     Probe(ProbeCard),
+}
+
+impl ManagedCard {
+    fn config_changed(&self, config: &Config) {
+        if let Self::Probe(card) = self {
+            card.set_peers(config.peers().iter().map(|peer| peer.address));
+        }
+    }
 }
 
 impl card::Card for ManagedCard {

@@ -1,15 +1,16 @@
 //! The document in words. Names in it are [`Text`](meshnet_telemetry::Text), which is safe
 //! to print.
 
-use meshnet_telemetry::{Location, Path, Peer, RelayState, Session, Status};
+use meshnet_telemetry::{Path, Peer, RelayState, Session, State, Status};
 
-use crate::{diagnose, shell};
+use crate::{Places, diagnose, phase, shell};
 
 /// More than any usual cell needs. A longer one sticks out, instead of making every line as
 /// long. `format!` would panic at 65,536.
 const WIDEST_COLUMN: usize = 100;
 
-pub fn status(status: &Status, place: &Location) -> String {
+/// `state` comes from a service, which also knows its space.
+pub fn status(status: &Status, state: Option<&State>, places: &Places) -> String {
     let Status {
         agent,
         device,
@@ -30,6 +31,12 @@ pub fn status(status: &Status, place: &Location) -> String {
     ];
     let mut line = |about: &str, text: String| lines.push(format!("{about:<9}{text}"));
 
+    if let Some(space) = state.and_then(|state| state.space.as_ref()) {
+        line("space", phase::name(space));
+    }
+    if let Some(joining) = state.and_then(|state| state.joining.as_ref()) {
+        line("joining", phase::describe_joining(joining));
+    }
     line("relay", relay(status));
     line(
         "udp",
@@ -51,13 +58,13 @@ pub fn status(status: &Status, place: &Location) -> String {
             ),
         );
     }
-    let problems = diagnose::problems(&diagnose::findings(status));
+    let problems = diagnose::problems(&diagnose::findings(status, state, places));
     if problems > 0 {
         lines.push(String::new());
         lines.push(format!(
             "{}. This explains: {}",
             diagnose::problem_count(problems),
-            shell::meshnet_diagnose(place)
+            shell::meshnet("diagnose", places)
         ));
     }
     lines.join("\n")
@@ -102,7 +109,7 @@ fn peer_summary(peers: &[Peer]) -> String {
 
 pub fn peers(status: &Status) -> String {
     if status.peers.is_empty() {
-        return "no peers in the config".into();
+        return "no other device shares a rule with this one".into();
     }
     let head = [
         "NAME",
@@ -113,20 +120,23 @@ pub fn peers(status: &Status) -> String {
         "SESSION",
         "SENT",
         "RECEIVED",
-    ]
-    .map(String::from);
-    let mut rows = vec![head];
-    rows.extend(status.peers.iter().map(row));
-    let widths: [usize; 8] =
-        std::array::from_fn(|column| width(rows.iter().map(|row| row[column].as_str())));
-    let line = |row: &[String; 8]| {
+    ];
+    table(head, status.peers.iter().map(row).collect())
+}
+
+pub fn table<const N: usize>(head: [&str; N], rows: Vec<[String; N]>) -> String {
+    let mut all = vec![head.map(String::from)];
+    all.extend(rows);
+    let widths: [usize; N] =
+        std::array::from_fn(|column| width(all.iter().map(|row| row[column].as_str())));
+    let line = |row: &[String; N]| {
         let cells = row
             .iter()
             .zip(widths)
             .map(|(cell, w)| format!("{cell:<w$}"));
         cells.collect::<Vec<_>>().join("  ").trim_end().to_owned()
     };
-    rows.iter().map(line).collect::<Vec<_>>().join("\n")
+    all.iter().map(line).collect::<Vec<_>>().join("\n")
 }
 
 fn row(peer: &Peer) -> [String; 8] {

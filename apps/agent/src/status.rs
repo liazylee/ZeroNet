@@ -58,14 +58,18 @@ pub(crate) struct Seen<'a> {
 impl Publisher {
     pub fn new(sources: Sources) -> (Self, watch::Receiver<Option<Document>>) {
         let (latest, receiver) = watch::channel(None);
-        let publisher = Self {
+        (Self::to(sources, latest), receiver)
+    }
+
+    /// Puts its documents where somebody else has put others before.
+    pub fn to(sources: Sources, latest: watch::Sender<Option<Document>>) -> Self {
+        Self {
             next: sources.started,
             sources,
             latest,
             without_session: HashMap::new(),
             config_refused: false,
-        };
-        (publisher, receiver)
+        }
     }
 
     pub(crate) fn is_due(&self, now: Instant) -> bool {

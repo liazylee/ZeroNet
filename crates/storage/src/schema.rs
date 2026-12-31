@@ -9,6 +9,7 @@ use crate::Error;
 pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../../../db/migrations/0001_control_server.sql"),
     include_str!("../../../db/migrations/0002_networks_behind_gateways.sql"),
+    include_str!("../../../db/migrations/0003_spaces_with_a_key.sql"),
 ];
 
 /// Settings of a connection, not of the file. They cannot be changed inside a transaction.
@@ -155,6 +156,52 @@ mod tests {
                 assert!(db.execute_batch(&wrong).is_err(), "{wrong}");
             }
         }
+    }
+
+    /// What is in use today must go on as it is: nobody comes in by a key, and nobody may more
+    /// than before. And it gets a secret that nobody can guess.
+    #[test]
+    fn a_database_from_before_the_keys_stays_as_closed_as_it_was() {
+        let folder = std::env::temp_dir().join(format!("ct12-schema-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir(&folder).unwrap();
+        let mut secrets = Vec::new();
+        for n in 0..3 {
+            let file = folder.join(format!("{n}.db"));
+            let mut db = Connection::open(&file).unwrap();
+            prepare(&db).unwrap();
+            migrate(&mut db, &MIGRATIONS[..2], |_| Ok(())).unwrap();
+            db.execute_batch(&format!(
+                "INSERT INTO network VALUES (1, 'home', '10.77.0.0/24', x'{0}', x'{0}', 9,
+                                             '0123456789abcdef', 3600, 0, NULL, NULL);
+                 INSERT INTO audit VALUES (1, 0, 'console', 'network created', '', 1);",
+                "07".repeat(32)
+            ))
+            .unwrap();
+            drop(db);
+            // Whoever only looks, changes nothing.
+            crate::Store::check(&file).unwrap();
+            assert!(matches!(
+                crate::Store::open_beside(&file),
+                Err(Error::OtherProgram)
+            ));
+            let store = crate::Store::open(&file).unwrap();
+            let secret = *store.join_secret().unwrap().expose();
+            let overview = store.overview(std::time::SystemTime::now()).unwrap();
+            assert_eq!(overview.access, crate::Access::default());
+            assert_eq!(overview.access.admission, crate::Admission::Approval);
+            assert!(overview.access.members_may.services().is_empty());
+            assert_eq!(overview.position.version, 9, "no device needs to ask");
+            drop(store);
+            // It stays the same from now on.
+            let store = crate::Store::open(&file).unwrap();
+            assert_eq!(*store.join_secret().unwrap().expose(), secret);
+            secrets.push(secret);
+        }
+        secrets.sort();
+        secrets.dedup();
+        assert!(secrets.len() == 3 && !secrets.contains(&[0; 16]));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

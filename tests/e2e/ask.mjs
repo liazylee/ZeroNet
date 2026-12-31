@@ -3,8 +3,10 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 
 const sha256 = (data) => createHash("sha256").update(data);
 
+export const keyOf = (token) => sha256(token).digest();
+
 export async function ask(port, token, target, time = Date.now()) {
-  const key = sha256(token).digest();
+  const key = keyOf(token);
   const nonce = randomBytes(16).toString("hex");
   const request = ["MeshNet admin request v1", time, nonce, "GET", target, sha256("").digest("hex")];
   const code = createHmac("sha256", key).update(request.join("\n")).digest("hex");

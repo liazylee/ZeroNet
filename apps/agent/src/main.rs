@@ -1,8 +1,12 @@
 //! Commands for a device, both before and after it has a config file.
 
 mod control;
+mod service;
+#[cfg(windows)]
+mod windows;
 
 use std::{
+    ffi::{OsStr, OsString},
     fs, io,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -11,7 +15,7 @@ use std::{
 };
 
 use meshnet_agent::{
-    agent::{self, Parts},
+    agent::{self, IfRefused, Parts},
     card, clashes,
     config_file::{self, LOOK_EVERY},
     keygen,
@@ -24,19 +28,44 @@ use meshnet_engine::{Config, Engine, Keys, PeerChanges};
 use meshnet_telemetry::{Lines, Listener, Location, printable, serve};
 use tokio::{runtime::Runtime, sync::mpsc};
 
+use control::managed::CardKind;
+use service::{
+    Options,
+    spaces::{self, Entry},
+};
+
 const USAGE: &str = "usage:
+  meshnet-agent service <folder>   run all the time, and do what `meshnet join` and the app say.
+                                   The folder has this device's keys and its spaces
+      --probe                      send and answer pings without a system card
+      --socket <place>             answer `meshnet --socket <place>` there
+      --commands <place>           take commands there
+      --log <file>                 write there instead of to the terminal
+  meshnet-agent adopt <folder> <key> [name]
+                                   begin that folder with one space, if it has none yet
+
+  Without the service, and without a list of spaces:
   meshnet-agent keygen <folder>    create this device's two secret keys
-  meshnet-agent join <folder> <join-line> <name>
+  meshnet-agent join <folder> <key> <name>
                                    request approval and preview the signed snapshot
-  meshnet-agent connect <folder> <join-line> <name> [--probe]
+  meshnet-agent connect <folder> <key> <name> [--probe]
                                    ask to join, wait for the admin's approval, and run until
                                    Ctrl-C. Makes the keys in the folder if there are none
-                                   --probe sends and answers pings without a system card
   meshnet-agent check <config>     look for mistakes, change nothing
-  meshnet-agent run <config>       join the virtual network until Ctrl-C
+  meshnet-agent run <config> [--socket <place>]
+                                   join the virtual network of a config file until Ctrl-C
 
-  run <config> --socket <place>    answer `meshnet --socket <place>` there, instead of at
-                                   the usual place";
+  <key> is a space key or a join line from the admin.";
+
+/// For the installer. Everybody else has a window for it.
+#[cfg(windows)]
+const USAGE_ON_WINDOWS: &str = "
+  As administrator, with this program in its place in Program Files:
+  meshnet-agent install            make the service MeshNet, or bring it up to date
+  meshnet-agent uninstall [--forget]
+                                   remove it, with --forget also the device's keys and spaces
+  meshnet-agent stop               stop what is installed, so that its files can be replaced
+  meshnet-agent start              start it again";
 
 fn main() -> ExitCode {
     match execute() {
@@ -53,8 +82,21 @@ fn main() -> ExitCode {
 
 fn execute() -> Result<ExitCode, String> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    if let Some(result) = on_windows(&arguments) {
+        return result.map(|()| ExitCode::SUCCESS);
+    }
     match &arguments[..] {
         [command, folder] if command == "keygen" => keygen(Path::new(folder)),
+        [command, folder, options @ ..] if command == "service" => {
+            match service_options(folder, options) {
+                Some(options) => service::run(options?, say_ready, stop_signal),
+                None => return Ok(wrong_usage()),
+            }
+        }
+        [command, folder, key, name @ ..] if command == "adopt" && name.len() < 2 => {
+            adopt(Path::new(folder), key, name.first().map(|name| &**name))
+        }
         [command, folder, line, name, options @ ..]
             if (command == "join" && options.is_empty())
                 || (command == "connect" && (options.is_empty() || options == ["--probe"])) =>
@@ -74,12 +116,116 @@ fn execute() -> Result<ExitCode, String> {
         [command, config, option, place] if command == "run" && option == "--socket" => {
             Location::try_from(place.clone()).and_then(|place| run(Path::new(config), &place))
         }
-        _ => {
-            eprintln!("{USAGE}");
-            return Ok(ExitCode::from(2));
-        }
+        _ => return Ok(wrong_usage()),
     }?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// `None` if it is a command that other systems have, too.
+#[cfg(windows)]
+fn on_windows(arguments: &[OsString]) -> Option<Result<(), String>> {
+    use windows::{host, install};
+    let words: Vec<_> = arguments.iter().map(|word| word.to_str()).collect();
+    Some(match words[..] {
+        [Some("install")] => install::install(),
+        [Some("uninstall")] => install::uninstall(false),
+        [Some("uninstall"), Some("--forget")] => install::uninstall(true),
+        [Some("stop")] => install::stop(),
+        [Some("start")] => install::start(),
+        // Not for people: it is in the registration of the service.
+        [Some("windows-service"), _] => host::run(PathBuf::from(&arguments[1])),
+        _ => return None,
+    })
+}
+
+fn wrong_usage() -> ExitCode {
+    eprintln!("{USAGE}");
+    #[cfg(windows)]
+    eprintln!("{USAGE_ON_WINDOWS}");
+    ExitCode::from(2)
+}
+
+/// systemd waits for this before it says that the service runs (`Type=notify`).
+#[cfg(target_os = "linux")]
+fn say_ready() {
+    use std::os::{
+        linux::net::SocketAddrExt,
+        unix::{
+            ffi::OsStrExt,
+            net::{SocketAddr, UnixDatagram},
+        },
+    };
+    let Some(place) = std::env::var_os("NOTIFY_SOCKET") else {
+        return;
+    };
+    let address = match place.as_bytes() {
+        [b'@', name @ ..] => SocketAddr::from_abstract_name(name),
+        _ => SocketAddr::from_pathname(&place),
+    };
+    let said =
+        address.and_then(|address| UnixDatagram::unbound()?.send_to_addr(b"READY=1", &address));
+    if let Err(error) = said {
+        eprintln!("cannot tell systemd that the service runs: {error}");
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn say_ready() {}
+
+/// `None` if they are not to be understood.
+fn service_options(folder: &OsStr, words: &[OsString]) -> Option<Result<Options, String>> {
+    let mut options = Options {
+        folder: folder.into(),
+        card: CardKind::SystemWithOpenDoor,
+        status: Location::default(),
+        commands: Location::commands(),
+        log: None,
+    };
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        let place = match word.to_str()? {
+            "--probe" => {
+                options.card = CardKind::Probe;
+                continue;
+            }
+            "--log" => {
+                options.log = Some(words.next()?.into());
+                continue;
+            }
+            "--socket" => &mut options.status,
+            "--commands" => &mut options.commands,
+            _ => return None,
+        };
+        match Location::try_from(words.next()?.clone()) {
+            Ok(location) => *place = location,
+            Err(error) => return Some(Err(error)),
+        }
+    }
+    Some(Ok(options))
+}
+
+/// For an installation from before there was a service.
+fn adopt(folder: &Path, key: &OsStr, name: Option<&OsStr>) -> Result<(), String> {
+    let key = key.to_str().ok_or("invalid space key")?;
+    let key = control::usable_key(key).map_err(|error| error.to_string())?;
+    let name = match name {
+        Some(name) => name
+            .to_str()
+            .ok_or("invalid device name")?
+            .parse()
+            .map_err(|error: meshnet_control_domain::registration::InvalidName| {
+                error.to_string()
+            })?,
+        None => service::default_name(),
+    };
+    let entry = Entry {
+        key,
+        name,
+        space: None,
+    };
+    let file = spaces::adopt(folder, entry)?;
+    println!("{} is written", file.display());
+    Ok(())
 }
 
 fn keygen(folder: &Path) -> Result<(), String> {
@@ -272,6 +418,7 @@ async fn join(file: &Path, place: &Location, log: Lines) -> Result<(), String> {
         first_peers,
         endpoint,
         reloads: reload_queue,
+        if_refused: IfRefused::KeepOld,
         config_changed: Box::new(lans.config_changed()),
         status,
     };

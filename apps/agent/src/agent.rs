@@ -9,6 +9,8 @@
 //!  network --> path finder ---------+
 //! ```
 //!
+//! In a network that an admin runs, new configs come from the control server instead.
+//!
 //! Only this loop touches the engine, so nothing can happen between "is it
 //! allowed?" and "encrypt it". It never waits for a peer or for the card: if
 //! something has no room, the packet is dropped and counted.
@@ -60,9 +62,19 @@ pub struct Parts<C> {
     pub first_peers: PeerChanges,
     pub endpoint: Endpoint,
     pub reloads: mpsc::Receiver<Reload>,
+    pub if_refused: IfRefused,
     /// Hears each new config, once it is in force. Must not wait for anything.
     pub config_changed: Box<dyn Fn(&Config) + Send>,
     pub status: Publisher,
+}
+
+/// What happens to the config in force if a new one is no good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IfRefused {
+    /// It stays. A file that somebody is writing may be wrong for a while.
+    KeepOld,
+    /// The agent stops. The new one may take a right away, so the old one is no longer true.
+    Stop,
 }
 
 /// Why the agent stopped without being asked to.
@@ -71,6 +83,8 @@ pub enum Failure {
     Card(io::Error),
     Endpoint,
     Expired,
+    /// See [`IfRefused::Stop`].
+    Config(String),
 }
 
 impl fmt::Display for Failure {
@@ -79,6 +93,7 @@ impl fmt::Display for Failure {
             Self::Card(error) => write!(f, "the virtual card stopped working: {error}"),
             Self::Endpoint => f.write_str("the path finder stopped unexpectedly"),
             Self::Expired => f.write_str("the control server lease ended"),
+            Self::Config(why) => write!(f, "the running engine cannot take the new config: {why}"),
         }
     }
 }
@@ -109,6 +124,7 @@ pub async fn run_while<C: Card>(
         first_peers,
         endpoint,
         mut reloads,
+        if_refused,
         config_changed,
         status,
     } = parts;
@@ -126,6 +142,7 @@ pub async fn run_while<C: Card>(
         reported: Totals::default(),
         next_report: Instant::now() + REPORT_EVERY,
         report_wait: REPORT_EVERY,
+        if_refused,
         config_changed,
         status,
         say,
@@ -200,6 +217,7 @@ struct Agent<C, S> {
     reported: Totals,
     next_report: Instant,
     report_wait: Duration,
+    if_refused: IfRefused,
     config_changed: Box<dyn Fn(&Config) + Send>,
     status: Publisher,
     say: S,
@@ -356,7 +374,7 @@ impl<C: Card, S: Fn(String)> Agent<C, S> {
         }
     }
 
-    /// Switches to the edited config, or says why not and keeps the old one.
+    /// Switches to the new config, or says why not and does what [`IfRefused`] says.
     async fn reload(&mut self, reload: Reload) -> Result<(), Failure> {
         let old = self.engine.config().clone();
         let applied = reload.and_then(|new| {
@@ -372,6 +390,7 @@ impl<C: Card, S: Fn(String)> Agent<C, S> {
                 (self.config_changed)(self.engine.config());
                 self.change_peers(changes).await
             }
+            Err(why) if self.if_refused == IfRefused::Stop => Err(Failure::Config(why)),
             Err(why) => {
                 (self.say)(format!(
                     "config not used, the old one stays in force: {why}"

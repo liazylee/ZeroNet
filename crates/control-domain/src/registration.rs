@@ -97,6 +97,8 @@ pub struct DeviceName(String);
 pub struct InvalidName;
 
 impl DeviceName {
+    pub const LONGEST: usize = 63;
+
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -107,7 +109,7 @@ impl FromStr for DeviceName {
 
     fn from_str(text: &str) -> Result<Self, InvalidName> {
         let allowed = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
-        let fits = (1..=63).contains(&text.len())
+        let fits = (1..=Self::LONGEST).contains(&text.len())
             && text.bytes().all(allowed)
             && !text.starts_with('-')
             && !text.ends_with('-');

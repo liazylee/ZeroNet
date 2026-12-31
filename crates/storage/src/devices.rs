@@ -3,16 +3,28 @@
 use std::{net::Ipv4Addr, time::SystemTime};
 
 use meshnet_control_domain::{
-    DeviceId, DeviceName, DeviceState, Fingerprint, PeerId, PublicKey, Registration,
-    registration::is_usable_tunnel_key,
+    Admission as Code, DeviceId, DeviceName, DeviceState, Fingerprint, Identity, PeerId, PublicKey,
+    Registration, registration::is_usable_tunnel_key,
 };
 use meshnet_ipam::Pool;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
-use crate::{Actor, Change, Error, Refusal, Store, published, seconds, text, time};
+use crate::{
+    Actor, Admission, Change, Error, Refusal, Store, access, network, published, seconds, text,
+    time,
+};
 
 /// Anybody can ask to join, so the waiting list must have an end.
 pub const MAX_PENDING: u32 = 100;
+
+/// So many devices can enter within an hour because they have the key. Otherwise somebody with a
+/// stolen one could use up all addresses in a night.
+pub const MOST_BY_KEY: u32 = 20;
+const HOUR: u64 = 3600;
+
+/// What the log says about them. Together with "device approved", these are all who ever became
+/// members.
+pub(crate) const ENTERED: &str = "device entered with the key";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
@@ -55,9 +67,10 @@ impl Device {
 }
 
 impl Store {
-    /// Puts a device on the waiting list. The same device again gets its present state and
-    /// changes nothing: not its name, which the admin may have corrected, and not its
-    /// tunnel key, which the admin may be comparing at this moment.
+    /// Lets a device in that shows the space's key, or puts it on the waiting list. The same
+    /// device again gets its present state. A device that is not waiting changes nothing by
+    /// asking: not its name, which the admin may have corrected, and not its tunnel key, which
+    /// the admin may be comparing at this moment.
     ///
     /// The caller has checked that the owner of `path_id` asks for this.
     pub fn register(
@@ -67,39 +80,49 @@ impl Store {
         now: SystemTime,
     ) -> Result<Device, Error> {
         self.change(now, |tx| {
-            if let Some(device) = by_path_id(tx, path_id)? {
-                return if device.tunnel_key == wish.tunnel_key {
-                    Ok((device, None))
-                } else {
-                    Err(Refusal::OtherTunnelKey.into())
-                };
+            let known = by_path_id(tx, path_id)?;
+            let is_new = known.is_none();
+            let device = match known {
+                Some(device) if device.tunnel_key != wish.tunnel_key => {
+                    return Err(Refusal::OtherTunnelKey.into());
+                }
+                Some(device) => device,
+                None => insert(tx, path_id, wish, now)?,
+            };
+            // Whoever was rejected or removed needs the admin, whatever they show.
+            let key = match device.state {
+                DeviceState::Pending => look_at_key(tx, &device, wish.admission.as_ref(), now)?,
+                _ => return Ok((device, None)),
+            };
+            let without_a_place = match key {
+                Key::Opens => match enter(tx, &device, now) {
+                    Ok(change) => return Ok((by_id(tx, device.id)?, Some(change))),
+                    Err(Error::Refused(refusal)) => Some(refusal.to_string()),
+                    Err(error) => return Err(error),
+                },
+                Key::TooMany => Some(format!("{MOST_BY_KEY} others came with it within an hour")),
+                Key::None => None,
+            };
+            if !is_new {
+                return Ok((device, None));
             }
-            if !is_usable_tunnel_key(&wish.tunnel_key) {
-                return Err(Refusal::UnusableTunnelKey.into());
-            }
+            // Only now: strangers who fill the list must not keep out whoever has the key.
             let pending: u32 = tx.query_row(
                 "SELECT count(*) FROM device WHERE state = 'pending'",
                 [],
                 |row| row.get(0),
             )?;
-            if pending >= MAX_PENDING {
+            if pending > MAX_PENDING {
                 return Err(Refusal::TooManyPending.into());
             }
-            tx.execute(
-                "INSERT INTO device (name, path_id, tunnel_key, state, registered_at)
-                 VALUES (?1, ?2, ?3, 'pending', ?4)",
-                params![
-                    wish.name.as_str(),
-                    path_id.to_string(),
-                    wish.tunnel_key.to_string(),
-                    seconds(now)
-                ],
-            )?;
-            let device = by_path_id(tx, path_id)?.expect("just written");
+            let mut detail = format!("{}, fingerprint {}", device.label(), device.fingerprint());
+            if let Some(why) = without_a_place {
+                detail += &format!(". It has the key, but {why}");
+            }
             let change = Change {
                 actor: Actor::Device(device.id),
                 action: "asked to join",
-                detail: format!("{}, fingerprint {}", device.label(), device.fingerprint()),
+                detail,
                 // Members do not hear of strangers, or a stranger could wake them all.
                 for_devices: false,
             };
@@ -281,6 +304,106 @@ fn member_where(db: &Connection, column: &str, value: &str) -> rusqlite::Result<
         |row| row.get(0).map(DeviceId),
     )
     .optional()
+}
+
+fn insert(
+    tx: &Connection,
+    path_id: PeerId,
+    wish: &Registration,
+    now: SystemTime,
+) -> Result<Device, Error> {
+    if !is_usable_tunnel_key(&wish.tunnel_key) {
+        return Err(Refusal::UnusableTunnelKey.into());
+    }
+    tx.execute(
+        "INSERT INTO device (name, path_id, tunnel_key, state, registered_at)
+         VALUES (?1, ?2, ?3, 'pending', ?4)",
+        params![
+            wish.name.as_str(),
+            path_id.to_string(),
+            wish.tunnel_key.to_string(),
+            seconds(now)
+        ],
+    )?;
+    Ok(by_path_id(tx, path_id)?.expect("just written"))
+}
+
+/// What the key is good for that a device has shown.
+enum Key {
+    /// There is none, or it is a wrong one, or this space does not go by it.
+    None,
+    Opens,
+    TooMany,
+}
+
+fn look_at_key(
+    tx: &Connection,
+    device: &Device,
+    shown: Option<&Code>,
+    now: SystemTime,
+) -> rusqlite::Result<Key> {
+    let Some(code) = shown else {
+        return Ok(Key::None);
+    };
+    let server = network(tx, "server_secret").map(Identity::from_bytes)?;
+    let fits =
+        access::join_secret(tx)?.admits(code, server.id(), device.path_id, device.tunnel_key);
+    if !fits || access::read(tx)?.admission != Admission::Key {
+        return Ok(Key::None);
+    }
+    // If somebody has set the clock back, later ones count too: then the admin decides.
+    let lately: u32 = tx.query_row(
+        "SELECT count(*) FROM device WHERE entered_by_key_at > ?1",
+        [seconds(now).saturating_sub(HOUR)],
+        |row| row.get(0),
+    )?;
+    Ok(if lately < MOST_BY_KEY {
+        Key::Opens
+    } else {
+        Key::TooMany
+    })
+}
+
+/// Makes a waiting device a member because it has the key. Refused if there is no place for it.
+fn enter(tx: &Transaction<'_>, device: &Device, now: SystemTime) -> Result<Change, Error> {
+    let id = device.id;
+    if let Some(other) = member_where(tx, "tunnel_key", &device.tunnel_key.to_string())? {
+        return Err(Refusal::TunnelKeyTaken(other).into());
+    }
+    let address = free_address(tx, id, now)?;
+    let name = free_name(tx, &device.name)?;
+    tx.execute(
+        "UPDATE device SET name = ?2, entered_by_key_at = ?3 WHERE id = ?1",
+        params![id.0, name.as_str(), seconds(now)],
+    )?;
+    make_member(tx, id, address, now)?;
+    let device = by_id(tx, id)?;
+    Ok(Change {
+        actor: Actor::Device(id),
+        action: ENTERED,
+        detail: format!(
+            "{}, fingerprint {}, address {address}",
+            device.label(),
+            device.fingerprint()
+        ),
+        for_devices: true,
+    })
+}
+
+/// `laptop`, or if a member is called that, `laptop-2`, `laptop-3` and so on.
+fn free_name(tx: &Connection, wish: &DeviceName) -> rusqlite::Result<DeviceName> {
+    let mut name = wish.clone();
+    let mut number = 1;
+    while member_where(tx, "name", name.as_str())?.is_some() {
+        number += 1;
+        let end = format!("-{number}");
+        // Names are ASCII, so every place is one between two characters.
+        let kept = wish.as_str().len().min(DeviceName::LONGEST - end.len());
+        name = format!("{}{end}", &wish.as_str()[..kept])
+            .parse()
+            .expect("the same letters, and a digit at the end");
+    }
+    Ok(name)
 }
 
 /// Trusts nobody about `address`: if it still rests, its row stays, and the schema refuses.
