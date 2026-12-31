@@ -216,6 +216,21 @@ Add-LocalGroupMember -SID S-1-5-32-545 -Member trial
 [void](& icacls.exe $public /grant 'trial:(OI)(CI)M' '*S-1-5-19:(OI)(CI)M')
 $pathBefore = Get-MachinePath
 
+# As Explorer does it when an administrator presses "Continue" at a closed folder.
+function Add-Entry([string]$rights) { [void](& icacls.exe $data /grant "trial:(OI)(CI)$rights") }
+function Assert-Private([string]$what) {
+    Assert-That "$what`: only administrators and the system have the folder" {
+        $trusted = 'S-1-5-18', 'S-1-5-32-544'
+        $sid = [Security.Principal.SecurityIdentifier]
+        $others = foreach ($one in @(Get-Item -LiteralPath $data) + @(Get-ChildItem -LiteralPath $data -Recurse -Force)) {
+            $acl = Get-Acl -LiteralPath $one.FullName
+            if ($acl.GetOwner($sid).Value -notin $trusted) { "$($one.Name) belongs to $($acl.Owner)" }
+            $acl.GetAccessRules($true, $true, $sid) | Where-Object { $_.IdentityReference.Value -notin $trusted } | ForEach-Object { "$($one.Name): $($_.IdentityReference) $($_.FileSystemRights)" }
+        }
+        $script:why = $others -join "`n"
+        -not $others -and (Get-Acl -LiteralPath $data).AreAccessRulesProtected
+    }
+}
 function Assert-OldRuns([string]$what) {
     Assert-Connected $what $before.Device.address 90
     Assert-Ping "$what`: it reaches another device" $laptop.home
@@ -299,6 +314,31 @@ try {
         Assert-Same 'PATH has the programs once' (Get-MachinePath) "$($pathBefore.TrimEnd(';'));$folder"
     }
 
+    Start-Part 'an upgrade after somebody has looked into the folder' {
+        Assert-Private 'before it'
+        Add-Entry 'RX'
+        Assert-Same 'one more may read: the installer' (Invoke-Setup $Setup 'others-read') 0
+        Assert-Connected 'after it' $before.Device.address
+        Assert-SameDevice 'after it'
+        Assert-Private 'after it'
+
+        Add-Entry 'M'
+        Assert-Same 'one more may write: the installer says that it failed' (Invoke-Setup $Setup 'others-write') 10
+        Assert-Connected 'what was there runs on' $before.Device.address
+        Assert-SameDevice 'after it'
+        # With what the installer says, somebody can repair it and keep the device.
+        $commands = [regex]::Matches($script:setupLog, '(?m)^\s*(icacls .*?)\s*$') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique
+        Assert-That 'the installer says how to put that right' { $script:why = $script:setupLog -split "`n" -match 'error' -join "`n"; $commands }
+        foreach ($command in $commands) { Write-Host "note   $command"; $answer = Invoke-Program cmd.exe '/d', '/c', $command; Assert-Same 'the command' $answer.Code 0 }
+        Assert-Same 'after that, the installer' (Invoke-Setup $Setup 'repaired') 0
+        Assert-Connected 'after it' $before.Device.address
+        Assert-SameDevice 'after it'
+        Assert-Private 'after it'
+        # Whatever was found: the next parts begin with a folder in order.
+        [void](& icacls.exe $data /remove trial /T)
+        Start-Service MeshNet
+    }
+
     Start-Part 'an upgrade of the service that fails' {
         $running = Get-Agents
         $code = Invoke-Setup $Broken 'broken-again'
@@ -324,8 +364,11 @@ try {
     }
 
     Start-Part 'removing it with everything' {
+        # It is no reason to keep the keys, and to say that they are gone.
+        Add-Entry 'M'
         Assert-Same 'the uninstaller' (Uninstall-MeshNet 'forget' '/FORGET') 0
         Assert-NothingLeft 'after it'
+        if (Test-Path $data) { Remove-Item $data -Recurse -Force }
     }
 
     # ------------------------------------------------------------ a first installation
@@ -401,6 +444,53 @@ try {
         Start-Service MeshNet
         Assert-Connected 'started' $desk
         Assert-Service 'started'
+    }
+
+    Start-Part 'stopped for new programs' {
+        # The same order as the installer gives.
+        $agent = "$Programs\meshnet-agent.exe"
+        $held = 0
+        foreach ($i in 1..10) {
+            Assert-That "stop $i" { (Invoke-Program $agent 'stop').Code -eq 0 }
+            try { [IO.File]::Open("$folder\meshnet-agent.exe", 'Open', 'ReadWrite', 'None').Dispose() } catch { $held++ }
+            Assert-That "start $i" { (Invoke-Program $agent 'start').Code -eq 0 }
+        }
+        Assert-Same 'the program could be replaced at once each time' $held 0
+        foreach ($i in 1..3) {
+            Assert-Connected "before $i" $desk
+            $first = (Invoke-Program sc.exe 'stop', 'MeshNet').Said
+            Assert-That "stop while it stops, $i" { $answer = Invoke-Program $agent 'stop'; $script:why += " after $($first -replace '\s+', ' ')"; $answer.Code -eq 0 }
+            Assert-Same "it is stopped, $i" (Get-MeshNetService).State 'Stopped'
+            Assert-That "no agent, $i" { $script:why = Get-Agents; -not $script:why } 5
+            [void](Invoke-Program sc.exe 'start', 'MeshNet')
+            Assert-That "stop while it starts, $i" { (Invoke-Program $agent 'stop').Code -eq 0 }
+            Assert-Same "it is stopped again, $i" (Get-MeshNetService).State 'Stopped'
+            Start-Service MeshNet
+        }
+        Assert-Connected 'after all that' $desk
+    }
+
+    Start-Part 'the firewall command does not end' {
+        # Windows starts another program in its place, one that waits for ten minutes.
+        $instead = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\netsh.exe'
+        [void](New-Item -Force $instead)
+        Set-ItemProperty $instead Debugger "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe -NoProfile -Command Start-Sleep 600 #"
+        try {
+            Assert-Same 'pause' (Invoke-Meshnet pause).Code 0
+            Assert-That 'paused: no card' { $script:why = Get-Cards; -not $script:why } 30
+            [void](Invoke-Meshnet resume)
+            Assert-Connected 'resumed, although nobody opens the door' $desk 60
+            Assert-Ping 'it reaches another device' $laptop.lab
+            [void](Invoke-Program sc.exe 'stop', 'MeshNet')
+            Assert-That 'it stops' { $script:why = (Get-MeshNetService).State; $script:why -eq 'Stopped' } 35
+        } finally {
+            Remove-Item $instead -Force
+            Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" | Where-Object CommandLine -like '*Start-Sleep 600*' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+            Assert-That 'it can be started again' { (Get-MeshNetService).State -eq 'Stopped' } 30
+            Start-Service MeshNet
+        }
+        Assert-Connected 'after it' $desk
+        Assert-Service 'after it'
     }
 
     Start-Part 'pause and leave' {
@@ -566,6 +656,8 @@ public static extern bool LogonUserW(string user, string domain, string password
     Start-Part 'removing the new installation with everything' {
         Assert-Same 'the uninstaller' (Uninstall-MeshNet 'last' '/FORGET') 0
         Assert-NothingLeft 'after it'
+        $drivers = (Invoke-Program pnputil.exe '/enum-drivers', '/class', 'Net').Said -split "`n`n" -match 'wintun' -replace '\s+', ' '
+        Write-Host "note   the driver: $(if ($drivers) { $drivers } else { 'nothing' }). wintun.sys: $(Test-Path "$env:SystemRoot\System32\drivers\wintun.sys"). $((Get-CimInstance Win32_SystemDriver -Filter "Name = 'wintun'" | ForEach-Object { "$($_.Name) $($_.State) $($_.PathName)" }))"
         foreach ($user in 'trial', $env:USERNAME) {
             $cache = "$env:SystemDrive\Users\$user\AppData\Local\MeshNet"
             if (Test-Path $cache) { Write-Host ('note   it leaves behind: {0}, {1:n1} MB' -f $cache, ((Get-ChildItem $cache -Recurse -Force -File | Measure-Object Length -Sum).Sum / 1MB)) }

@@ -168,6 +168,8 @@ async fn visit(
             peers.any(|peer| peer.address == there && matches!(peer.session, Session::Ready { .. }))
         })
     });
+    // The document is up to a second old, and without a session nothing would have come back.
+    let session = session || found.ping || found.tcp.is_some();
     Ok(json!({
         "session": session,
         "ping": found.ping,
