@@ -14,6 +14,7 @@ pub mod config_file;
 pub mod keygen;
 pub mod lans;
 pub mod local_networks;
+pub mod probe_card;
 pub mod relay_log;
 pub mod report;
 pub mod status;
