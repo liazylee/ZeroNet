@@ -20,3 +20,14 @@ Each takes about a minute. They can run at the same time.
 - `admin-page-domain.mjs` puts a proxy with TLS in front of the page, as Cloudflare and nginx are on a real server. It stays signed in, meets a proxy that answers in place of the server, and looks for secrets in all that went through. Nine lines begin with `ok`.
 
 `enter.mjs` enters a space with its key as the [contract](../../contracts/device-sync/README.md) describes it, without our own program.
+
+# The app with the real service
+
+`desktop-app.mjs` does the same with the [window](../../docs/features/14-desktop-app.md): it joins one space with its key, a second one that has to approve, pauses, and leaves. Only on Windows, and the window stays off every screen.
+
+```sh
+cargo build -p meshnet-agent -p meshnet-cli -p meshnet-control -p meshnet-relay -p meshnet-desktop
+npm install --prefix target/e2e playwright-core
+cp tests/e2e/*.mjs target/e2e/
+node target/e2e/desktop-app.mjs target/debug
+```
