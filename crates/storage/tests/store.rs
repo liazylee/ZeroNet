@@ -1093,7 +1093,7 @@ fn the_schema_itself_keeps_networks_and_their_rules_apart() {
         network(c, "192.168.10.255", 32),
         // An address inside a block, and more than the largest private block.
         network(c, "192.168.30.5", 24),
-        network(c, "0.0.0.0", 0),
+        network(c, "200.0.0.0", 7),
         network(waiting, "192.168.30.0", 24),
         network(99, "192.168.30.0", 24),
         // Under a rule that was checked against something else.
