@@ -8,13 +8,16 @@ use std::{
     fs, io,
     net::SocketAddr,
     path::PathBuf,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
 use common::{Device, Rule};
 use meshnet_agent::{
-    agent::{Failure, Parts, run},
+    agent::{Failure, Parts, run_while},
     card::Card,
     config_file::{Reload, watch},
     lans::Found,
@@ -88,6 +91,15 @@ impl Ready {
 
     /// `room`: how many packets the operating system takes before it is full.
     fn start_with_room(self, config: &str, room: usize) -> Running {
+        self.start_while(config, room, || true)
+    }
+
+    fn start_while(
+        self,
+        config: &str,
+        room: usize,
+        valid: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Running {
         let Self { device, endpoint } = self;
         let (engine, first_peers) = Engine::new(
             config.parse().unwrap(),
@@ -124,9 +136,9 @@ impl Ready {
             config_changed: Box::new(move |config| drop(tell.send(config.clone()))),
             status: publisher,
         };
-        let task = tokio::spawn(run(parts, move |line| drop(say.send(line)), async move {
-            drop(stopped.await)
-        }));
+        let say = move |line| drop(say.send(line));
+        let stop_here = async move { drop(stopped.await) };
+        let task = tokio::spawn(run_while(parts, say, stop_here, valid));
         Running {
             device,
             address,
@@ -303,6 +315,39 @@ async fn traffic_crosses_and_the_receiver_refuses_what_it_did_not_allow() {
         b.to_string()
             .contains("in: 2 passed, 1 refused by the rules")
     );
+}
+
+/// The next look at the clock can be a while away. A packet does not get through until then.
+#[tokio::test]
+async fn no_packet_passes_after_the_lease() {
+    for (sender_ends, receiver_ends) in [(true, false), (false, true)] {
+        let (a, b) = (Ready::new("a", 1).await, Ready::new("b", 2).await);
+        let a_config = config(&a.device, &[&b.known()], RULES);
+        let b_config = config(&b.device, &[&a.known()], RULES);
+        let (leases, flags): (Vec<_>, Vec<_>) = (0..2)
+            .map(|_| {
+                let lease = Arc::new(AtomicBool::new(true));
+                (Arc::clone(&lease), move || lease.load(Relaxed))
+            })
+            .unzip();
+        let mut flags = flags.into_iter();
+        let mut a = a.start_while(&a_config, 100, flags.next().unwrap());
+        let mut b = b.start_while(&b_config, 100, flags.next().unwrap());
+        a.says("b: encrypted session ready").await;
+        b.says("a: encrypted session ready").await;
+        let (ad, bd) = (a.device.clone(), b.device.clone());
+        a.send(&ping(&ad, &bd, 1)).await;
+        assert_eq!(b.next().await, ping(&ad, &bd, 1));
+
+        leases[0].store(!sender_ends, Relaxed);
+        leases[1].store(!receiver_ends, Relaxed);
+        a.send(&ping(&ad, &bd, 2)).await;
+        let ended = if sender_ends { a.task } else { b.task };
+        let (_, result) = timeout(PATIENCE, ended).await.unwrap().unwrap();
+        assert!(matches!(result, Err(Failure::Expired)));
+        settle().await;
+        assert!(b.from_agent.try_recv().is_err());
+    }
 }
 
 #[tokio::test]

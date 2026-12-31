@@ -37,19 +37,26 @@ impl Config {
     /// the config file. Protecting the files is up to whoever creates them.
     pub fn load_keys(&self, base: &Path) -> Result<Keys, KeyFileError> {
         let device = self.device();
-        let read = |file: &Path| {
-            let path = base.join(file);
-            match fs::read_to_string(&path) {
-                Ok(text) => Ok((path, text)),
-                Err(error) => Err(KeyFileError::Unreadable { path, error }),
-            }
+        Keys::from_files(
+            base.join(&device.tunnel_key_file),
+            base.join(&device.path_key_file),
+        )
+    }
+}
+
+impl Keys {
+    /// Also used before the device has a config, when asking to join a network.
+    pub fn from_files(tunnel_file: PathBuf, path_file: PathBuf) -> Result<Self, KeyFileError> {
+        let read = |path: PathBuf| match fs::read_to_string(&path) {
+            Ok(text) => Ok((path, text)),
+            Err(error) => Err(KeyFileError::Unreadable { path, error }),
         };
-        let (path, text) = read(&device.tunnel_key_file)?;
+        let (path, text) = read(tunnel_file)?;
         let tunnel = text.trim().parse().map_err(|_| KeyFileError::Malformed {
             path,
             expected: "32 bytes in base64",
         })?;
-        let (path, text) = read(&device.path_key_file)?;
+        let (path, text) = read(path_file)?;
         // A path secret is written like a PeerId: 64 hexadecimal digits.
         let secret: PeerId = text.parse().map_err(|_| KeyFileError::Malformed {
             path,

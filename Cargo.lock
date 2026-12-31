@@ -1081,14 +1081,25 @@ dependencies = [
 name = "meshnet-agent"
 version = "0.1.0"
 dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "meshnet-connectivity",
+ "meshnet-control",
+ "meshnet-control-domain",
  "meshnet-engine",
  "meshnet-gateway",
  "meshnet-ipam",
+ "meshnet-storage",
  "meshnet-telemetry",
+ "meshnet-tls",
  "route_manager",
+ "rustix",
+ "serde_json",
  "tokio",
+ "toml",
  "tun-rs",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1110,6 +1121,7 @@ dependencies = [
  "meshnet-tls",
  "rustix",
  "sha2",
+ "socket2",
  "tokio",
  "tokio-tungstenite",
 ]

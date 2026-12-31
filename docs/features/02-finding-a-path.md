@@ -267,7 +267,7 @@ Expect 82 passes on Linux: 22 for formats, signatures and the real socket, 33 fo
 
 **Not proven:**
 
-- **Real routers and the real internet.** Real NATs vary more than our two simulated kinds. We cannot say how often direct will work.
+- **Real routers.** Real NATs vary more than our two simulated kinds. We cannot say how often direct will work. The [three devices](10-managed-connections.md) that found direct paths were in one home network.
 - **Windows Firewall.** Never tested between two PCs.
 - **Finding the local address on Windows.** The code is the same, but only the Linux lab has used it between two devices.
 - **Many devices and long runs.** The [agent](05-agent.md) has moved heavy traffic between two devices for about four minutes in the lab, and nothing longer or larger was tried. No run left a path without data for long, so keeping a router's note alive past its 30-second limit is designed for but not demonstrated.

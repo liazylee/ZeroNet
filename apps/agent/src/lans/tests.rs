@@ -320,8 +320,10 @@ fn the_way_into_the_virtual_network_is_put_back() {
     let fake = Fake::default();
     let mut lookout = lookout(&fake, config(&[], &[]));
     let program = "10.77.0.0/24: another program had";
-    let address =
-        format!("{program} changed the address of the card meshnet0. It is 10.77.0.2 again");
+    let address = format!(
+        "{program} changed the address of the card {}. It is 10.77.0.2 again",
+        card::NAME
+    );
     let route = format!("{program} deleted the route. It is back");
     lookout.look().unwrap();
     assert_eq!(
@@ -455,7 +457,10 @@ fn problems_are_said_once_and_tried_again() {
     assert_eq!(
         fake.said(),
         [
-            "ufw (table ip filter, chain FORWARD) drops everything we forward. To let it through, run as root:\n    ufw route allow in on meshnet0 out on eth0",
+            &format!(
+                "ufw (table ip filter, chain FORWARD) drops everything we forward. To let it through, run as root:\n    ufw route allow in on {} out on eth0",
+                card::NAME
+            ),
             "no other firewall stops what we forward any more",
         ]
     );
@@ -605,6 +610,18 @@ async fn publishing_without_linux_is_refused_with_a_reason() {
     let mut computer =
         ThisComputer::new(&config(&[LAN], &[]), excluder, || Ok(false), drop).unwrap();
     assert!(computer.forward(&[]).is_ok());
+    #[cfg(target_os = "macos")]
+    {
+        let prefix = LAN.parse().unwrap();
+        assert_eq!(
+            computer.add_route(prefix).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            computer.remove_route(prefix).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
     let lan = Lan {
         card: "eth0".parse().unwrap(),
         prefix: LAN.parse().unwrap(),

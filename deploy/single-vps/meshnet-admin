@@ -1,0 +1,51 @@
+#!/bin/sh
+# Runs mesh_admin.py on the server's own folder, as the account that owns it. Afterwards the
+# relay learns which pairs of devices may use it. It restarts only if that has changed, and
+# then every relayed connection is interrupted for a moment.
+set -eu
+umask 077
+[ "$(id -u)" = 0 ] || { echo "run this as root" >&2; exit 1; }
+# Two at once could give the relay an old list.
+exec 9>/run/meshnet-admin.lock
+flock 9
+cd /
+
+admin() {
+    runuser -u meshnet -- env MESHNET_CONTROL=/opt/meshnet/meshnet-control \
+        MESHNET_ADMIN_ADDRESS=127.0.0.1:8070 \
+        python3 -I /opt/meshnet/mesh_admin.py /var/lib/meshnet/control "$@" 9>&-
+}
+
+# What the running relay was started with. That is what counts, not what a file says: an
+# earlier restart may have failed. Nothing if it does not run.
+running_pairs() {
+    pid=$(systemctl show -p MainPID --value meshnet-relay)
+    [ "$pid" = 0 ] || tr '\0' '\n' <"/proc/$pid/cmdline" | sed -n '/^--allow$/{n;p;}' | sort
+}
+
+# Also after an error: the change may have reached the server before the answer was lost, and
+# asked again, the server only says that there is nothing to change.
+code=0
+admin "$@" || code=$?
+case "${1:-}" in
+init | list | rules | -h | --help) exit "$code" ;;
+esac
+pairs=$(admin relay-pairs)
+mkdir -p -m 755 /etc/meshnet
+printf '%s\n' "$pairs" >/etc/meshnet/relay-pairs.new
+mv /etc/meshnet/relay-pairs.new /etc/meshnet/relay-pairs.env
+wanted=$(printf '%s\n' "${pairs#*=}" | tr ' ' '\n' | sed -n '/:/p' | sort)
+if systemctl is-active --quiet meshnet-relay && [ "$wanted" != "$(running_pairs)" ]; then
+    systemctl restart meshnet-relay || true
+    sleep 1
+    if ! systemctl is-active --quiet meshnet-relay; then
+        echo "error: the relay did not start again. Look at: journalctl -u meshnet-relay" >&2
+        exit 1
+    elif [ "$wanted" != "$(running_pairs)" ]; then
+        echo "error: the relay still runs with the old list of pairs, so it may forward for devices" >&2
+        echo "that have lost the right. Look at: systemctl status meshnet-relay" >&2
+        exit 1
+    fi
+    echo "the relay has a new list of pairs"
+fi
+exit "$code"

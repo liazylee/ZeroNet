@@ -25,6 +25,7 @@ use std::{
 };
 
 use meshnet_tls::ClientTls;
+use socket2::SockRef;
 use tokio::{
     net::UdpSocket,
     sync::{mpsc, oneshot, watch},
@@ -413,10 +414,10 @@ impl Driver {
     ) {
         let mut buffer = vec![0; 65_536];
         loop {
-            let deadline = self.do_timed_work().await;
+            let deadline = self.do_timed_work();
             tokio::select! {
                 command = commands.recv() => match command {
-                    Some(command) => self.handle_command(command).await,
+                    Some(command) => self.handle_command(command),
                     None => return,
                 },
                 Some(event) = relay_events.recv() => self.handle_relay(event),
@@ -435,7 +436,7 @@ impl Driver {
 
     /// Runs every due timer, sends what the machines want sent, publishes
     /// changes, and returns when it must run again.
-    async fn do_timed_work(&mut self) -> Instant {
+    fn do_timed_work(&mut self) -> Instant {
         let now = now();
         if now >= self.next_address_check {
             self.next_address_check = now + LOCAL_ADDRESS_CHECK;
@@ -453,7 +454,7 @@ impl Driver {
                     transaction: client.transaction,
                 };
                 let server = as_sent(client.server, self.rules.bound);
-                let _ = self.socket.send_to(&request.encode(), server).await;
+                let _ = send_udp(&self.socket, &request.encode(), server);
                 let since = *client.unanswered_since.get_or_insert(now);
                 forgotten = now >= since + STUN_PATIENCE
                     && self
@@ -483,7 +484,7 @@ impl Driver {
             deadline = deadline.min(peer.machine.poll_timeout());
         }
         for (id, route, packet) in outgoing {
-            self.transmit(&id, route, &packet).await;
+            self.transmit(&id, route, &packet);
         }
         deadline
     }
@@ -509,7 +510,7 @@ impl Driver {
         }
     }
 
-    async fn handle_command(&mut self, command: Command) {
+    fn handle_command(&mut self, command: Command) {
         let now = now();
         match command {
             Command::AddPeer(id, key, status) => {
@@ -552,7 +553,7 @@ impl Driver {
             }
             Command::Send(id, payload) => {
                 if let Some(route) = self.peers.get(&id).map(|peer| peer.machine.route())
-                    && !self.transmit(&id, route, &payload).await
+                    && !self.transmit(&id, route, &payload)
                 {
                     self.drops.outgoing.fetch_add(1, Relaxed);
                 }
@@ -562,11 +563,11 @@ impl Driver {
 
     /// Returns whether the packet left. Nobody has to act on a failure: a lost
     /// packet is normal here, and lost probes are what moves the path.
-    async fn transmit(&self, peer: &PeerId, route: Route, packet: &[u8]) -> bool {
+    fn transmit(&self, peer: &PeerId, route: Route, packet: &[u8]) -> bool {
         match route {
             Route::Direct(address) => {
                 let address = as_sent(address, self.rules.bound);
-                self.socket.send_to(packet, address).await.is_ok()
+                send_udp(&self.socket, packet, address).is_ok()
             }
             Route::Relay => {
                 self.relay_connected
@@ -661,6 +662,31 @@ impl Driver {
             }
         }
     }
+}
+
+/// Never put the relay, timers and control commands behind a UDP send. On macOS
+/// we observed a socket with no more writable notifications. Even try_send_to
+/// depends on that cached readiness. Try the nonblocking socket directly once
+/// per packet so a later candidate still gets a chance.
+fn send_udp(socket: &UdpSocket, packet: &[u8], address: SocketAddr) -> io::Result<usize> {
+    SockRef::from(socket).send_to(packet, &address.into())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn sending_needs_no_writable_notification() {
+    let bind = "127.0.0.1:0".parse().unwrap();
+    let receiver = open_socket(bind).await.unwrap();
+    let sender = open_socket(bind).await.unwrap();
+    // On this single-thread runtime no reactor turn has taken place since bind.
+    send_udp(&sender, b"probe", receiver.local_addr().unwrap()).unwrap();
+    let mut buffer = [0; 5];
+    let (_, from) = time::timeout(Duration::from_secs(2), receiver.recv_from(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(from, sender.local_addr().unwrap());
+    assert_eq!(&buffer, b"probe");
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -1,6 +1,6 @@
 # 05: The agent, the first program you can run
 
-> **Works in the Linux lab, between simulated routers.** On Windows it builds and passes its in-memory tests, but it has **never created a real network card there**. It has never run on the real internet.
+> **Works in the Linux lab, between simulated routers.** Since the end of 2026 it can also [join a network that an admin runs](10-managed-connections.md), without a config file; that page has what was tried on real devices and the internet. This page is about `run` with a config file. On Windows `run` has **never been tried with a real network card**; `connect` has, and both use the same code for it.
 
 ## 1. What problem does this solve?
 
@@ -349,7 +349,7 @@ The agent's log says the same in fewer words:
 
 ### Windows
 
-`keygen` and `check` work. `run` is **untested**: it has never created a card. It would need an administrator terminal, and `wintun.dll` from [wintun.net](https://www.wintun.net) in the same folder as `meshnet-agent.exe`. Without the DLL it stops with a clear message, which is the only part of `run` we tried.
+`keygen` and `check` work. `run` is **untested** with a real card. [`connect`](10-managed-connections.md) creates the same card and has worked. `run` needs an administrator terminal too, and `wintun.dll` from [wintun.net](https://www.wintun.net) in the same folder as `meshnet-agent.exe`. Without the DLL it stops with a clear message, which is the only part of `run` we tried there. The Windows firewall probably drops pings that come in through the new card.
 
 ## 6. What works, what doesn't, what is unproven
 
@@ -381,15 +381,15 @@ The agent's log says the same in fewer words:
 
 **Does not work yet:**
 
-- **It is not a system service.** It does not start with the computer. You start it in a terminal.
-- **Nothing distributes configs.** To take access away you edit the file on the device being visited.
-- **IPv4 only, no names**: you type `10.77.0.3`, not `server`. No macOS for `run`.
+- **`run` is not a system service.** It does not start with the computer. You start it in a terminal. The new installers are only for [`connect`](10-managed-connections.md).
+- **Nothing distributes config files.** To take access away you edit the file on the device being visited, or use `connect` instead.
+- **IPv4 only, no names**: you type `10.77.0.3`, not `server`.
 - **"path is relay" in the log does not prove that the peer is still there.** The relay path is not declared dead when only the peer disappears. [`meshnet peers`](09-status-and-diagnose.md#is-the-other-side-still-there) shows when each peer last answered.
 - **After an outage, the relay may take up to about 25 seconds to be tried again.** The pause between attempts grows to 10 to 20 seconds, plus 5 for an attempt that gets no answer.
 - **Packets the system drops before we see them are not counted**, for example when its own UDP buffer is full.
 - **One agent per computer**, because the card's name is fixed.
 
-**Unproven:** the Windows card; real routers and the real internet; more than three devices; running for longer than about four minutes; sleep and wake; changing from one Wi-Fi to another.
+**Unproven:** `run` on Windows and macOS, where only `connect` has used a real card; `run` across real routers and the real internet; more than three devices; running for longer than about four minutes; sleep and wake; changing from one Wi-Fi to another.
 
 ## 7. Where is the code?
 
@@ -398,7 +398,7 @@ In reading order:
 1. [`agent.rs`](../../apps/agent/src/agent.rs): **the heart.** Read `run`, then `outgoing`, `incoming`, `look_at_paths` and `reload`.
 2. [`card.rs`](../../apps/agent/src/card.rs): the virtual card, the only part that differs per system.
 3. [`config_file.rs`](../../apps/agent/src/config_file.rs): noticing an edit.
-4. [`main.rs`](../../apps/agent/src/main.rs): the three commands, and the order in which things are created.
+4. [`main.rs`](../../apps/agent/src/main.rs): the commands, and the order in which things are created.
 5. [`lans.rs`](../../apps/agent/src/lans.rs) and [`local_networks.rs`](../../apps/agent/src/local_networks.rs): networks behind [gateways](07-subnet-gateway.md), and those this computer is in.
 6. [`status.rs`](../../apps/agent/src/status.rs) and [`clashes.rs`](../../apps/agent/src/clashes.rs): what the agent [says about itself](09-status-and-diagnose.md), and networks with our addresses.
 7. [`keygen.rs`](../../apps/agent/src/keygen.rs) and [`report.rs`](../../apps/agent/src/report.rs): key files, and counters in words.

@@ -1,4 +1,6 @@
-//! `meshnet-agent keygen <folder> | check <config> | run <config> [--socket <place>]`
+//! Commands for a device, both before and after it has a config file.
+
+mod control;
 
 use std::{
     fs, io,
@@ -24,6 +26,12 @@ use tokio::{runtime::Runtime, sync::mpsc};
 
 const USAGE: &str = "usage:
   meshnet-agent keygen <folder>    create this device's two secret keys
+  meshnet-agent join <folder> <join-line> <name>
+                                   request approval and preview the signed snapshot
+  meshnet-agent connect <folder> <join-line> <name> [--probe]
+                                   ask to join, wait for the admin's approval, and run until
+                                   Ctrl-C. Makes the keys in the folder if there are none
+                                   --probe sends and answers pings without a system card
   meshnet-agent check <config>     look for mistakes, change nothing
   meshnet-agent run <config>       join the virtual network until Ctrl-C
 
@@ -31,21 +39,8 @@ const USAGE: &str = "usage:
                                    the usual place";
 
 fn main() -> ExitCode {
-    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    let result = match &arguments[..] {
-        [command, folder] if command == "keygen" => keygen(Path::new(folder)),
-        [command, config] if command == "check" => check(Path::new(config)),
-        [command, config] if command == "run" => run(Path::new(config), &Location::default()),
-        [command, config, option, place] if command == "run" && option == "--socket" => {
-            Location::try_from(place.clone()).and_then(|place| run(Path::new(config), &place))
-        }
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
+    match execute() {
+        Ok(code) => code,
         Err(error) => {
             // `eprintln!` would wait for whoever has stopped reading.
             let errors = Lines::new(io::stderr());
@@ -56,12 +51,48 @@ fn main() -> ExitCode {
     }
 }
 
+fn execute() -> Result<ExitCode, String> {
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    match &arguments[..] {
+        [command, folder] if command == "keygen" => keygen(Path::new(folder)),
+        [command, folder, line, name, options @ ..]
+            if (command == "join" && options.is_empty())
+                || (command == "connect" && (options.is_empty() || options == ["--probe"])) =>
+        {
+            let mode = if command == "join" {
+                control::Mode::Preview
+            } else if options.is_empty() {
+                control::Mode::Card
+            } else {
+                control::Mode::Probe
+            };
+            return control::join(Path::new(folder), line, name, mode)
+                .map_err(|error| printable(&error.to_string()).into_owned());
+        }
+        [command, config] if command == "check" => check(Path::new(config)),
+        [command, config] if command == "run" => run(Path::new(config), &Location::default()),
+        [command, config, option, place] if command == "run" && option == "--socket" => {
+            Location::try_from(place.clone()).and_then(|place| run(Path::new(config), &place))
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            return Ok(ExitCode::from(2));
+        }
+    }?;
+    Ok(ExitCode::SUCCESS)
+}
+
 fn keygen(folder: &Path) -> Result<(), String> {
     let (tunnel, path) = keygen::keygen(folder)?;
     println!("{}", keygen::peer_entry(tunnel, path));
-    // Not on standard output, so that the lines above can go straight to a file.
+    say_where_keys_are(folder);
+    Ok(())
+}
+
+/// Not on standard output, so that what `keygen` prints can go straight to a file.
+fn say_where_keys_are(folder: &Path) {
     eprintln!(
-        "Secret keys written to {}. Never share those files; the lines above are public.",
+        "Secret keys written to {}. Never share those files.",
         folder.display()
     );
     if !cfg!(unix) {
@@ -71,7 +102,6 @@ fn keygen(folder: &Path) -> Result<(), String> {
              your own user folder. Administrators can always read it."
         );
     }
-    Ok(())
 }
 
 /// A config that passed every check, with what was built from it.
@@ -100,10 +130,7 @@ fn load(file: &Path) -> Result<Loaded, String> {
         Instant::now(),
     )
     .map_err(|error| format!("{name}: {error}"))?;
-    for exposed in keygen::exposed_key_files(&config, folder) {
-        let file = exposed.display();
-        eprintln!("warning: other users can read {file}. Fix it with: chmod 600 {file}");
-    }
+    warn_exposed(keygen::exposed_key_files(&config, folder));
     let relay = config.connection().relay.as_ref();
     if relay.is_some_and(|relay| relay.tls == ClientTls::None) {
         eprintln!(
@@ -119,6 +146,13 @@ fn load(file: &Path) -> Result<Loaded, String> {
         engine,
         first_peers,
     })
+}
+
+fn warn_exposed(files: Vec<PathBuf>) {
+    for exposed in files {
+        let file = printable(&exposed.to_string_lossy()).into_owned();
+        eprintln!("warning: other users can read {file}. Fix it with: chmod 600 {file}");
+    }
 }
 
 fn check(file: &Path) -> Result<(), String> {
@@ -169,6 +203,25 @@ fn run(file: &Path, place: &Location) -> Result<(), String> {
     result
 }
 
+async fn endpoint(config: &Config, identity: meshnet_engine::Identity) -> Result<Endpoint, String> {
+    let connection = config.connection();
+    Endpoint::bind(EndpointConfig {
+        bind: connection.listen,
+        identity,
+        stun_server: connection.stun_server,
+        relay: connection.relay.as_ref().map(|relay| RelayConfig {
+            address: relay.address.clone(),
+            name: relay.name.clone(),
+            tls: relay.tls.clone(),
+        }),
+        path: PathConfig::default(),
+        // A path to a peer that leads through the tunnel would lead nowhere.
+        exclude: vec![lans::range(config.device().network)],
+    })
+    .await
+    .map_err(|error| format!("cannot use udp {}: {error}", connection.listen))
+}
+
 /// Whatever must be put back is put back when this returns, also after an error.
 async fn join(file: &Path, place: &Location, log: Lines) -> Result<(), String> {
     let started = Instant::now();
@@ -181,26 +234,8 @@ async fn join(file: &Path, place: &Location, log: Lines) -> Result<(), String> {
         engine,
         first_peers,
     } = load(file)?;
-    // Before anything is created, so that an early Ctrl-C cleans up as well.
     let stop = stop_signal().map_err(|error| format!("cannot listen for Ctrl-C: {error}"))?;
-
-    // If any step below fails, returning drops what the earlier ones made.
-    let connection = config.connection();
-    let endpoint = Endpoint::bind(EndpointConfig {
-        bind: connection.listen,
-        identity: keys.path,
-        stun_server: connection.stun_server,
-        relay: connection.relay.as_ref().map(|relay| RelayConfig {
-            address: relay.address.clone(),
-            name: relay.name.clone(),
-            tls: relay.tls.clone(),
-        }),
-        path: PathConfig::default(),
-        // A path to a peer that leads through the tunnel would lead nowhere.
-        exclude: vec![lans::range(config.device().network)],
-    })
-    .await
-    .map_err(|error| format!("cannot use udp {}: {error}", connection.listen))?;
+    let endpoint = endpoint(&config, keys.path).await?;
     let listening = endpoint.local_address();
     // We keep it until everything is put back, so that the next agent waits for that.
     let card = Arc::new(card::create(config.device(), &say).await?);

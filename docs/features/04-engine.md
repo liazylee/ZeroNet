@@ -266,7 +266,7 @@ cargo test -p meshnet-engine --test engine -- --ignored
 - **With UDP, who was asked can come back later** on the same two ports, if it keeps the conversation alive. [More about that](03-addresses-and-access.md#5-what-works-what-doesnt-what-is-unproven).
 - **Network error messages are dropped**, including "your packet is too big".
 - **A few drops are not counted.** The tunnel library keeps at most 256 packets per device while waiting for a handshake, and silently discards the rest.
-- **Replaced keys must be replaced everywhere.** Nothing distributes configs yet; you copy them by hand.
+- **Replaced keys must be replaced everywhere.** Config files are copied by hand. With a [control server](10-managed-connections.md), a device with new keys joins as a new device.
 - **The engine does not check key files for safe permissions.** The [agent](05-agent.md) warns about them on Linux, not on Windows.
 
 **Unproven:** real programs, real networks, speed, and more than three devices.
