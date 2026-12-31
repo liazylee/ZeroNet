@@ -65,7 +65,17 @@ pub struct Folder(PathBuf);
 pub struct LockedStore {
     // Dropped in this order: closing the store still writes.
     store: Store,
-    _lock: File,
+    _lock: Lock,
+}
+
+/// Lets go of the folder itself. Closing the file is not enough: a program that is being
+/// started at this moment has a copy of it, and would hold the lock until it runs.
+struct Lock(File);
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
 }
 
 impl Deref for LockedStore {
@@ -184,12 +194,12 @@ impl Folder {
     }
 
     /// Two servers on one database would not notice each other's changes.
-    fn lock(&self) -> Result<File, String> {
+    fn lock(&self) -> Result<Lock, String> {
         let path = self.0.join("control.lock");
         let describe = |error| format!("cannot use {}: {error}", path.display());
         let file = File::create(&path).map_err(describe)?;
         match file.try_lock() {
-            Ok(()) => Ok(file),
+            Ok(()) => Ok(Lock(file)),
             Err(TryLockError::WouldBlock) => Err(format!(
                 "a control server is running with {}. Stop it first",
                 self.0.display()
@@ -219,7 +229,7 @@ impl Folder {
     }
 }
 
-fn open_locked(database: &Path, lock: File) -> Result<LockedStore, String> {
+fn open_locked(database: &Path, lock: Lock) -> Result<LockedStore, String> {
     let store =
         Store::open(database).map_err(|error| format!("{}: {error}", database.display()))?;
     Ok(LockedStore { store, _lock: lock })

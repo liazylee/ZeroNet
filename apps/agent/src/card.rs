@@ -44,9 +44,9 @@ mod real {
         /// Undoes what another program has done to the card's address. Returns whether there
         /// was such a thing.
         ///
-        /// Programs send from the first address in the virtual network, and the engine refuses
-        /// every sender but ours. So it is not enough that ours is there: if somebody gave the
-        /// card another one instead, that one goes.
+        /// Programs usually send from the first address in the virtual network, and the engine
+        /// refuses every sender but ours. So it is not enough that ours is there: whatever comes
+        /// before it goes, also the rare one that the route would not have used.
         pub fn restore_address(&self) -> io::Result<bool> {
             let ours = IpAddr::from(self.address);
             let found = self.addresses()?;

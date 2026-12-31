@@ -409,6 +409,18 @@ fn look_for_damage(db: &Connection) -> Result<(), Error> {
             "{given} changes were made, but the log has {entries} entries, up to number {newest}"
         )));
     }
+    // A short `-wal` can bring the whole log and leave other tables behind.
+    let (members, in_log): (i64, i64) = db.query_row(
+        "SELECT (SELECT count(*) FROM device WHERE state = 'approved'),
+                (SELECT sum((action = 'device approved') - (action = 'device removed')) FROM audit)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if members != in_log {
+        return Err(Error::Damaged(format!(
+            "it has {members} members, but {in_log} according to the log"
+        )));
+    }
     Ok(())
 }
 

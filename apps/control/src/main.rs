@@ -58,7 +58,9 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            note(&format!("error: {error}"));
+            // Not directly: if nobody reads this, the program must end all the same.
+            COMPLAINTS.say(format!("error: {error}"));
+            COMPLAINTS.flush();
             ExitCode::FAILURE
         }
     }
@@ -229,7 +231,7 @@ fn new_admin_token(path: &Path) -> Result<(), String> {
 
 fn restored(path: &Path) -> Result<(), String> {
     let mut store = Folder::new(path).open_restored()?;
-    // A mixture that `check` cannot tell from a backup shows here, as a later time.
+    // A mixture that `check` cannot tell from a backup shows here, as another last change.
     let version = store.version().map_err(|error| error.to_string())?;
     let last_entry = store.last_entry().map_err(|error| error.to_string())?;
     let members = store
@@ -242,8 +244,9 @@ fn restored(path: &Path) -> Result<(), String> {
     note(&format!(
         "The backup is the network at version {version}. The last entry in its log:\n  \
          {last_entry}\n\
-         If you made the backup before that, it was mixed with what a later server left in the\n\
-         folder. Then put the backup into an empty folder, and run this again there.\n\n\
+         That must be the last change before you made the backup. If it is a later or an older\n\
+         one, the backup was mixed with what another server left in the folder. Then put the\n\
+         backup into an empty folder, and run this again there.\n\n\
          Devices will accept this state. Whoever joined after the backup was made is unknown, and\n\
          their numbers and addresses will be given out again. Whoever was removed since is a\n\
          member again. Start the server where no device can reach it, and remove those first:"

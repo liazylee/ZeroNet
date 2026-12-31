@@ -105,7 +105,8 @@ fn throws_away(route: &Route) -> Option<u32> {
         return None;
     }
     // Ours are in the main table. The others are there to be asked before it, and then their
-    // metric does not matter.
+    // metric does not matter. The table `default` is asked after it, so a route there closes
+    // ours without need. Page 07 says so.
     Some(match route.table() {
         MAIN => route.metric().unwrap_or(0),
         _ => 0,
