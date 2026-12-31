@@ -72,6 +72,8 @@ try {
     if (-not (Select-String -LiteralPath "$trial\log.txt" -SimpleMatch 'the functions are right')) { throw "see $trial\log.txt" }
 
     'a new installation'
+    # As if there had been a version from before, which made the folder.
+    [void](New-Item -ItemType Directory $home_)
     Assert-Same 'the code' (Invoke-Quietly "$trial\Setup-1.0.0.exe") 0
     Assert-Same 'the steps' (Get-Steps) 'stop, install'
     Assert-Same 'PATH' (Get-Path) "$path$home_"

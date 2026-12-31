@@ -76,6 +76,10 @@ Source: "{#Wintun}"; DestDir: "{app}"; DestName: "wintun.dll"; Flags: ignorevers
 Source: "wintun-license.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "license.txt"; Flags: ignoreversion
 
+[Dirs]
+; Version 0.1.0 made this folder with a script. The uninstaller would leave it there, empty.
+Name: "{app}"; Flags: uninsalwaysuninstall
+
 [Icons]
 Name: "{#Menu}\MeshNet"; Filename: "{app}\meshnet-app.exe"
 
