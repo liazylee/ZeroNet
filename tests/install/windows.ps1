@@ -533,6 +533,24 @@ try {
         Assert-Connected 'after it, with the same address' $desk
     }
 
+    Start-Part 'another space, with other addresses' {
+        [void](Invoke-Meshnet join $spaces.home --name desk-b)
+        Assert-That 'it waits for the admin' { $script:why = (Get-State).joining.phase; $script:why -eq 'waiting' } 20
+        Assert-Connected 'meanwhile the one in use stays' $desk
+        $device = Get-Device home desk-b
+        [void](Invoke-Server POST "/home/devices/$($device.id)/approve" @{ fingerprint = (Get-State).device.fingerprint })
+        $address = (Get-Device home desk-b).address
+        Assert-Connected 'approved, with another address' $address 30
+        Assert-Service 'after it'
+        Assert-Same 'the rule is for that address' (Get-NetFirewallRule -DisplayName 'MeshNet network' | Get-NetFirewallAddressFilter).LocalAddress $address
+        Assert-Ping 'it reaches the device there' $laptop.home
+        Assert-Same 'back to the first one' (Invoke-Meshnet use lab).Code 0
+        Assert-Connected 'after it' $desk 30
+        Assert-Ping 'it reaches the device there again' $laptop.lab
+        Assert-Same 'the other one is forgotten' (Invoke-Meshnet leave home).Code 0
+        Assert-Connected 'and the one in use stays' $desk
+    }
+
     # ------------------------------------------------------------ what gets in
 
     Start-Part 'the door in the firewall' {

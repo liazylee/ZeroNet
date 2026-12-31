@@ -307,6 +307,20 @@ that 'without a space: it waits for a key' 0 phase no_space
 that 'join again' 0 meshnet join "$lab" --name desk
 connected 'after it, with the same address' "$desk"
 
+part 'another space, with other addresses'
+meshnet join "$home" --name desk-b >/dev/null 2>&1
+waits() { local is; is=$(state .joining.phase); echo "$is"; [ "$is" = waiting ]; }
+that 'it waits for the admin' 20 waits
+connected 'meanwhile the one in use stays' "$desk"
+ask POST "/home/devices/$(device home desk-b | jq -r .id)/approve" "{\"fingerprint\":\"$(state .device.fingerprint)\"}" >/dev/null
+connected 'approved, with another address' "$(device home desk-b | jq -r .address)" 30
+that 'it reaches the device there' 30 reaches "$laptop_home"
+that 'back to the first one' 0 meshnet use lab
+connected 'after it' "$desk" 30
+that 'it reaches the device there again' 30 reaches "$laptop_lab"
+that 'the other one is forgotten' 0 meshnet leave home
+connected 'and the one in use stays' "$desk"
+
 part 'what gets in'
 python3 -c '
 import socket
