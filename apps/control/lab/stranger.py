@@ -150,13 +150,21 @@ class Device:
             base64.b64decode(signature), b"MeshNet snapshot v1\0" + answer
         )
         snapshot = json.loads(answer)
-        assert snapshot["format"] == 1 and snapshot["request"] == nonce
+        assert snapshot["format"] == 2 and snapshot["request"] == nonce
         assert snapshot["device"]["path_id"] == self.path_id.hex()
         return status, snapshot
 
 
-def rule(source, destination, service):
-    return {"source": source.id, "destination": destination.id, "service": service}
+def rule(source, destination, service, machines=None):
+    """With `machines`, about these behind `destination`, and not about `destination` itself."""
+    to = {"gateway": destination.id, "prefix": machines} if machines else destination.id
+    return {"source": source.id, "destination": to, "service": service}
+
+
+def receiver(rule):
+    """The device that gets the packets of a rule."""
+    destination = rule["destination"]
+    return destination["gateway"] if isinstance(destination, dict) else destination
 
 
 def position(snapshot):
@@ -173,6 +181,22 @@ def the_contract():
     check(server.admin("POST", "rules", rule(laptop, desk, "tcp/443"))[0] == 201, "a rule is added")
     peers = [len(device.snapshot()[1]["peers"]) for device in devices]
     check(peers == [1, 1, 0], f"laptop and desk know each other, the guest nobody: {peers}")
+
+    camera = rule(guest, desk, "tcp/443", "192.168.10.50/32")
+    check(server.admin("POST", "rules", camera)[0] == 409, "no rule about a network that nobody published")
+    status, lan = server.admin("POST", "published", {"gateway": desk.id, "prefix": "192.168.10.0/24"})
+    check(status == 201, "the desk becomes a gateway")
+    status, answer = server.admin("POST", "rules", camera)
+    check(status == 201 and {**camera, "id": answer["id"]} == answer, "a rule for one camera there; the answer has the form of the request")
+    check(server.admin("POST", "rules", camera) == (200, answer), "asked again, it is the same rule")
+    seen = {device.name: device.snapshot()[1] for device in devices}
+    check(seen["desk"]["device"]["publishes"] == ["192.168.10.0/24"], "the desk knows what it leads to")
+    check([rule["destination"] for rule in seen["guest"]["rules"]] == [camera["destination"]], "the guest knows the camera")
+    hidden = "192.168.10.0" not in json.dumps(seen["guest"]) and "192.168" not in json.dumps(seen["laptop"])
+    check(hidden, "but not the size of the network, and the laptop nothing of it")
+    status, gone = server.admin("DELETE", f"published/{lan['id']}")
+    check(status == 200 and gone["rules"] == [answer], "withdrawn, with the rule about it")
+    check(guest.snapshot()[1]["peers"] == [] and desk.snapshot()[1]["device"]["publishes"] == [], "and both have heard")
     server.kill()
 
 
@@ -242,10 +266,13 @@ CROWD = "10.77.0.0/19"
 def everybody_at_once():
     print("--- Four admins, twelve devices, and kill -9 now and then, for half a minute")
     server = Server("crowd", 8073, prefix=CROWD, lease_minutes=5)
+    lans = ["192.168.0.0/24", "192.168.1.0/24", "192.168.0.128/25", "192.168.0.0/23"]
+    machines = ["192.168.0.7/32", "192.168.0.200/32", "192.168.1.0/28", "192.168.0.128/25"]
     devices = [Device(server, f"d{number}") for number in range(12)]
     for device in devices:
         device.register()
     stop, answers, complaints = threading.Event(), collections.Counter(), []
+    seen = collections.Counter()
 
     def admin(seed):
         chance = random.Random(seed)
@@ -265,6 +292,18 @@ def everybody_at_once():
                 do("POST", f"devices/{one.id}/approve", {"fingerprint": one.fingerprint()})
             elif what < 0.31:
                 do("DELETE", f"devices/{one.id}")
+            elif what < 0.36:
+                do("POST", "published", {"gateway": one.id, "prefix": chance.choice(lans)})
+            elif what < 0.38:
+                published = (do("GET", "published") or {}).get("published")
+                if published:
+                    do("DELETE", f"published/{chance.choice(published)['id']}")
+            elif what < 0.60:
+                published = (do("GET", "published") or {}).get("published")
+                if published:
+                    number = chance.choice(published)["gateway"]
+                    gateway = next(device for device in devices if device.id == number)
+                    do("POST", "rules", rule(one, gateway, chance.choice(["tcp", "ping"]), chance.choice(machines)))
             elif what < 0.80:
                 do("POST", "rules", rule(one, other, chance.choice(["tcp/80", "tcp", "ping", "udp/53"])))
             elif what < 0.90:
@@ -296,11 +335,17 @@ def everybody_at_once():
             own, peers, rules = snapshot["device"], snapshot["peers"], snapshot["rules"]
             if snapshot["version"] < last:
                 complaints.append("the version went back")
-            if any(own["id"] not in (rule["source"], rule["destination"]) for rule in rules):
+            if any(own["id"] not in (rule["source"], receiver(rule)) for rule in rules):
                 complaints.append("a rule about others")
-            others = {rule["source"] + rule["destination"] - own["id"] for rule in rules}
+            others = {rule["source"] + receiver(rule) - own["id"] for rule in rules}
             if others != {peer["id"] for peer in peers}:
                 complaints.append("peers and rules do not fit together")
+            publishes = [ipaddress.ip_network(prefix) for prefix in own["publishes"]]
+            for to in [rule["destination"] for rule in rules if receiver(rule) == own["id"]]:
+                if isinstance(to, dict):
+                    seen["machines"] += 1
+                    if not any(ipaddress.ip_network(to["prefix"]).subnet_of(network) for network in publishes):
+                        complaints.append("a gateway got a rule about machines that it does not lead to")
             addresses = [own["address"]] + [peer["address"] for peer in peers]
             if len(set(addresses)) != len(addresses):
                 complaints.append("one address twice")
@@ -330,6 +375,12 @@ def everybody_at_once():
     network = ipaddress.ip_network(CROWD)
     check(members and all(ipaddress.ip_address(address) in network for address in members), f"{len(members)} members, all inside the network")
     check(not resting & set(members), f"none of the {len(resting)} resting addresses is in use")
+    published = [(gateway, ipaddress.ip_network(prefix)) for gateway, prefix in rows("SELECT gateway, prefix FROM published")]
+    apart = not any(a.overlaps(b) for number, (_, a) in enumerate(published) for _, b in published[:number])
+    about = [(gateway, ipaddress.ip_network(prefix)) for gateway, prefix in rows("SELECT destination, prefix FROM rule WHERE prefix IS NOT NULL")]
+    inside = all(any(gateway == g and prefix.subnet_of(network) for g, network in published) for gateway, prefix in about)
+    check(apart and inside, f"{len(published)} published networks, none overlaps another, and {len(about)} rules about machines in them")
+    check(seen["machines"] > 100, f"gateways were given such rules {seen['machines']} times, always with their network")
     versions = [version for version, in rows("SELECT version FROM audit ORDER BY id")]
     steps = all(after - before in (0, 1) for before, after in zip(versions, versions[1:]))
     check(steps and versions[-1:] == [rows("SELECT version FROM network")[0][0]], f"{len(versions)} log entries, no version missing")

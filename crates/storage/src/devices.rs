@@ -9,7 +9,7 @@ use meshnet_control_domain::{
 use meshnet_ipam::Pool;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 
-use crate::{Actor, Change, Error, Refusal, Store, seconds, text, time};
+use crate::{Actor, Change, Error, Refusal, Store, published, seconds, text, time};
 
 /// Anybody can ask to join, so the waiting list must have an end.
 pub const MAX_PENDING: u32 = 100;
@@ -49,7 +49,7 @@ impl Device {
     }
 
     /// For the audit log: `laptop (device 3)`.
-    fn label(&self) -> String {
+    pub(crate) fn label(&self) -> String {
         format!("{} ({})", self.name, self.id)
     }
 }
@@ -176,8 +176,8 @@ impl Store {
         })
     }
 
-    /// Ends a membership, with every rule about the device. Its address rests until no
-    /// snapshot that mentions it can be in use any more.
+    /// Ends a membership, with every rule about the device and every network behind it. Its
+    /// address rests until no snapshot that mentions it can be in use any more.
     pub fn remove(&mut self, id: DeviceId, now: SystemTime) -> Result<Device, Error> {
         self.change(now, |tx| {
             let device = by_id(tx, id)?;
@@ -194,6 +194,8 @@ impl Store {
                 }
             };
             let rules = tx.execute("DELETE FROM rule WHERE ?1 IN (source, destination)", [id.0])?;
+            let published = published::of(tx, id)?;
+            tx.execute("DELETE FROM published WHERE gateway = ?1", [id.0])?;
             tx.execute(
                 "UPDATE device SET state = 'removed', address = NULL WHERE id = ?1",
                 [id.0],
@@ -204,10 +206,14 @@ impl Store {
                  SELECT ?1, 1 + max(?2 + lease_seconds, older_leases_end) FROM network",
                 params![address.to_string(), seconds(now)],
             )?;
+            let mut detail = format!("{}, address {address}, rules: {rules}", device.label());
+            for prefix in published {
+                detail += &format!(", network withdrawn: {prefix}");
+            }
             let change = Change {
                 actor: Actor::Admin,
                 action: "device removed",
-                detail: format!("{}, address {address}, rules: {rules}", device.label()),
+                detail,
                 for_devices: true,
             };
             Ok((by_id(tx, id)?, Some(change)))

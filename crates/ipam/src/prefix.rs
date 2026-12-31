@@ -37,6 +37,15 @@ impl Prefix {
         }
     }
 
+    /// Reads what a person writes about machines: `192.168.10.50` is one of them,
+    /// `192.168.10.0/24` a block.
+    pub fn of_machines(text: &str) -> Result<Self, PrefixError> {
+        match text.parse::<Ipv4Addr>() {
+            Ok(address) => Self::new(address.into()),
+            Err(_) => text.parse(),
+        }
+    }
+
     pub fn net(self) -> Ipv4Net {
         self.0
     }
@@ -54,6 +63,11 @@ impl Prefix {
         !matches!(first.octets()[0], 0 | 127 | 224..)
             && !self.contains(Ipv4Addr::new(169, 254, 0, 0))
             && !first.is_link_local()
+    }
+
+    /// Whether nobody on the internet has any of these addresses (RFC 1918).
+    pub fn is_private(self) -> bool {
+        self.0.network().is_private() && self.0.broadcast().is_private()
     }
 
     /// Whether any address is in both.

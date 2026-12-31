@@ -2,7 +2,8 @@
 
 use meshnet_connectivity::{ClientTls, Fingerprint as TlsFingerprint};
 use meshnet_control_domain::{
-    DeviceId, Generation, Identity, Nonce, Position, SignedSnapshot, Snapshot, SnapshotError,
+    Destination, DeviceId, Generation, Identity, Nonce, Position, SignedSnapshot, Snapshot,
+    SnapshotError,
     snapshot::{Device, FORMAT, Network, Peer, Relay, Rule, snapshot_target},
 };
 use meshnet_tunnel::PrivateKey;
@@ -34,6 +35,7 @@ impl Scene {
                 name: "laptop".parse().unwrap(),
                 path_id: self.device.id(),
                 address: "10.77.0.2".parse().unwrap(),
+                publishes: vec!["192.168.20.0/24".parse().unwrap()],
             },
             generation,
             version,
@@ -53,11 +55,21 @@ impl Scene {
                 path_id: Identity::generate().id(),
                 address: "10.77.0.3".parse().unwrap(),
             }],
-            rules: vec![Rule {
-                source: DeviceId(1),
-                destination: DeviceId(2),
-                service: "tcp/443".parse().unwrap(),
-            }],
+            rules: vec![
+                Rule {
+                    source: DeviceId(1),
+                    destination: Destination::Device(DeviceId(2)),
+                    service: "tcp/443".parse().unwrap(),
+                },
+                Rule {
+                    source: DeviceId(1),
+                    destination: Destination::Subnet {
+                        gateway: DeviceId(2),
+                        prefix: "192.168.10.50/32".parse().unwrap(),
+                    },
+                    service: "tcp/80".parse().unwrap(),
+                },
+            ],
         }
     }
 
@@ -188,17 +200,43 @@ fn what_this_program_does_not_know_is_not_ignored() {
         scene.open(&signed, None)
     };
     assert!(open(text.clone()).is_ok());
-    // A later server could limit a rule to one machine behind the gateway.
-    let narrower = text.replace(
-        r#""service":"tcp/443""#,
-        r#""service":"tcp/443","subnet":"192.168.10.50/32""#,
-    );
-    assert_ne!(narrower, text);
-    assert!(matches!(open(narrower), Err(SnapshotError::Malformed(_))));
-    assert_eq!(
-        open(text.replace(r#""format":1"#, r#""format":2,"new":true"#)),
-        Err(SnapshotError::UnknownFormat(2))
-    );
+    let machine = r#"{"gateway":2,"prefix":"192.168.10.50/32"}"#;
+    for (part, other) in [
+        // A later server could limit a rule in more ways.
+        (
+            r#""service":"tcp/443""#,
+            r#""service":"tcp/443","until":1800000000"#,
+        ),
+        (
+            machine,
+            r#"{"gateway":2,"prefix":"192.168.10.50/32","port":80}"#,
+        ),
+        // Never a rule for the gateway itself, whatever is missing.
+        (machine, r#"{"gateway":2}"#),
+        (machine, r#"{"gateway":2,"prefix":null}"#),
+        (machine, r#"{"prefix":"192.168.10.50/32"}"#),
+        (machine, r#"{"gateway":2,"prefix":"192.168.10.50/24"}"#),
+        (machine, r#""192.168.10.50/32""#),
+        (machine, "null"),
+        (
+            r#""publishes":["192.168.20.0/24"]"#,
+            r#""publishes":["192.168.20.1/24"]"#,
+        ),
+        (r#","publishes":["192.168.20.0/24"]"#, ""),
+    ] {
+        assert!(text.contains(part), "{part} is not in {text}");
+        let result = open(text.replace(part, other));
+        assert!(
+            matches!(result, Err(SnapshotError::Malformed(_))),
+            "{other}: {result:?}"
+        );
+    }
+    for format in [1, 3] {
+        assert_eq!(
+            open(text.replace(r#""format":2"#, &format!(r#""format":{format},"new":true"#))),
+            Err(SnapshotError::UnknownFormat(format))
+        );
+    }
     assert!(matches!(
         open("[]".into()),
         Err(SnapshotError::Malformed(_))
@@ -218,4 +256,37 @@ fn a_position_survives_the_request_line() {
     for bad in ["", "12", "12.", ".12", "xyz.12"] {
         assert!(bad.parse::<Position>().is_err());
     }
+}
+
+/// An agent refuses networks that overlap, and needs no route to what another one covers.
+#[test]
+fn a_device_is_led_to_what_its_own_rules_name_and_no_further() {
+    let mut snapshot = Scene::new().snapshot(Generation::random(), 7);
+    let mut behind = |source, gateway, prefix: &str| {
+        snapshot.rules.push(Rule {
+            source: DeviceId(source),
+            destination: Destination::Subnet {
+                gateway: DeviceId(gateway),
+                prefix: prefix.parse().unwrap(),
+            },
+            service: "ping".parse().unwrap(),
+        });
+    };
+    behind(1, 2, "192.168.10.50/32"); // again, for another service
+    behind(1, 2, "192.168.10.0/26");
+    behind(1, 2, "192.168.10.64/26"); // next to it
+    behind(1, 2, "10.1.2.3/32");
+    behind(1, 2, "10.1.0.0/16");
+    behind(1, 3, "172.16.0.0/12"); // somebody else's
+    behind(2, 1, "192.168.20.0/24"); // what others may use here
+    let networks = |gateway| -> Vec<_> {
+        let networks = snapshot.networks_behind(DeviceId(gateway)).into_iter();
+        networks.map(|prefix| prefix.to_string()).collect()
+    };
+    assert_eq!(
+        networks(2),
+        ["10.1.0.0/16", "192.168.10.0/26", "192.168.10.64/26"]
+    );
+    assert_eq!(networks(3), ["172.16.0.0/12"]);
+    assert!(networks(1).is_empty() && networks(4).is_empty());
 }

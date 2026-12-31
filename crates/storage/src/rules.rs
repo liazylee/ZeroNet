@@ -2,26 +2,41 @@
 
 use std::time::SystemTime;
 
-use meshnet_control_domain::{DeviceId, DeviceState, Service};
+use meshnet_control_domain::{Destination, DeviceId, DeviceState, Service};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use crate::{Actor, Change, Error, Refusal, Store, devices, text};
+use crate::{
+    Actor, Change, Error, Refusal, Store, devices,
+    published::{self, numbers},
+    settings, text,
+};
 
 /// `source` may use `service` on `destination`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rule {
     pub id: u64,
     pub source: DeviceId,
-    pub destination: DeviceId,
+    pub destination: Destination,
     pub service: Service,
 }
 
+/// The columns that [`Rule::read`] expects.
+pub(crate) const COLUMNS: &str = "id, source, destination, service, prefix";
+
 impl Rule {
     pub(crate) fn read(row: &Row<'_>) -> rusqlite::Result<Self> {
+        let device = DeviceId(row.get(2)?);
+        let prefix: Option<String> = row.get(4)?;
         Ok(Self {
             id: row.get(0)?,
             source: DeviceId(row.get(1)?),
-            destination: DeviceId(row.get(2)?),
+            destination: match prefix {
+                None => Destination::Device(device),
+                Some(_) => Destination::Subnet {
+                    gateway: device,
+                    prefix: text(row, 4)?,
+                },
+            },
             service: text(row, 3)?,
         })
     }
@@ -31,7 +46,7 @@ impl Store {
     pub fn rules(&self) -> Result<Vec<Rule>, Error> {
         let mut query = self
             .db
-            .prepare_cached("SELECT id, source, destination, service FROM rule ORDER BY id")?;
+            .prepare_cached(&format!("SELECT {COLUMNS} FROM rule ORDER BY id"))?;
         let rules = query.query_map([], Rule::read)?;
         Ok(rules.collect::<Result<_, _>>()?)
     }
@@ -41,16 +56,16 @@ impl Store {
     pub fn add_rule(
         &mut self,
         source: DeviceId,
-        destination: DeviceId,
+        destination: Destination,
         service: Service,
         now: SystemTime,
     ) -> Result<(Rule, bool), Error> {
         self.change(now, |tx| {
-            if source == destination {
+            let receiver = destination.device();
+            if source == receiver {
                 return Err(Refusal::SourceIsDestination.into());
             }
-            let mut names = Vec::with_capacity(2);
-            for id in [source, destination] {
+            for id in [source, receiver] {
                 let device = devices::by_id(tx, id)?;
                 if device.state != DeviceState::Approved {
                     return Err(Refusal::WrongState {
@@ -60,20 +75,39 @@ impl Store {
                     }
                     .into());
                 }
-                names.push(device.name);
             }
             if let Some(rule) = find(tx, source, destination, service)? {
                 return Ok(((rule, false), None));
             }
+            let (published, block) = match destination {
+                Destination::Device(_) => (None, None),
+                Destination::Subnet { gateway, prefix } => {
+                    let Some(network) = published::around(tx, gateway, prefix)? else {
+                        return Err(Refusal::NotPublished { gateway, prefix }.into());
+                    };
+                    if let Some(server) = published::server_in(prefix, &settings::read(tx)?) {
+                        return Err(Refusal::HidesServer { prefix, server }.into());
+                    }
+                    (Some(network.id), Some(numbers(prefix)))
+                }
+            };
             tx.execute(
-                "INSERT INTO rule (source, destination, service) VALUES (?1, ?2, ?3)",
-                params![source.0, destination.0, service.to_string()],
+                "INSERT INTO rule (source, destination, service, published, first, length)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    source.0,
+                    receiver.0,
+                    service.to_string(),
+                    published,
+                    block.map(|(first, _)| first),
+                    block.map(|(_, length)| length),
+                ],
             )?;
             let rule = find(tx, source, destination, service)?.expect("just written");
             let change = Change {
                 actor: Actor::Admin,
                 action: "rule added",
-                detail: format!("rule {}: {} -> {} {service}", rule.id, names[0], names[1]),
+                detail: label(tx, &rule)?,
                 for_devices: true,
             };
             Ok(((rule, true), Some(change)))
@@ -84,38 +118,70 @@ impl Store {
         self.change(now, |tx| {
             let unknown = || Error::from(Refusal::UnknownRule(id));
             let id = i64::try_from(id).map_err(|_| unknown())?;
-            let detail: String = tx
+            let rule = tx
                 .query_row(
-                    "SELECT 'rule ' || rule.id || ': ' || s.name || ' -> ' || d.name || ' ' || service
-                     FROM rule JOIN device s ON s.id = source JOIN device d ON d.id = destination
-                     WHERE rule.id = ?1",
+                    &format!("SELECT {COLUMNS} FROM rule WHERE id = ?1"),
                     [id],
-                    |row| row.get(0),
+                    Rule::read,
                 )
                 .optional()?
                 .ok_or_else(unknown)?;
-            tx.execute("DELETE FROM rule WHERE id = ?1", [id])?;
             let change = Change {
                 actor: Actor::Admin,
                 action: "rule removed",
-                detail,
+                detail: label(tx, &rule)?,
                 for_devices: true,
             };
+            tx.execute("DELETE FROM rule WHERE id = ?1", [id])?;
             Ok(((), Some(change)))
         })
     }
 }
 
+/// For the audit log: `rule 3: laptop -> 192.168.10.50/32 behind factory tcp/443`.
+pub(crate) fn label(db: &Connection, rule: &Rule) -> Result<String, Error> {
+    let source = devices::by_id(db, rule.source)?.name;
+    let receiver = devices::by_id(db, rule.destination.device())?.name;
+    let machines = match rule.destination {
+        Destination::Device(_) => String::new(),
+        Destination::Subnet { prefix, .. } => format!("{prefix} behind "),
+    };
+    let (id, service) = (rule.id, rule.service);
+    Ok(format!(
+        "rule {id}: {source} -> {machines}{receiver} {service}"
+    ))
+}
+
+/// The rules about machines in one published network.
+pub(crate) fn about(db: &Connection, published: u64) -> rusqlite::Result<Vec<Rule>> {
+    db.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM rule WHERE published = ?1 ORDER BY id"
+    ))?
+    .query_map([published], Rule::read)?
+    .collect()
+}
+
 fn find(
     db: &Connection,
     source: DeviceId,
-    destination: DeviceId,
+    destination: Destination,
     service: Service,
 ) -> rusqlite::Result<Option<Rule>> {
+    let prefix = match destination {
+        Destination::Device(_) => None,
+        Destination::Subnet { prefix, .. } => Some(prefix.to_string()),
+    };
     db.query_row(
-        "SELECT id, source, destination, service FROM rule
-         WHERE source = ?1 AND destination = ?2 AND service = ?3",
-        params![source.0, destination.0, service.to_string()],
+        &format!(
+            "SELECT {COLUMNS} FROM rule
+             WHERE source = ?1 AND destination = ?2 AND service = ?3 AND prefix IS ?4"
+        ),
+        params![
+            source.0,
+            destination.device().0,
+            service.to_string(),
+            prefix
+        ],
         Rule::read,
     )
     .optional()

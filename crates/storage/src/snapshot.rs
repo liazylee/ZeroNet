@@ -7,11 +7,17 @@ use meshnet_control_domain::{
     snapshot::{self, FORMAT},
 };
 
-use crate::{Error, Refusal, Store, devices, rules::Rule, seconds, settings, text};
+use crate::{
+    Error, Refusal, Store, devices, published,
+    rules::{self, Rule},
+    seconds, settings, text,
+};
 
 impl Store {
     /// The answer to the request `request` of this device. The peers are the devices it
     /// shares a rule with. It learns nothing about the others, not even how many there are.
+    /// Of a network behind a gateway it learns the part that its rules name. The gateway
+    /// itself is told all that it publishes.
     pub fn snapshot(
         &mut self,
         path_id: PeerId,
@@ -43,10 +49,10 @@ impl Store {
             })?
             .collect::<Result<_, _>>()?;
         let rules = tx
-            .prepare_cached(
-                "SELECT id, source, destination, service FROM rule
-                 WHERE source = ?1 OR destination = ?1 ORDER BY id",
-            )?
+            .prepare_cached(&format!(
+                "SELECT {} FROM rule WHERE source = ?1 OR destination = ?1 ORDER BY id",
+                rules::COLUMNS
+            ))?
             .query_map([device.id.0], |row| {
                 let rule = Rule::read(row)?;
                 Ok(snapshot::Rule {
@@ -56,6 +62,7 @@ impl Store {
                 })
             })?
             .collect::<Result<_, _>>()?;
+        let publishes = published::of(&tx, device.id)?;
         let settings = settings::read(&tx)?;
         let (network, position) = tx.query_row(
             "SELECT name, prefix, generation, version FROM network",
@@ -80,6 +87,7 @@ impl Store {
                 name: device.name,
                 path_id,
                 address,
+                publishes,
             },
             generation: position.generation,
             version: position.version,

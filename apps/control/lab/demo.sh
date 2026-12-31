@@ -281,7 +281,38 @@ expect 200
 echo "the next device gets $(of 'd["address"]' <<<"$answer"), not 10.77.0.2, which rests for a day"
 [ "$(of 'd["address"]' <<<"$answer")" = 10.77.0.5 ] || fail 'the address was given out again'
 
-echo '--- 9. A recorded request, and a clock that goes wrong for a while'
+echo '--- 9. A camera that cannot run MeshNet. The desk stands beside it and becomes the gateway'
+admin POST rules '{"source": 3, "destination": {"gateway": 2, "prefix": "192.168.10.50"}, "service": "tcp/443"}'
+expect 409
+echo "a rule before the network is published: $status $(of 'd["error"]' <<<"$answer")"
+admin POST published '{"gateway": 2, "prefix": "192.168.10.0/24"}'
+expect 201
+echo "the admin gets: $answer"
+admin POST published '{"gateway": 3, "prefix": "192.168.10.128/25"}'
+expect 409
+echo "a part of it behind somebody else:      $status $(of 'd["error"]' <<<"$answer")"
+admin POST rules '{"source": 3, "destination": {"gateway": 2, "prefix": "192.168.10.50"}, "service": "tcp/443"}'
+expect 201
+echo "the admin gets: $answer"
+wait_for 5 'desk tcp/443' "$work/guest.log"
+wait_for 5 'guest -> 192.168.10.50/32' "$work/desk.log"
+newest desk
+newest guest
+grep -q '192\.168\.10\.0' "$work/guest/snapshot.json" && fail 'the guest was told how large the network is'
+echo '  (the guest is not told that there is more than this one machine)'
+echo 'the desk no longer leads there:'
+admin DELETE published/1
+expect 200
+echo "the admin gets: $answer"
+admin GET status
+version=$(of 'd["version"]' <<<"$answer")
+wait_for 5 "version $version:" "$work/desk.log"
+wait_for 5 "version $version:" "$work/guest.log"
+newest desk
+newest guest
+grep -q 'peers: \[\]; rules: \[\]' <(newest guest) || fail 'the guest still has the rule'
+
+echo '--- 10. A recorded request, and a clock that goes wrong for a while'
 # Only the server sees the false clock, through a small library that adds some seconds.
 cat >"$work/clock.c" <<'C'
 #define _GNU_SOURCE
@@ -328,7 +359,7 @@ echo "somebody sets it back, the same again:        $code $(word)"
 [ "$ahead" -lt 10 ] || fail 'the clock was not set back'
 [ "$code" = 401 ] || fail 'a repeated request was accepted'
 
-echo '--- 10. The log'
+echo '--- 11. The log'
 admin GET audit
 of '"\n".join("  {version:4}  {actor:8}  {action}: {detail}".format(**x) for x in d["entries"][:4])' <<<"$answer"
 echo '  ...'
@@ -345,7 +376,7 @@ for attempt in "DELETE FROM audit", "UPDATE audit SET actor = 'nobody'":
         print(f"  {attempt}: {error}")
 PYTHON
 
-echo '--- 11. What could somebody on the way read?'
+echo '--- 12. What could somebody on the way read?'
 stop_capture
 false_clock=()
 # The same search in a recording without TLS. If it found nothing there, it would be no good.
@@ -373,7 +404,7 @@ for which in "with-tls", "without-tls":
 sys.exit(found["with-tls"] != [0, 0, 0] or found["without-tls"][0] == 0 or found["without-tls"][1] == 0 or found["without-tls"][2] != 0)
 PYTHON
 
-echo '--- 12. Somebody on the way plays the server'
+echo '--- 13. Somebody on the way plays the server'
 echo "The certificate says \"meshnet\", and an authority that the admin's computer trusts signed it."
 kill "$server"
 wait "$server" || true

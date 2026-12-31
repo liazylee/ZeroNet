@@ -21,7 +21,7 @@ use common::{
     value,
 };
 use meshnet_control::folder::{Folder, LockedStore};
-use meshnet_control_domain::{ClientTls, DeviceId, Identity, Join, Registration};
+use meshnet_control_domain::{ClientTls, Destination, DeviceId, Identity, Join, Registration};
 use meshnet_storage::Settings;
 use meshnet_tls::{CERTIFICATE_FILE, Certificate, KEY_FILE};
 use serde_json::{Value, json};
@@ -595,7 +595,12 @@ fn a_mixture_that_brings_a_removed_device_back_is_refused() {
         .unwrap(); // and stopped
     let mut store = folder.open().unwrap();
     store
-        .add_rule(a, b, "tcp/80".parse().unwrap(), SystemTime::now())
+        .add_rule(
+            a,
+            Destination::Device(b),
+            "tcp/80".parse().unwrap(),
+            SystemTime::now(),
+        )
         .unwrap();
     let left = fs::read(&log).unwrap(); // and killed
     drop(store);
@@ -619,6 +624,60 @@ fn join_directly(store: &mut LockedStore, name: &str) -> DeviceId {
         .approve(device.id, device.fingerprint(), now)
         .unwrap()
         .id
+}
+
+/// The admin edits `control.toml`, and later the power fails. If the server did not start,
+/// the network would end with the leases, and nobody may be there to read why.
+#[test]
+fn a_relay_behind_a_gateway_is_said_and_stops_nothing() {
+    let folder = TestFolder::new("hidden-relay");
+    init(&folder.0);
+    let mut store = Folder::new(&folder.0).open().unwrap();
+    let (laptop, factory) = (
+        join_directly(&mut store, "laptop"),
+        join_directly(&mut store, "factory"),
+    );
+    let now = SystemTime::now();
+    let prefix = |text: &str| text.parse().unwrap();
+    store
+        .publish(factory, prefix("192.168.10.0/24"), now)
+        .unwrap();
+    for machine in ["192.168.10.5/32", "192.168.10.50/32"] {
+        let destination = Destination::Subnet {
+            gateway: factory,
+            prefix: prefix(machine),
+        };
+        store
+            .add_rule(laptop, destination, "tcp".parse().unwrap(), now)
+            .unwrap();
+    }
+    drop(store);
+
+    let relay = "relay = { address = \"192.168.10.5:8080\", name = \"r\", tls = \"none\" }";
+    let settings = format!("listen = \"127.0.0.1:0\"\nlease_minutes = 60\n{relay}\n");
+    fs::write(folder.0.join("control.toml"), settings).unwrap();
+    let mut child = program(&["run", folder.0.to_str().unwrap()])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let said: Vec<_> = lines
+        .map(Result::unwrap)
+        .take_while(|line| !line.starts_with("devices join with "))
+        .collect();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let said = said.join("\n");
+    assert!(said.contains("ready: network"), "{said}");
+    let warning = "warning: rule 1 is about addresses that include 192.168.10.5:8080";
+    assert!(said.contains(warning) && !said.contains("rule 2"), "{said}");
+
+    // And after a backup was put back, the admin sees what is published again.
+    let message = text(&output(&["restored", folder.0.to_str().unwrap()]).stderr);
+    assert!(
+        message.contains("192.168.10.0/24 behind device 2"),
+        "{message}"
+    );
 }
 
 /// Somebody copies a backup over the folder of a server that was killed. What the server

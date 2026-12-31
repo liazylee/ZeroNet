@@ -138,6 +138,17 @@ async fn serve(path: &Path, without_encryption: bool, log: &Lines) -> Result<(),
     {
         log.say("settings changed: every device will be told");
     }
+    // Not a reason to stay away: after a power failure, nobody may be there to read why.
+    let hiding = store
+        .rules_that_hide_a_server()
+        .map_err(|error| error.to_string())?;
+    for (rule, server) in hiding {
+        log.say(format!(
+            "warning: rule {} is about addresses that include {server}, which control.toml names. Devices\n\
+             need that address to build the tunnel, so they leave this rule out",
+            rule.id
+        ));
+    }
 
     let stop = stop_signal().map_err(|error| format!("cannot listen for Ctrl-C: {error}"))?;
     let listener = TcpListener::bind(file.listen)
@@ -237,6 +248,7 @@ fn restored(path: &Path) -> Result<(), String> {
     let members = store
         .devices(Some(DeviceState::Approved))
         .map_err(|error| error.to_string())?;
+    let published = store.published().map_err(|error| error.to_string())?;
     let token = AdminToken::generate();
     store
         .declare_restored(token.hash(), SystemTime::now())
@@ -253,6 +265,12 @@ fn restored(path: &Path) -> Result<(), String> {
     ));
     for device in members {
         note(&format!("  {} {}", device.id, device.name));
+    }
+    if !published.is_empty() {
+        note("\nThese networks are published again, with the rules about them:");
+    }
+    for network in published {
+        note(&format!("  {} behind {}", network.prefix, network.gateway));
     }
     note("\nNo earlier admin token works any more, also not the one from the time of the backup.");
     show(&token, path)

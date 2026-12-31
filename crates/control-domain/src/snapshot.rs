@@ -11,7 +11,7 @@ use std::{
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use meshnet_connectivity::{ClientTls, Identity, PeerId, identity::Purpose};
-use meshnet_policy::{DeviceId, Prefix, Service};
+use meshnet_policy::{Destination, DeviceId, Prefix, Service};
 use meshnet_tunnel::PublicKey;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -19,12 +19,11 @@ use thiserror::Error;
 use crate::{DeviceName, Nonce, text};
 
 /// Which form of the document this is. It rises with every change that an older program
-/// would misunderstand, such as published networks.
-pub const FORMAT: u32 = 1;
+/// would misunderstand. Format 1 had no networks behind gateways.
+pub const FORMAT: u32 = 2;
 
-/// An unknown field makes the whole document unusable, on purpose. A rule for *one machine
-/// behind* a gateway, read by a program that skips the part it does not know, would become
-/// a rule for the gateway itself.
+/// An unknown field makes the whole document unusable, on purpose. It may be a limit, and a
+/// program that skips what it does not know would allow more than was meant.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
@@ -71,8 +70,14 @@ pub struct Device {
     #[serde(with = "text")]
     pub path_id: PeerId,
     pub address: Ipv4Addr,
+    /// Networks of real machines that it is the gateway to. The server alone must not be
+    /// able to open them: a device does this only if somebody has allowed it there too.
+    #[serde(with = "text::list")]
+    pub publishes: Vec<Prefix>,
 }
 
+/// It does not say what this device is the gateway to. That is
+/// [`Snapshot::networks_behind`], and nobody needs to know more.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Peer {
@@ -93,8 +98,8 @@ pub struct Peer {
 pub struct Rule {
     #[serde(with = "text::device_id")]
     pub source: DeviceId,
-    #[serde(with = "text::device_id")]
-    pub destination: DeviceId,
+    #[serde(with = "text::destination")]
+    pub destination: Destination,
     #[serde(with = "text")]
     pub service: Service,
 }
@@ -171,6 +176,27 @@ pub enum SnapshotError {
 }
 
 impl Snapshot {
+    /// The machines behind `gateway` that this device may use something on. So also what it
+    /// sends there. Blocks inside others are left out, and the rest never overlaps.
+    pub fn networks_behind(&self, gateway: DeviceId) -> Vec<Prefix> {
+        let mut all: Vec<_> = self
+            .rules
+            .iter()
+            .filter(|rule| rule.source == self.device.id)
+            .filter_map(|rule| match rule.destination {
+                Destination::Subnet {
+                    gateway: this,
+                    prefix,
+                } if this == gateway => Some(prefix),
+                _ => None,
+            })
+            .collect();
+        // A block comes right before everything inside it.
+        all.sort();
+        all.dedup_by(|next, kept| kept.overlaps(*next));
+        all
+    }
+
     pub fn position(&self) -> Position {
         Position {
             generation: self.generation,

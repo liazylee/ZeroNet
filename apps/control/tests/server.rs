@@ -107,6 +107,80 @@ async fn from_registration_to_a_shared_rule() {
     );
 }
 
+/// Both ends are waiting while the admin opens one camera, and closes the network again.
+#[tokio::test]
+async fn a_camera_behind_a_gateway() {
+    let server = TestServer::start("camera", "10.77.0.0/24");
+    let (mut laptop, mut factory) = (server.join("laptop").await, server.join("factory").await);
+    let post = async |page: &str, body: Value| {
+        let page = format!("/v1/admin/{page}");
+        server.admin("POST", &page, body).await
+    };
+    let news = async |waiting: tokio::task::JoinHandle<News>| match waiting.await.unwrap() {
+        News::Snapshot(snapshot, _) => *snapshot,
+        other => panic!("expected a snapshot, got {other:?}"),
+    };
+    let visitor = laptop.id;
+    let camera = |gateway: u64, prefix: &str| {
+        json!({"source": visitor, "service": "tcp/443",
+               "destination": {"gateway": gateway, "prefix": prefix}})
+    };
+
+    let (status, answer) = post("rules", camera(factory.id, "192.168.10.50")).await;
+    assert_eq!((status, &answer["error"]), (409, &json!("not_published")));
+    let held = factory.snapshot().await.position();
+    let waiting = factory.wait_for_news(held);
+    let lan = json!({"gateway": factory.id, "prefix": "192.168.10.0/24"});
+    let (status, published) = post("published", lan.clone()).await;
+    assert_eq!(status, 201);
+    assert_eq!(
+        published,
+        json!({"id": 1, "gateway": factory.id, "prefix": "192.168.10.0/24"})
+    );
+    let heard = news(waiting).await;
+    assert_eq!(heard.device.publishes, ["192.168.10.0/24".parse().unwrap()]);
+    assert_eq!(post("published", lan).await, (200, published.clone()));
+    let part = json!({"gateway": laptop.id, "prefix": "192.168.10.9"});
+    let (status, answer) = post("published", part).await;
+    assert_eq!((status, &answer["error"]), (409, &json!("overlap")));
+
+    let held = laptop.snapshot().await.position();
+    let waiting = laptop.wait_for_news(held);
+    let (status, rule) = post("rules", camera(factory.id, "192.168.10.50")).await;
+    assert_eq!(status, 201);
+    let mut expected = camera(factory.id, "192.168.10.50/32");
+    expected["id"] = 1.into();
+    assert_eq!(rule, expected);
+    // What an answer says can be asked for again.
+    let same = camera(factory.id, "192.168.10.50/32");
+    assert_eq!(post("rules", same).await, (200, rule.clone()));
+    let heard = news(waiting).await;
+    let gateway = heard.peers[0].id;
+    assert_eq!(
+        heard.networks_behind(gateway),
+        ["192.168.10.50/32".parse().unwrap()]
+    );
+
+    let get = async |page: &str| server.admin("GET", page, Value::Null).await.1;
+    assert_eq!(
+        get("/v1/admin/published").await,
+        json!({"published": [published]})
+    );
+    assert_eq!(get("/v1/admin/rules").await, json!({"rules": [rule]}));
+    assert_eq!(get("/v1/admin/status").await["published"], 1);
+
+    let waiting = laptop.wait_for_news(heard.position());
+    let (status, withdrawn) = server
+        .admin("DELETE", "/v1/admin/published/1", Value::Null)
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(withdrawn["prefix"], "192.168.10.0/24");
+    assert_eq!(withdrawn["rules"], json!([rule]));
+    let heard = news(waiting).await;
+    assert_eq!((heard.peers.len(), heard.rules.len()), (0, 0));
+    assert_eq!(factory.snapshot().await.device.publishes, []);
+}
+
 #[tokio::test]
 async fn a_question_without_news_ends_and_the_lease_can_be_renewed() {
     let server = TestServer::start("nothing", "10.77.0.0/24");
@@ -363,6 +437,9 @@ async fn every_admin_page_needs_the_token() {
         ("DELETE", format!("/v1/admin/devices/{}", device.id)),
         ("POST", format!("/v1/admin/devices/{}/approve", device.id)),
         ("POST", format!("/v1/admin/devices/{}/reject", device.id)),
+        ("GET", "/v1/admin/published".into()),
+        ("POST", "/v1/admin/published".into()),
+        ("DELETE", "/v1/admin/published/1".into()),
         ("GET", "/v1/admin/rules".into()),
         ("POST", "/v1/admin/rules".into()),
         ("DELETE", "/v1/admin/rules/1".into()),
@@ -468,7 +545,7 @@ async fn approvals_at_the_same_time_and_a_full_network() {
 async fn nonsense_gets_a_polite_answer() {
     let server = TestServer::start("nonsense", "10.77.0.0/24");
     let too_long = "x".repeat(20_000);
-    let behind_a_gateway = r#"{"source":1,"destination":"192.168.10.50","service":"tcp"}"#;
+    let only_an_address = r#"{"source":1,"destination":"192.168.10.50","service":"tcp"}"#;
     for (method, target, body, status) in [
         ("GET", "/", "", 404),
         ("GET", "/v1/admin/devices?state=lost", "", 400),
@@ -506,7 +583,39 @@ async fn nonsense_gets_a_polite_answer() {
             404,
         ),
         ("POST", "/v1/admin/rules", &too_long, 413),
-        ("POST", "/v1/admin/rules", behind_a_gateway, 400),
+        ("POST", "/v1/admin/rules", only_an_address, 400),
+        (
+            "POST",
+            "/v1/admin/rules",
+            r#"{"source":1,"destination":{"gateway":2},"service":"tcp"}"#,
+            400,
+        ),
+        (
+            "POST",
+            "/v1/admin/rules",
+            r#"{"source":1,"destination":{"gateway":2,"prefix":"192.168.10.50/24"},"service":"tcp"}"#,
+            400,
+        ),
+        ("DELETE", "/v1/admin/published/7", "", 404),
+        (
+            "DELETE",
+            "/v1/admin/published/18446744073709551615",
+            "",
+            404,
+        ),
+        ("POST", "/v1/admin/published", r#"{"gateway":2}"#, 400),
+        (
+            "POST",
+            "/v1/admin/published",
+            r#"{"gateway":2,"prefix":"factory"}"#,
+            400,
+        ),
+        (
+            "POST",
+            "/v1/admin/published",
+            r#"{"gateway":2,"prefix":"192.168.10.0/24"}"#,
+            404,
+        ),
     ] {
         let body = Some(body).filter(|body| !body.is_empty());
         let authorization = format!("Bearer {}", server.token.expose());
@@ -523,9 +632,9 @@ async fn nonsense_gets_a_polite_answer() {
         if status != 200 {
             let error = answer.error().unwrap();
             assert!(!error.error.is_empty() && !error.message.is_empty());
-            // What a snapshot cannot carry yet is refused in plain words.
-            let names_gateway = error.message.contains("behind a gateway");
-            assert_eq!(names_gateway, body == Some(behind_a_gateway));
+            // Whoever writes an address, as in an agent's own config, is told what to write.
+            let shows_how = error.message.contains(r#"{"gateway": 2, "prefix": "#);
+            assert_eq!(shows_how, body == Some(only_an_address));
         }
     }
 }

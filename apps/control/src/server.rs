@@ -204,6 +204,7 @@ impl From<storage::Error> for Failure {
         let (status, word) = match &refusal {
             Refusal::UnknownDevice(_) => (StatusCode::NOT_FOUND, "unknown_device"),
             Refusal::UnknownRule(_) => (StatusCode::NOT_FOUND, "unknown_rule"),
+            Refusal::UnknownPublished(_) => (StatusCode::NOT_FOUND, "unknown_network"),
             Refusal::NotRegistered => (StatusCode::FORBIDDEN, "not_registered"),
             Refusal::NotApproved(state) => (StatusCode::FORBIDDEN, state.name()),
             Refusal::WrongFingerprint(_) => (StatusCode::CONFLICT, "wrong_fingerprint"),
@@ -212,9 +213,15 @@ impl From<storage::Error> for Failure {
             Refusal::TunnelKeyTaken(_) => (StatusCode::CONFLICT, "tunnel_key_taken"),
             Refusal::OtherTunnelKey => (StatusCode::CONFLICT, "other_tunnel_key"),
             Refusal::NoAddress(_) => (StatusCode::CONFLICT, "no_address"),
+            Refusal::OverlapsVirtualNetwork { .. } | Refusal::OverlapsPublished { .. } => {
+                (StatusCode::CONFLICT, "overlap")
+            }
+            Refusal::NotPublished { .. } => (StatusCode::CONFLICT, "not_published"),
+            Refusal::HidesServer { .. } => (StatusCode::CONFLICT, "hides_server"),
             Refusal::TooManyPending => (StatusCode::TOO_MANY_REQUESTS, "too_many_pending"),
             Refusal::UnusableTunnelKey
             | Refusal::SourceIsDestination
+            | Refusal::NotPrivate(_)
             | Refusal::LeaseOutOfRange => (StatusCode::BAD_REQUEST, "bad_request"),
         };
         Self::new(status, word, refusal)

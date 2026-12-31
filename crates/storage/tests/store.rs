@@ -12,11 +12,12 @@ use std::{
 };
 
 use meshnet_control_domain::{
-    ClientTls, DeviceId, DeviceState, Fingerprint, Identity, Nonce, Registration, Snapshot,
-    snapshot::Relay,
+    ClientTls, Destination, DeviceId, DeviceState, Fingerprint, Identity, Nonce, Prefix,
+    Registration, Snapshot, snapshot::Relay,
 };
 use meshnet_storage::{
-    AuditEntry, Device, Error, MAX_PENDING, NewNetwork, Overview, Refusal, Rule, Settings, Store,
+    AuditEntry, Device, Error, MAX_PENDING, NewNetwork, Overview, Published, Refusal, Rule,
+    Settings, Store,
 };
 use meshnet_tunnel::PrivateKey;
 use rusqlite::Connection;
@@ -100,14 +101,37 @@ fn snapshot(store: &mut Store, device: &Device) -> Snapshot {
         .unwrap()
 }
 
+fn to(device: &Device) -> Destination {
+    Destination::Device(device.id)
+}
+
+fn behind(gateway: &Device, machines: &str) -> Destination {
+    Destination::Subnet {
+        gateway: gateway.id,
+        prefix: prefix(machines),
+    }
+}
+
+fn prefix(text: &str) -> Prefix {
+    Prefix::of_machines(text).unwrap()
+}
+
 /// Everything that a change could change.
-type Everything = (Overview, Vec<Device>, Vec<Rule>, Vec<AuditEntry>, [u8; 32]);
+type Everything = (
+    Overview,
+    Vec<Device>,
+    Vec<Rule>,
+    Vec<Published>,
+    Vec<AuditEntry>,
+    [u8; 32],
+);
 
 fn everything(store: &Store) -> Everything {
     (
         store.overview(at(0)).unwrap(),
         store.devices(None).unwrap(),
         store.rules().unwrap(),
+        store.published().unwrap(),
         store.audit(None, 10_000).unwrap(),
         store.admin_token_hash().unwrap(),
     )
@@ -140,7 +164,7 @@ fn a_device_joins_is_connected_and_leaves() {
         .unwrap();
     assert_eq!((laptop.address, server.address), (ip(2), ip(3)));
     store
-        .add_rule(laptop.id, server.id, "tcp/443".parse().unwrap(), at(3))
+        .add_rule(laptop.id, to(&server), "tcp/443".parse().unwrap(), at(3))
         .unwrap();
     assert_eq!(store.version().unwrap(), 4);
     let news = snapshot(&mut store, &server);
@@ -193,7 +217,7 @@ fn only_members_get_a_snapshot_and_only_of_their_own_business() {
     let [a, b, c, d] = ["a", "b", "c", "d"].map(|name| join(&mut store, name));
     for (source, destination, service) in [(&a, &b, "ping"), (&a, &b, "tcp/22"), (&c, &a, "tcp")] {
         store
-            .add_rule(source.id, destination.id, service.parse().unwrap(), at(0))
+            .add_rule(source.id, to(destination), service.parse().unwrap(), at(0))
             .unwrap();
     }
     let mut seen = |device: &Device| {
@@ -352,7 +376,10 @@ fn without_an_audit_entry_nothing_changes() {
     let (a, b) = (join(&mut store, "a"), join(&mut store, "b"));
     let waiting = register(&mut store, "c");
     let (rule, _) = store
-        .add_rule(a.id, b.id, "ping".parse().unwrap(), at(0))
+        .add_rule(a.id, to(&b), "ping".parse().unwrap(), at(0))
+        .unwrap();
+    let (lan, _) = store
+        .publish(b.id, prefix("192.168.10.0/24"), at(0))
         .unwrap();
     folder
         .raw()
@@ -386,12 +413,17 @@ fn without_an_audit_entry_nothing_changes() {
         ("remove", Box::new(|s| s.remove(a.id, at(1)).is_err())),
         (
             "add rule",
-            Box::new(|s| s.add_rule(b.id, a.id, tcp, at(1)).is_err()),
+            Box::new(|s| s.add_rule(b.id, to(&a), tcp, at(1)).is_err()),
         ),
         (
             "remove rule",
             Box::new(|s| s.remove_rule(rule.id, at(1)).is_err()),
         ),
+        (
+            "publish",
+            Box::new(|s| s.publish(b.id, prefix("10.9.0.0/16"), at(1)).is_err()),
+        ),
+        ("withdraw", Box::new(|s| s.withdraw(lan.id, at(1)).is_err())),
         (
             "settings",
             Box::new(|s| s.apply_settings(&new_settings, at(1)).is_err()),
@@ -421,7 +453,7 @@ fn a_change_that_breaks_in_the_middle_is_undone() {
     let mut store = folder.create("10.77.0.0/24");
     let (a, b) = (join(&mut store, "a"), join(&mut store, "b"));
     store
-        .add_rule(a.id, b.id, "ping".parse().unwrap(), at(0))
+        .add_rule(a.id, to(&b), "ping".parse().unwrap(), at(0))
         .unwrap();
     folder
         .raw()
@@ -445,7 +477,7 @@ fn the_schema_itself_refuses_a_wrong_network() {
     let d = join(&mut store, "d");
     store.remove(d.id, at(0)).unwrap();
     store
-        .add_rule(a.id, b.id, "ping".parse().unwrap(), at(0))
+        .add_rule(a.id, to(&b), "ping".parse().unwrap(), at(0))
         .unwrap();
     let before = everything(&store);
     let db = folder.raw();
@@ -487,12 +519,21 @@ fn asking_twice_changes_nothing() {
     let mut store = folder.create("10.77.0.0/24");
     let (a, b) = (join(&mut store, "a"), join(&mut store, "b"));
     let ping = "ping".parse().unwrap();
-    let (rule, new) = store.add_rule(a.id, b.id, ping, at(0)).unwrap();
+    let (rule, new) = store.add_rule(a.id, to(&b), ping, at(0)).unwrap();
     assert!(new);
     let rejected = register(&mut store, "c");
     store.reject(rejected.id, at(0)).unwrap();
     let removed = join(&mut store, "d");
     store.remove(removed.id, at(0)).unwrap();
+    let lan = prefix("192.168.10.0/24");
+    let (published, new) = store.publish(b.id, lan, at(0)).unwrap();
+    assert!(new);
+    let camera = behind(&b, "192.168.10.50");
+    let (camera_rule, new) = store.add_rule(a.id, camera, ping, at(0)).unwrap();
+    assert!(
+        new,
+        "a rule for a machine is another one than for its gateway"
+    );
 
     let before = everything(&store);
     let again = Registration {
@@ -505,9 +546,14 @@ fn asking_twice_changes_nothing() {
     store.reject(rejected.id, at(9)).unwrap();
     store.remove(removed.id, at(9)).unwrap();
     assert_eq!(
-        store.add_rule(a.id, b.id, ping, at(9)).unwrap(),
+        store.add_rule(a.id, to(&b), ping, at(9)).unwrap(),
         (rule, false)
     );
+    assert_eq!(
+        store.add_rule(a.id, camera, ping, at(9)).unwrap(),
+        (camera_rule, false)
+    );
+    assert_eq!(store.publish(b.id, lan, at(9)).unwrap(), (published, false));
     assert_eq!(everything(&store), before);
 }
 
@@ -569,7 +615,7 @@ fn a_device_that_comes_back_finds_no_old_rights_and_no_old_address() {
     let mut store = folder.create("10.77.0.0/24");
     let (a, b) = (join(&mut store, "a"), join(&mut store, "b"));
     store
-        .add_rule(a.id, b.id, "tcp".parse().unwrap(), at(0))
+        .add_rule(a.id, to(&b), "tcp".parse().unwrap(), at(0))
         .unwrap();
     store.remove(a.id, at(0)).unwrap();
     let back = store.approve(a.id, a.fingerprint(), at(1)).unwrap();
@@ -733,16 +779,362 @@ fn unknown_ids_are_refused_also_absurd_ones() {
         assert_eq!(refusal(store.reject(DeviceId(id), at(0))), unknown);
         assert_eq!(refusal(store.remove(DeviceId(id), at(0))), unknown);
         assert_eq!(
-            refusal(store.add_rule(a.id, DeviceId(id), ping, at(0))),
+            refusal(store.add_rule(a.id, Destination::Device(DeviceId(id)), ping, at(0))),
             unknown
         );
         assert_eq!(
             refusal(store.remove_rule(id, at(0))),
             Refusal::UnknownRule(id)
         );
+        assert_eq!(
+            refusal(store.publish(DeviceId(id), prefix("192.168.10.0/24"), at(0))),
+            unknown
+        );
+        assert_eq!(
+            refusal(store.withdraw(id, at(0))),
+            Refusal::UnknownPublished(id)
+        );
     }
     assert_eq!(
-        refusal(store.add_rule(a.id, a.id, ping, at(0))),
+        refusal(store.add_rule(a.id, to(&a), ping, at(0))),
         Refusal::SourceIsDestination
     );
+}
+
+/// Publishing shows the way and permits nothing. And whoever may use one camera hears of that
+/// camera, not of the network around it.
+#[test]
+fn a_network_is_published_used_and_withdrawn() {
+    let folder = Folder::new("published");
+    let mut store = folder.create("10.77.0.0/24");
+    let [laptop, factory, guest] = ["laptop", "factory", "guest"].map(|n| join(&mut store, n));
+    let version = store.version().unwrap();
+    let lan = prefix("192.168.10.0/24");
+    let (published, _) = store.publish(factory.id, lan, at(0)).unwrap();
+    assert_eq!(store.version().unwrap(), version + 1);
+    let news = snapshot(&mut store, &factory);
+    assert_eq!(news.device.publishes, [lan]);
+    assert_eq!((news.rules.len(), news.peers.len()), (0, 0));
+    assert_eq!(snapshot(&mut store, &laptop).peers, []);
+
+    let mut allow = |destination, service: &str| {
+        let service = service.parse().unwrap();
+        let (rule, _) = store
+            .add_rule(laptop.id, destination, service, at(0))
+            .unwrap();
+        rule
+    };
+    let own = allow(to(&factory), "tcp/22");
+    let camera = allow(behind(&factory, "192.168.10.50"), "tcp/443");
+    let printers = allow(behind(&factory, "192.168.10.48/29"), "tcp/631");
+    let nas = allow(behind(&factory, "192.168.10.9"), "tcp/445");
+    let news = snapshot(&mut store, &laptop);
+    // The camera is one of the printers' addresses, so the block leads there too.
+    assert_eq!(
+        news.networks_behind(factory.id),
+        [prefix("192.168.10.9"), prefix("192.168.10.48/29")]
+    );
+    assert_eq!(news.device.publishes, []);
+    let sent = String::from_utf8(news.sign(&Identity::generate()).document).unwrap();
+    assert!(!sent.contains("192.168.10.0/24"), "{sent}");
+    // The gateway gets the same rules, but none of them leads it anywhere.
+    let news = snapshot(&mut store, &factory);
+    assert_eq!(news.rules.len(), 4);
+    assert_eq!(news.networks_behind(factory.id), []);
+    let news = snapshot(&mut store, &guest);
+    assert_eq!((news.rules.len(), news.peers.len()), (0, 0));
+
+    // What a restart must not lose.
+    let before = everything(&store);
+    drop(store);
+    let mut store = Store::open(&folder.file()).unwrap();
+    assert_eq!(everything(&store), before);
+
+    let (gone, rules) = store.withdraw(published.id, at(1)).unwrap();
+    assert_eq!(gone, published);
+    assert_eq!(rules, [camera, printers, nas]);
+    assert_eq!(store.rules().unwrap(), [own]);
+    let news = snapshot(&mut store, &laptop);
+    assert_eq!(
+        (news.rules.len(), news.networks_behind(factory.id)),
+        (1, vec![])
+    );
+    let log = &store.audit(None, 1).unwrap()[0];
+    assert_eq!(log.action, "network withdrawn");
+    // Enough to do it all again by hand.
+    for part in [
+        "192.168.10.0/24 behind factory (device 2), rules: 3",
+        "laptop -> 192.168.10.50/32 behind factory tcp/443",
+        "laptop -> 192.168.10.48/29 behind factory tcp/631",
+        "laptop -> 192.168.10.9/32 behind factory tcp/445",
+    ] {
+        assert!(log.detail.contains(part), "{}", log.detail);
+    }
+
+    // The same network again, here or elsewhere, brings no old rights back.
+    let (again, new) = store.publish(guest.id, lan, at(2)).unwrap();
+    assert!(new && again.id > published.id);
+    assert_eq!(snapshot(&mut store, &laptop).rules.len(), 1);
+}
+
+#[test]
+fn a_gateway_that_is_removed_takes_its_networks_along() {
+    let folder = Folder::new("gateway-gone");
+    let mut store = folder.create("10.77.0.0/24");
+    let [laptop, factory, spare] = ["laptop", "factory", "spare"].map(|n| join(&mut store, n));
+    let lan = prefix("192.168.10.0/24");
+    let camera = |gateway| behind(gateway, "192.168.10.50");
+    let ping = "ping".parse().unwrap();
+    store.publish(factory.id, lan, at(0)).unwrap();
+    store
+        .add_rule(laptop.id, camera(&factory), ping, at(0))
+        .unwrap();
+
+    store.remove(factory.id, at(1)).unwrap();
+    assert_eq!(
+        (store.published().unwrap(), store.rules().unwrap()),
+        (vec![], vec![])
+    );
+    let log = &store.audit(None, 1).unwrap()[0].detail;
+    assert!(
+        log.contains("rules: 1, network withdrawn: 192.168.10.0/24"),
+        "{log}"
+    );
+    // Somebody else can take over, and the old one comes back with nothing.
+    store.publish(spare.id, lan, at(2)).unwrap();
+    store
+        .approve(factory.id, factory.fingerprint(), at(2))
+        .unwrap();
+    assert_eq!(snapshot(&mut store, &factory).device.publishes, []);
+    assert_eq!(
+        refusal(store.add_rule(laptop.id, camera(&factory), ping, at(2))),
+        Refusal::NotPublished {
+            gateway: factory.id,
+            prefix: prefix("192.168.10.50")
+        }
+    );
+    // A visitor that leaves takes only its own rules.
+    store
+        .add_rule(laptop.id, camera(&spare), ping, at(2))
+        .unwrap();
+    store.remove(laptop.id, at(3)).unwrap();
+    assert_eq!(
+        (
+            store.published().unwrap().len(),
+            store.rules().unwrap().len()
+        ),
+        (1, 0)
+    );
+}
+
+#[test]
+fn what_cannot_be_published_or_named_in_a_rule() {
+    let folder = Folder::new("not-published");
+    let mut store = folder.create("10.77.0.0/24");
+    let [laptop, factory, other] = ["laptop", "factory", "other"].map(|n| join(&mut store, n));
+    let waiting = register(&mut store, "waiting");
+    let settings = Settings {
+        stun_server: Some("192.168.20.7:3478".parse().unwrap()),
+        relay: Some(Relay {
+            address: "[::ffff:192.168.20.8]:8080".into(),
+            name: "relay".into(),
+            tls: ClientTls::PublicCa,
+        }),
+        ..Settings::default()
+    };
+    store.apply_settings(&settings, at(0)).unwrap();
+    let (lan, _) = store
+        .publish(factory.id, prefix("192.168.10.0/24"), at(0))
+        .unwrap();
+    store
+        .publish(factory.id, prefix("192.168.20.0/24"), at(0))
+        .unwrap();
+    let before = everything(&store);
+
+    let mut publish =
+        |gateway: &Device, text| refusal(store.publish(gateway.id, prefix(text), at(1)));
+    assert!(matches!(
+        publish(&waiting, "192.168.30.0/24"),
+        Refusal::WrongState { .. }
+    ));
+    // Somebody on the internet has these, and devices would send what is theirs elsewhere.
+    for public in [
+        "1.1.1.1",
+        "203.0.113.0/24",
+        "100.64.0.0/10",
+        "172.0.0.0/8",
+        "192.168.0.0/15",
+    ] {
+        assert_eq!(publish(&other, public), Refusal::NotPrivate(prefix(public)));
+    }
+    for no_place in ["127.0.0.0/8", "169.254.1.0/24", "224.0.0.0/8"] {
+        assert_eq!(
+            publish(&other, no_place),
+            Refusal::NotPrivate(prefix(no_place))
+        );
+    }
+    for text in ["10.77.0.0/24", "10.77.0.9", "10.0.0.0/8"] {
+        assert!(
+            matches!(
+                publish(&other, text),
+                Refusal::OverlapsVirtualNetwork { .. }
+            ),
+            "{text}"
+        );
+    }
+    // The same, a part, and one around it. For the gateway itself too.
+    for gateway in [&other, &factory] {
+        for text in [
+            "192.168.10.0/24",
+            "192.168.10.50",
+            "192.168.10.128/25",
+            "192.168.0.0/16",
+        ] {
+            if gateway == &factory && text == "192.168.10.0/24" {
+                continue; // That is asking twice.
+            }
+            assert_eq!(
+                publish(gateway, text),
+                Refusal::OverlapsPublished {
+                    prefix: prefix(text),
+                    other: lan
+                },
+            );
+        }
+    }
+
+    let tcp = "tcp".parse().unwrap();
+    let mut rule = |destination| refusal(store.add_rule(laptop.id, destination, tcp, at(1)));
+    // Next to it, around it, and behind somebody else.
+    for destination in [
+        behind(&factory, "192.168.11.1"),
+        behind(&factory, "192.168.9.255"),
+        behind(&factory, "192.168.10.0/23"),
+        behind(&other, "192.168.10.50"),
+    ] {
+        assert!(
+            matches!(rule(destination), Refusal::NotPublished { .. }),
+            "{destination:?}"
+        );
+    }
+    // Two published networks side by side are not one.
+    for (text, server) in [
+        ("192.168.20.7", "192.168.20.7:3478"),
+        ("192.168.20.8/31", "[::ffff:192.168.20.8]:8080"),
+        ("192.168.20.0/24", "192.168.20.7:3478"),
+    ] {
+        let expected = Refusal::HidesServer {
+            prefix: prefix(text),
+            server: server.parse().unwrap(),
+        };
+        assert_eq!(rule(behind(&factory, text)), expected);
+    }
+    assert_eq!(
+        refusal(store.add_rule(factory.id, behind(&factory, "192.168.10.50"), tcp, at(1))),
+        Refusal::SourceIsDestination
+    );
+    assert_eq!(everything(&store), before);
+
+    // The machine beside the servers is fine, until somebody moves the relay there.
+    let beside = behind(&factory, "192.168.20.9");
+    let (rule, _) = store.add_rule(laptop.id, beside, tcp, at(1)).unwrap();
+    assert_eq!(store.rules_that_hide_a_server().unwrap(), []);
+    let moved = Settings {
+        stun_server: Some("192.168.20.9:3478".parse().unwrap()),
+        relay: None,
+        ..settings
+    };
+    store.apply_settings(&moved, at(2)).unwrap();
+    assert_eq!(
+        store.rules_that_hide_a_server().unwrap(),
+        [(rule, "192.168.20.9:3478".parse().unwrap())]
+    );
+}
+
+/// What the schema refuses about networks behind gateways, even if our code asks for it.
+#[test]
+fn the_schema_itself_keeps_networks_and_their_rules_apart() {
+    let folder = Folder::new("schema-lans");
+    let mut store = folder.create("10.77.0.0/24");
+    let [a, b, c] = ["a", "b", "c"].map(|name| join(&mut store, name));
+    let waiting = register(&mut store, "d");
+    let tcp = "tcp".parse().unwrap();
+    let (lan, _) = store
+        .publish(b.id, prefix("192.168.10.0/24"), at(0))
+        .unwrap();
+    let (other, _) = store
+        .publish(c.id, prefix("192.168.20.0/24"), at(0))
+        .unwrap();
+    store.add_rule(a.id, to(&b), tcp, at(0)).unwrap();
+    store
+        .add_rule(a.id, behind(&b, "192.168.10.50"), tcp, at(0))
+        .unwrap();
+    let before = everything(&store);
+    let db = folder.raw();
+    let first = |text: &str| u32::from(text.parse::<Ipv4Addr>().unwrap());
+    let (a, b, c, waiting) = (a.id.0, b.id.0, c.id.0, waiting.id.0);
+    let (camera, lan, other) = (first("192.168.10.50"), lan.id, other.id);
+    let network = |gateway, start: &str, length| {
+        let start = first(start);
+        format!(
+            "INSERT INTO published (gateway, first, length) VALUES ({gateway}, {start}, {length})"
+        )
+    };
+    let rule = |values: String| {
+        format!(
+            "INSERT INTO rule (source, destination, service, published, first, length) VALUES ({values})"
+        )
+    };
+    for wrong in [
+        // The same, inside, around, and one that only begins in the other.
+        network(c, "192.168.10.0", 24),
+        network(b, "192.168.10.128", 25),
+        network(c, "192.168.0.0", 16),
+        network(c, "192.168.10.255", 32),
+        // An address inside a block, and more than the largest private block.
+        network(c, "192.168.30.5", 24),
+        network(c, "0.0.0.0", 0),
+        network(waiting, "192.168.30.0", 24),
+        network(99, "192.168.30.0", 24),
+        // Under a rule that was checked against something else.
+        format!(
+            "UPDATE published SET first = {} WHERE id = {lan}",
+            first("10.0.0.0")
+        ),
+        format!(
+            "INSERT OR REPLACE INTO published (id, gateway, first, length) VALUES ({lan}, {b}, {}, 8)",
+            first("10.0.0.0")
+        ),
+        format!("UPDATE published SET gateway = {c} WHERE id = {lan}"),
+        format!("DELETE FROM published WHERE id = {lan}"),
+        format!("UPDATE device SET state = 'removed', address = NULL WHERE id = {c}"),
+        // The same rule twice, with and without machines.
+        format!("INSERT INTO rule (source, destination, service) VALUES ({a}, {b}, 'tcp')"),
+        rule(format!("{a}, {b}, 'tcp', {lan}, {camera}, 32")),
+        // Machines behind somebody else, outside, and around the published network.
+        rule(format!("{a}, {c}, 'ping', {lan}, {camera}, 32")),
+        rule(format!("{a}, {b}, 'ping', {other}, {camera}, 32")),
+        rule(format!(
+            "{a}, {b}, 'ping', {lan}, {}, 32",
+            first("192.168.11.0")
+        )),
+        rule(format!(
+            "{a}, {b}, 'ping', {lan}, {}, 23",
+            first("192.168.10.0")
+        )),
+        rule(format!("{a}, {b}, 'ping', 99, {camera}, 32")),
+        // Half a block, and machines without a network. Read back, either would be a rule
+        // for the gateway itself.
+        rule(format!("{a}, {b}, 'ping', {lan}, NULL, NULL")),
+        rule(format!("{a}, {b}, 'ping', {lan}, {camera}, NULL")),
+        rule(format!("{a}, {b}, 'ping', NULL, {camera}, 32")),
+        "UPDATE rule SET published = NULL, first = NULL, length = NULL".into(),
+        "UPDATE rule SET service = 'udp'".into(),
+    ] {
+        assert!(db.execute_batch(&wrong).is_err(), "{wrong}");
+    }
+    assert_eq!(everything(&store), before);
+    // Right next to each other is not an overlap.
+    db.execute_batch(&network(c, "192.168.11.0", 24)).unwrap();
+    db.execute_batch(&network(b, "192.168.9.255", 32)).unwrap();
 }

@@ -7,7 +7,7 @@ use std::{fmt::Write, net::Ipv4Addr, time::Instant};
 
 use common::{TestDevice, TestServer};
 use meshnet_control::folder::ControlFile;
-use meshnet_control_domain::{DeviceId, Snapshot};
+use meshnet_control_domain::{Destination, DeviceId, Snapshot};
 use meshnet_engine::{Config, DenyReason, DropReason, Engine, PeerId};
 use meshnet_storage::Settings;
 
@@ -30,14 +30,20 @@ fn settings(relay: &str) -> Settings {
 
 /// The config file that a device would write from its snapshot.
 fn config(snapshot: &Snapshot) -> Config {
+    // A list of texts looks the same in Rust and in TOML.
+    let list = |networks: &[_]| {
+        let networks = networks.iter().map(ToString::to_string);
+        format!("{:?}", networks.collect::<Vec<String>>())
+    };
     let mut text = format!(
-        "[device]\nname = \"{}\"\nid = {}\naddress = \"{}\"\nnetwork = \"{}\"\n\
+        "[device]\nname = \"{}\"\nid = {}\naddress = \"{}\"\nnetwork = \"{}\"\npublishes = {}\n\
          tunnel_key_file = \"tunnel.key\"\npath_key_file = \"path.key\"\n\
          [connection]\nstun_server = \"{}\"\nrelay = {}\n",
         snapshot.device.name,
         snapshot.device.id.0,
         snapshot.device.address,
         snapshot.network.prefix,
+        list(&snapshot.device.publishes),
         snapshot.stun_server.unwrap(),
         toml::Value::try_from(snapshot.relay.as_ref().unwrap()).unwrap(),
     );
@@ -52,17 +58,27 @@ fn config(snapshot: &Snapshot) -> Config {
     for peer in &snapshot.peers {
         write!(
             text,
-            "[[peers]]\nname = \"{}\"\nid = {}\ntunnel_key = \"{}\"\npath_id = \"{}\"\naddress = \"{}\"\n",
-            peer.name, peer.id.0, peer.tunnel_key, peer.path_id, peer.address
+            "[[peers]]\nname = \"{}\"\nid = {}\ntunnel_key = \"{}\"\npath_id = \"{}\"\naddress = \"{}\"\n\
+             publishes = {}\n",
+            peer.name,
+            peer.id.0,
+            peer.tunnel_key,
+            peer.path_id,
+            peer.address,
+            list(&snapshot.networks_behind(peer.id))
         )
         .unwrap();
     }
     for rule in &snapshot.rules {
+        let destination = match rule.destination {
+            Destination::Device(id) => name(id).to_string(),
+            Destination::Subnet { prefix, .. } => prefix.to_string(),
+        };
         write!(
             text,
             "[[rules]]\nsource = \"{}\"\ndestination = \"{}\"\nservice = \"{}\"\n",
             name(rule.source),
-            name(rule.destination),
+            destination,
             rule.service
         )
         .unwrap();
@@ -91,13 +107,17 @@ impl Node {
 }
 
 fn tcp(from: &Node, to: &Node, port: u16) -> Vec<u8> {
+    tcp_between(from.address, to.address, port)
+}
+
+fn tcp_between(from: Ipv4Addr, to: Ipv4Addr, port: u16) -> Vec<u8> {
     let mut packet = vec![0; 40];
     packet[0] = 0x45;
     packet[3] = 40;
     packet[8] = 64;
     packet[9] = 6;
-    packet[12..16].copy_from_slice(&from.address.octets());
-    packet[16..20].copy_from_slice(&to.address.octets());
+    packet[12..16].copy_from_slice(&from.octets());
+    packet[16..20].copy_from_slice(&to.octets());
     packet[20..22].copy_from_slice(&50_000u16.to_be_bytes());
     packet[22..24].copy_from_slice(&port.to_be_bytes());
     packet
@@ -152,6 +172,78 @@ async fn two_snapshots_make_two_engines_that_talk() {
     let sent = a.engine.from_tun(Instant::now(), &packet).unwrap().unwrap();
     let output = b.engine.from_network(Instant::now(), a.path_id, &sent.1);
     assert_eq!(output.to_tun, None);
+}
+
+/// The admin opens one camera at the factory. What two engines make of that is exactly this
+/// camera: not its neighbour, not another port, and above all not the gateway itself.
+#[tokio::test]
+async fn a_rule_for_one_camera_opens_nothing_else() {
+    let settings = settings(&relay(&format!("[\"{PIN}\"]")));
+    let server = TestServer::start_with("camera-engines", "10.77.0.0/24", &settings);
+    let (mut laptop, mut factory) = (server.join("laptop").await, server.join("factory").await);
+    let post = async |page: &str, body| {
+        let (status, answer) = server.admin("POST", page, body).await;
+        assert_eq!(status, 201, "{answer}");
+        answer["id"].as_u64().unwrap()
+    };
+    let lan = serde_json::json!({"gateway": factory.id, "prefix": "192.168.10.0/24"});
+    let lan = post("/v1/admin/published", lan).await;
+    // They know each other for another reason too.
+    server.allow(&laptop, &factory, "ping").await;
+    let rule = serde_json::json!({"source": laptop.id, "service": "tcp/443",
+        "destination": {"gateway": factory.id, "prefix": "192.168.10.50"}});
+    post("/v1/admin/rules", rule).await;
+
+    let (mut a, mut b) = (Node::new(&mut laptop).await, Node::new(&mut factory).await);
+    let to = |address: &str, port| tcp_between(a.address, address.parse().unwrap(), port);
+    let camera = to("192.168.10.50", 443);
+    let (other_port, neighbour, itself) = (
+        to("192.168.10.50", 22),
+        to("192.168.10.51", 443),
+        to("10.77.0.3", 443),
+    );
+    let answer = tcp_between("192.168.10.50".parse().unwrap(), a.address, 50_000);
+    assert_eq!(send(&mut a, &mut b, &camera), Ok(camera.clone()));
+    let not_allowed = Err(DropReason::Denied(DenyReason::ServiceNotAllowed));
+    assert_eq!(send(&mut a, &mut b, &other_port), not_allowed);
+    assert_eq!(send(&mut a, &mut b, &itself), not_allowed);
+    // The laptop was not even told that the neighbour is there.
+    let unknown = DropReason::WrongDestination("192.168.10.51".parse().unwrap());
+    assert_eq!(send(&mut a, &mut b, &neighbour), Err(unknown));
+    // Nor can the camera begin a conversation. (This is no answer: it has another port.)
+    assert!(matches!(
+        send(&mut b, &mut a, &answer),
+        Err(DropReason::Denied(_))
+    ));
+
+    // A laptop that gives itself more rights finds the gateway with its own copy.
+    let mut greedy = laptop.snapshot().await;
+    greedy.rules[1].destination = Destination::Subnet {
+        gateway: DeviceId(factory.id),
+        prefix: "192.168.10.0/24".parse().unwrap(),
+    };
+    let _ = a.engine.apply(Instant::now(), config(&greedy)).unwrap();
+    let packet = a.engine.from_tun(Instant::now(), &neighbour).unwrap();
+    let output = b
+        .engine
+        .from_network(Instant::now(), a.path_id, &packet.unwrap().1);
+    assert!(
+        matches!(output.dropped, Some(DropReason::Denied(_))),
+        "{:?}",
+        output.dropped
+    );
+
+    // Withdrawn: the gateway applies its new snapshot, the laptop does not.
+    let page = format!("/v1/admin/published/{lan}");
+    server.admin("DELETE", &page, serde_json::Value::Null).await;
+    let news = config(&factory.snapshot().await);
+    let _ = b.engine.apply(Instant::now(), news).unwrap();
+    let packet = a.engine.from_tun(Instant::now(), &camera).unwrap();
+    let output = b
+        .engine
+        .from_network(Instant::now(), a.path_id, &packet.unwrap().1);
+    assert_eq!(output.to_tun, None);
+    assert!(output.dropped.is_some());
 }
 
 /// Whatever the admin may write about the relay, the agent reads the same from its snapshot

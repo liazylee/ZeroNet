@@ -11,6 +11,7 @@
 
 mod audit;
 mod devices;
+mod published;
 mod rules;
 mod schema;
 mod settings;
@@ -19,6 +20,7 @@ mod snapshot;
 use std::{
     fs::{self, OpenOptions},
     io,
+    net::SocketAddr,
     path::Path,
     str::FromStr,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -36,6 +38,7 @@ use thiserror::Error;
 
 pub use audit::AuditEntry;
 pub use devices::{Device, MAX_PENDING};
+pub use published::Published;
 pub use rules::Rule;
 pub use settings::{LEASES, Settings};
 
@@ -61,6 +64,8 @@ pub struct Overview {
     /// How many devices are in each state, in the order of [`DeviceState::ALL`].
     pub devices: [(DeviceState, u64); 4],
     pub rules: u64,
+    /// Networks behind gateways.
+    pub published: u64,
     /// Addresses that were given back and cannot be given out yet.
     pub resting_addresses: u64,
 }
@@ -95,6 +100,8 @@ pub enum Refusal {
     UnknownDevice(DeviceId),
     #[error("there is no rule {0}")]
     UnknownRule(u64),
+    #[error("there is no published network {0}")]
+    UnknownPublished(u64),
     #[error("this device is not registered")]
     NotRegistered,
     #[error("this device is {0}, not approved")]
@@ -124,6 +131,26 @@ pub enum Refusal {
     NoAddress(Exhausted),
     #[error("a rule needs two different devices")]
     SourceIsDestination,
+    #[error(
+        "{0} is not a private network. Others on the internet have such addresses, and devices would \
+         send what is meant for them to the gateway. Private are 10.0.0.0/8, 172.16.0.0/12 and \
+         192.168.0.0/16"
+    )]
+    NotPrivate(Prefix),
+    #[error("{prefix} overlaps the virtual network {network}")]
+    OverlapsVirtualNetwork { prefix: Prefix, network: Prefix },
+    #[error(
+        "{prefix} overlaps {}, which {} publishes already. Each address can have only one gateway",
+        other.prefix, other.gateway
+    )]
+    OverlapsPublished { prefix: Prefix, other: Published },
+    #[error("{gateway} publishes no network with {prefix} in it. Publish that first")]
+    NotPublished { gateway: DeviceId, prefix: Prefix },
+    #[error(
+        "{prefix} includes {server}, which devices need to build the tunnel, so they cannot reach it \
+         through the tunnel. Name single machines instead"
+    )]
+    HidesServer { prefix: Prefix, server: SocketAddr },
     #[error("the lease must be from {} to {} seconds", LEASES.start(), LEASES.end())]
     LeaseOutOfRange,
 }
@@ -300,6 +327,9 @@ impl Store {
             rules: self
                 .db
                 .query_row("SELECT count(*) FROM rule", [], |row| row.get(0))?,
+            published: self
+                .db
+                .query_row("SELECT count(*) FROM published", [], |row| row.get(0))?,
             // An address whose rest has ended stays in the table until it is given out.
             resting_addresses: self.db.query_row(
                 "SELECT count(*) FROM resting_address WHERE free_at > ?1",

@@ -21,7 +21,7 @@ use std::{
 };
 
 use client::{Device, Error, News};
-use meshnet_control_domain::{Fingerprint, Identity, PeerId, Snapshot};
+use meshnet_control_domain::{Destination, Fingerprint, Identity, PeerId, Snapshot};
 use meshnet_engine::PrivateKey;
 use tokio::time::sleep;
 
@@ -114,11 +114,20 @@ fn describe(snapshot: &Snapshot) -> String {
         .iter()
         .map(|peer| format!("{} {}", peer.name, peer.address));
     let rules = snapshot.rules.iter().map(|rule| {
-        let (source, destination) = (name(rule.source), name(rule.destination));
-        format!("{source} -> {destination} {}", rule.service)
+        let machines = match rule.destination {
+            Destination::Device(_) => String::new(),
+            Destination::Subnet { prefix, .. } => format!("{prefix} behind "),
+        };
+        let (source, receiver) = (name(rule.source), name(rule.destination.device()));
+        format!("{source} -> {machines}{receiver} {}", rule.service)
     });
+    let publishes: Vec<_> = own.publishes.iter().map(ToString::to_string).collect();
+    let gateway = match &publishes[..] {
+        [] => String::new(),
+        networks => format!(", gateway to {}", networks.join(" and ")),
+    };
     format!(
-        "version {}: I am {} {}; peers: [{}]; rules: [{}]",
+        "version {}: I am {} {}{gateway}; peers: [{}]; rules: [{}]",
         snapshot.version,
         own.name,
         own.address,
