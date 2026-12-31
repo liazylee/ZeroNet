@@ -1,0 +1,24 @@
+#!/bin/sh
+# Runs mesh_admin.py on the server's own folder, as the account that owns it. Afterwards the
+# relay learns which pairs of devices may use it. It restarts only if that has changed, and
+# then every relayed connection is interrupted for a moment.
+set -eu
+[ "$(id -u)" = 0 ] || { echo "run this as root" >&2; exit 1; }
+cd /var/lib/meshnet
+as_meshnet() { runuser -u meshnet -- "$@"; }
+admin() {
+    as_meshnet env MESHNET_CONTROL=/opt/meshnet/meshnet-control \
+        MESHNET_ADMIN_ADDRESS=127.0.0.1:8070 \
+        python3 -I /opt/meshnet/mesh_admin.py /var/lib/meshnet/control "$@"
+}
+admin "$@"
+case "${1:-}" in
+approve | remove | allow | allow-ping | remove-rule | relay-pairs) ;;
+*) exit 0 ;;
+esac
+pairs=$(admin relay-pairs)
+if [ "$pairs" != "$(cat relay-pairs.env 2>/dev/null || true)" ]; then
+    printf '%s\n' "$pairs" | as_meshnet sh -c 'umask 077; cat > relay-pairs.new && mv relay-pairs.new relay-pairs.env'
+    systemctl try-restart meshnet-relay
+    echo "the relay has a new list of pairs"
+fi

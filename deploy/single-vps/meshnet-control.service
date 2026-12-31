@@ -1,0 +1,33 @@
+[Unit]
+Description=MeshNet control server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=meshnet
+Group=meshnet
+UMask=0077
+StateDirectory=meshnet
+StateDirectoryMode=0700
+ExecStart=/opt/meshnet/meshnet-control run /var/lib/meshnet/control
+Restart=on-failure
+RestartSec=2s
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

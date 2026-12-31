@@ -1,0 +1,38 @@
+[Unit]
+Description=MeshNet relay and STUN server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=meshnet
+Group=meshnet
+UMask=0077
+StateDirectory=meshnet
+StateDirectoryMode=0700
+# MESHNET_PAIRS holds one "--allow A:B" for each pair of devices that share a rule.
+# `meshnet-admin` writes the file. Without it, the relay runs and forwards for nobody.
+EnvironmentFile=-/var/lib/meshnet/relay-pairs.env
+ExecStart=/opt/meshnet/meshnet-relay --tls /var/lib/meshnet/relay --listen 0.0.0.0:28080 --stun 0.0.0.0:23478 --name meshnet-relay $MESHNET_PAIRS
+# It reports traffic every two seconds while devices talk, about 100 MB a day for 40 pairs.
+StandardOutput=null
+Restart=on-failure
+RestartSec=2s
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

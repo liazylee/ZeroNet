@@ -138,6 +138,23 @@ def allow_ping(admin, ids):
         allow(admin, source, destination, "ping")
 
 
+def relay_pairs(admin):
+    """The systemd environment file that tells the relay who may talk through it."""
+    ids = {device["id"]: device["path_id"]
+           for device in admin.request("GET", "devices?state=approved")["devices"]}
+    pairs = set()
+    for rule in admin.request("GET", "rules")["rules"]:
+        destination = rule["destination"]
+        if isinstance(destination, dict):
+            destination = destination["gateway"]
+        pair = ids[rule["source"]], ids[destination]
+        if not all(re.fullmatch("[0-9a-f]{64}", path) for path in pair):
+            raise ValueError("unexpected path_id in the answer")
+        pairs.add(":".join(sorted(pair)))
+    words = " ".join(f"--allow {pair}" for pair in sorted(pairs))
+    print(f"MESHNET_PAIRS={words}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
@@ -156,6 +173,8 @@ def main():
     grant.add_argument("destination", type=int)
     grant.add_argument("service", help="one service, for example tcp/39862")
     commands.add_parser("remove-rule").add_argument("id", type=int)
+    commands.add_parser("rules")
+    commands.add_parser("relay-pairs", help="which devices the relay may connect")
     args = parser.parse_args()
     if os.name == "posix" and args.folder.exists() and args.folder.stat().st_mode & 0o022:
         raise ValueError("the control folder is writable by other users")
@@ -179,6 +198,12 @@ def main():
     elif args.command == "remove-rule":
         admin.request("DELETE", f"rules/{args.id}")
         print(f"removed rule {args.id}")
+    elif args.command == "rules":
+        for rule in admin.request("GET", "rules")["rules"]:
+            print(f"rule {rule['id']} allows {rule['service']} from {rule['source']}"
+                  f" to {rule['destination']}")
+    elif args.command == "relay-pairs":
+        relay_pairs(admin)
 
 
 if __name__ == "__main__":
