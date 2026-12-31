@@ -36,7 +36,7 @@ What each part of a computer gets:
 | Service and command | the same folder, which is added to `PATH` | `/Library/Application Support/MeshNet`, and the link `/usr/local/bin/meshnet` |
 | Runs as | service `MeshNet` | LaunchDaemon `net.meshnet.agent` |
 | Keys and spaces | `C:\ProgramData\MeshNet` | `node` and `spaces.json` in `/Library/Application Support/MeshNet` |
-| Log | `C:\ProgramData\MeshNet\agent.log`, for administrators | `/Library/Logs/MeshNet/agent.log` |
+| Log, for administrators | `C:\ProgramData\MeshNet\agent.log` | `/Library/Logs/MeshNet/agent.log` |
 | What the installer said | `%TEMP%\Setup Log*.txt` if started with `/LOG` | `/var/log/install.log`, lines with `MeshNet` |
 
 `ChineseSimplified.isl` is the translation of Inno Setup by Zhenghan Yang, unchanged from its [repository](https://github.com/jrsoftware/issrc/tree/is-6_7_3/Files/Languages/Unofficial). `wintun-license.txt` is the licence that comes with `wintun.dll`. It allows passing the file on beside a program that uses it only as intended.
