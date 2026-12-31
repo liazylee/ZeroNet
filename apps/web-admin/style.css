@@ -21,6 +21,8 @@ body {
 }
 
 header, main { max-width: 1000px; margin: auto; padding: 12px 16px; }
+/* Room to scroll whatever is last out from under the message. */
+main { padding-bottom: 160px; }
 header { display: flex; align-items: center; gap: 12px; }
 #trouble { flex: 1; color: var(--bad); }
 

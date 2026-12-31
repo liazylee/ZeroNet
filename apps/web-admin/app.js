@@ -105,7 +105,7 @@ async function askWith(key, method, target, body, waits) {
     const document = JSON.parse(new TextDecoder().decode(data));
     if (answer.ok) return document.hidden === undefined ? document : uncover(key, nonce, document);
     if (document.server_time === undefined) {
-      throw new Refused(refusal(document.error, document.message));
+      throw Object.assign(new Refused(refusal(document.error, document.message)), { word: document.error });
     }
     // Our clock is wrong, or the server has just started. Sign again with its time.
     clockDifference = document.server_time - Date.now();
@@ -592,7 +592,7 @@ function waitingCard(page, { devices, askAboutPing, keyLetsIn }) {
     for (const { id } of devices) {
       await ask("POST", page(`devices/${id}/reject`)).catch((error) => {
         // One of them has come in by the key meanwhile, so it is no longer one of these.
-        if (!(error instanceof Refused)) throw error;
+        if (error.word !== "wrong_state") throw error;
       });
     }
   };

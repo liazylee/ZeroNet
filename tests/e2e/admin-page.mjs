@@ -92,6 +92,16 @@ relay = { address = "127.0.0.1:18080", name = "r", ${tls} }
   await page.fill("details input", "8.8.8.0/24");
   await page.click("button:has-text('创建')");
   await page.waitForSelector("#message:has-text('这个网段不能用')");
+  // In a low window it lies over the button, which can be scrolled out from under it.
+  const usual = page.viewportSize();
+  await page.setViewportSize({ width: 1280, height: 650 });
+  const there = await page.evaluate(() => {
+    scrollTo(0, document.body.scrollHeight);
+    const { x, y, width, height } = document.querySelector("form button[type=submit]").getBoundingClientRect();
+    return document.elementFromPoint(x + width / 2, y + height - 2).textContent;
+  });
+  assert.equal(there, "创建");
+  await page.setViewportSize(usual);
   await page.fill("details input", "10.99.7.0/24");
   await shot("2-new-space");
   await page.click("button:has-text('创建')");

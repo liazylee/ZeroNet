@@ -235,7 +235,25 @@ tar -C / -xpf $backup
 systemctl daemon-reload
 runuser -u meshnet -- sh -c 'umask 077; cd /var/lib/meshnet/control &&
     /opt/meshnet/meshnet-control restored . > new.token && mv new.token admin.token'
+```
+
+**先看 `restored` 列出的成员，再启动。** 里面有升级后移除过的设备时，它会重新成为成员，所以先让设备连不上来：
+
+```sh
+rm /etc/nginx/sites-enabled/mesh.example.org && systemctl reload nginx
+```
+
+启动两个服务：
+
+```sh
 systemctl start meshnet-control meshnet-relay
+nginx -t && systemctl reload nginx
+```
+
+断开过站点的，现在用 `meshnet-admin remove 编号` 移除那台设备，再恢复站点：
+
+```sh
+ln -s /etc/nginx/sites-available/mesh.example.org /etc/nginx/sites-enabled/
 nginx -t && systemctl reload nginx
 ```
 
@@ -247,9 +265,7 @@ nginx -t && systemctl reload nginx
 | 空间密钥 | 旧版本没有密钥，已经发出去的全部失效。以后再升级，每个空间会得到全新的密钥 |
 | 备份时已有的设备 | 照常通信，不用改动 |
 | 升级后加入的设备 | 服务器不认识它们，要用旧版页面上的加入行重新申请。升级后建的空间也没有了 |
-| 升级后移除的设备 | **重新成为成员** |
-
-`restored` 会列出所有成员。里面有升级后移除过的设备时，先不要让设备连上来：在 `systemctl start` 之前执行 `rm /etc/nginx/sites-enabled/mesh.example.org && systemctl reload nginx`，启动后用 `meshnet-admin remove 编号` 移除它，再执行 `ln -s /etc/nginx/sites-available/mesh.example.org /etc/nginx/sites-enabled/`，最后重新加载 nginx。
+| 升级后移除的设备 | **重新成为成员**，请按上面的步骤再次移除 |
 
 **从没有管理页面的更早版本升级**时，还要在 `control.toml` 最前面补上 1.2 的 `join`、`relay_pairs` 两行，并加上 `admin_listen = "127.0.0.1:8071"`。`/etc/meshnet` 里只有旧版的中继名单，可以删除。
 
