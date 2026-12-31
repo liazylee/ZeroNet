@@ -1,4 +1,6 @@
-//! `meshnet-agent keygen <folder> | check <config> | run <config> [--socket <place>]`
+//! Commands for a device, both before and after it has a config file.
+
+mod control;
 
 use std::{
     fs, io,
@@ -24,6 +26,8 @@ use tokio::{runtime::Runtime, sync::mpsc};
 
 const USAGE: &str = "usage:
   meshnet-agent keygen <folder>    create this device's two secret keys
+  meshnet-agent join <folder> <join-line> <name>
+                                   request approval and preview the signed snapshot
   meshnet-agent check <config>     look for mistakes, change nothing
   meshnet-agent run <config>       join the virtual network until Ctrl-C
 
@@ -31,21 +35,8 @@ const USAGE: &str = "usage:
                                    the usual place";
 
 fn main() -> ExitCode {
-    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    let result = match &arguments[..] {
-        [command, folder] if command == "keygen" => keygen(Path::new(folder)),
-        [command, config] if command == "check" => check(Path::new(config)),
-        [command, config] if command == "run" => run(Path::new(config), &Location::default()),
-        [command, config, option, place] if command == "run" && option == "--socket" => {
-            Location::try_from(place.clone()).and_then(|place| run(Path::new(config), &place))
-        }
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
-    };
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
+    match execute() {
+        Ok(code) => code,
         Err(error) => {
             // `eprintln!` would wait for whoever has stopped reading.
             let errors = Lines::new(io::stderr());
@@ -54,6 +45,27 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn execute() -> Result<ExitCode, String> {
+    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
+    match &arguments[..] {
+        [command, folder] if command == "keygen" => keygen(Path::new(folder)),
+        [command, folder, line, name] if command == "join" => {
+            return control::join(Path::new(folder), line, name)
+                .map_err(|error| printable(&error.to_string()).into_owned());
+        }
+        [command, config] if command == "check" => check(Path::new(config)),
+        [command, config] if command == "run" => run(Path::new(config), &Location::default()),
+        [command, config, option, place] if command == "run" && option == "--socket" => {
+            Location::try_from(place.clone()).and_then(|place| run(Path::new(config), &place))
+        }
+        _ => {
+            eprintln!("{USAGE}");
+            return Ok(ExitCode::from(2));
+        }
+    }?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn keygen(folder: &Path) -> Result<(), String> {
@@ -100,10 +112,7 @@ fn load(file: &Path) -> Result<Loaded, String> {
         Instant::now(),
     )
     .map_err(|error| format!("{name}: {error}"))?;
-    for exposed in keygen::exposed_key_files(&config, folder) {
-        let file = exposed.display();
-        eprintln!("warning: other users can read {file}. Fix it with: chmod 600 {file}");
-    }
+    warn_exposed(keygen::exposed_key_files(&config, folder));
     let relay = config.connection().relay.as_ref();
     if relay.is_some_and(|relay| relay.tls == ClientTls::None) {
         eprintln!(
@@ -119,6 +128,13 @@ fn load(file: &Path) -> Result<Loaded, String> {
         engine,
         first_peers,
     })
+}
+
+fn warn_exposed(files: Vec<PathBuf>) {
+    for exposed in files {
+        let file = printable(&exposed.to_string_lossy()).into_owned();
+        eprintln!("warning: other users can read {file}. Fix it with: chmod 600 {file}");
+    }
 }
 
 fn check(file: &Path) -> Result<(), String> {

@@ -1081,12 +1081,20 @@ dependencies = [
 name = "meshnet-agent"
 version = "0.1.0"
 dependencies = [
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "meshnet-connectivity",
+ "meshnet-control",
+ "meshnet-control-domain",
  "meshnet-engine",
  "meshnet-gateway",
  "meshnet-ipam",
+ "meshnet-storage",
  "meshnet-telemetry",
+ "meshnet-tls",
  "route_manager",
+ "serde_json",
  "tokio",
  "tun-rs",
 ]

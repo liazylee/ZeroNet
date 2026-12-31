@@ -70,19 +70,26 @@ fn create_folder(folder: &Path) -> io::Result<()> {
 /// Key files that other users of this computer may read. Always empty on Windows,
 /// where the standard library cannot tell.
 pub fn exposed_key_files(config: &Config, base: &Path) -> Vec<PathBuf> {
+    let device = config.device();
+    exposed([
+        base.join(&device.tunnel_key_file),
+        base.join(&device.path_key_file),
+    ])
+}
+
+/// Checks the same permissions before there is a config file.
+pub fn exposed(files: [PathBuf; 2]) -> Vec<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let device = config.device();
-        [&device.tunnel_key_file, &device.path_key_file]
-            .map(|file| base.join(file))
+        files
             .into_iter()
             .filter(|file| fs::metadata(file).is_ok_and(|m| m.permissions().mode() & 0o077 != 0))
             .collect()
     }
     #[cfg(not(unix))]
     {
-        let _ = (config, base);
+        let _ = files;
         Vec::new()
     }
 }

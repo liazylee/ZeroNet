@@ -1,0 +1,246 @@
+//! A single application for membership. Nothing here starts the tunnel or stores a grant.
+
+use std::{
+    ffi::OsStr,
+    io::{self, Write},
+    path::Path,
+    process::ExitCode,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use http_body_util::{BodyExt, Full};
+use hyper::{
+    Request, Response, StatusCode,
+    body::{Body, Bytes},
+    client::conn::http1,
+    header::{AUTHORIZATION, CONTENT_TYPE, HOST},
+};
+use hyper_util::rt::TokioIo;
+use meshnet_agent::keygen::{self, PATH_KEY_FILE, TUNNEL_KEY_FILE};
+use meshnet_control_domain::{
+    ClientTls, DeviceName, DeviceState, ErrorAnswer, Fingerprint, Identity, Join, Nonce,
+    Registration, RegistrationAnswer, SignedSnapshot, Snapshot, SnapshotError,
+    request::{self, Asked},
+    snapshot::snapshot_target,
+};
+use meshnet_engine::Keys;
+use meshnet_tls::Connector;
+use tokio::{net::TcpStream, runtime, task::JoinSet, time::timeout};
+
+type Error = Box<dyn std::error::Error + Send + Sync>;
+
+const PATIENCE: Duration = Duration::from_secs(30);
+const SMALL_ANSWER: usize = 16 * 1024;
+const MAX_SNAPSHOT: usize = 4 * 1024 * 1024;
+
+pub(super) fn join(folder: &Path, line: &OsStr, name: &OsStr) -> Result<ExitCode, Error> {
+    let server: Join = line.to_str().ok_or("invalid join line")?.parse()?;
+    if server.tls == ClientTls::None {
+        return Err("join requires an https:// line from the control server".into());
+    }
+    let name: DeviceName = name.to_str().ok_or("invalid device name")?.parse()?;
+    let files = [folder.join(TUNNEL_KEY_FILE), folder.join(PATH_KEY_FILE)];
+    let [tunnel, path] = files.clone();
+    let keys = Keys::from_files(tunnel, path)?;
+    super::warn_exposed(keygen::exposed(files));
+    let wish = Registration {
+        name,
+        tunnel_key: keys.tunnel.public_key(),
+    };
+    let fingerprint = Fingerprint::of(keys.path.id(), wish.tunnel_key);
+    let client = Client {
+        server,
+        path: keys.path,
+    };
+    let runtime = runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let result = runtime.block_on(async {
+        // Includes name lookup, TLS, both bodies and any clock retries.
+        timeout(PATIENCE, client.apply(&wish)).await
+    });
+    // A name lookup may continue long after we have given up.
+    runtime.shutdown_background();
+    let (code, message) = result.map_err(|_| "the control server took too long")??;
+    writeln!(
+        io::stdout().lock(),
+        "device fingerprint: {fingerprint}\n{message}"
+    )?;
+    Ok(code)
+}
+
+struct Client {
+    server: Join,
+    path: Identity,
+}
+
+impl Client {
+    async fn apply(&self, wish: &Registration) -> Result<(ExitCode, String), Error> {
+        // Even a member registers again. A snapshot identifies only the path key.
+        // Registration also checks that the tunnel key is still the same.
+        let (_, answer) = self
+            .ask(
+                Asked {
+                    method: "POST",
+                    target: "/v1/device/register",
+                    body: &serde_json::to_vec(wish)?,
+                },
+                SMALL_ANSWER,
+            )
+            .await?;
+        let RegistrationAnswer { device, state } =
+            serde_json::from_slice(answer.body()).map_err(|_| "invalid registration answer")?;
+        match state {
+            DeviceState::Pending => {
+                return Ok((
+                    ExitCode::from(3),
+                    format!(
+                        "device {device} is pending. Compare the fingerprint with the admin and repeat join after approval."
+                    ),
+                ));
+            }
+            DeviceState::Rejected | DeviceState::Removed => {
+                return Err(format!("device {device} is {state}").into());
+            }
+            DeviceState::Approved => {}
+        }
+
+        let (nonce, answer) = self
+            .ask(
+                Asked {
+                    method: "GET",
+                    target: &snapshot_target(None),
+                    body: &[],
+                },
+                MAX_SNAPSHOT,
+            )
+            .await?;
+        let snapshot = self.verify(nonce, answer)?;
+        if snapshot.device.id != device {
+            return Err("registration and snapshot disagree about the device number".into());
+        }
+        Ok((
+            ExitCode::SUCCESS,
+            format!(
+                "device {device} is approved\nverified snapshot {} (preview only, not applied)\n\
+             {} {} in {} {}, peers: {}, rules: {}, published networks: {}, lease: {} seconds",
+                snapshot.position(),
+                snapshot.device.name,
+                snapshot.device.address,
+                snapshot.network.name,
+                snapshot.network.prefix,
+                snapshot.peers.len(),
+                snapshot.rules.len(),
+                snapshot.device.publishes.len(),
+                snapshot.lease_seconds
+            ),
+        ))
+    }
+
+    fn verify(&self, nonce: Nonce, answer: Response<Vec<u8>>) -> Result<Snapshot, Error> {
+        let (head, document) = answer.into_parts();
+        let mut signatures = head.headers.get_all("meshnet-signature").iter();
+        let (Some(signature), None) = (signatures.next(), signatures.next()) else {
+            return Err("expected exactly one snapshot signature".into());
+        };
+        let signed = SignedSnapshot {
+            signature: signature.to_str()?.parse()?,
+            document,
+        };
+        // There is no snapshot in use. The answer must still match this very request.
+        match signed.open_answer(self.server.server, self.path.id(), nonce, None) {
+            Ok(snapshot) => Ok(snapshot),
+            // A parser error can quote arbitrary parts of the document.
+            Err(SnapshotError::Malformed(_)) => Err("malformed snapshot".into()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn ask(
+        &self,
+        asked: Asked<'_>,
+        limit: usize,
+    ) -> Result<(Nonce, Response<Vec<u8>>), Error> {
+        let mut time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let mut retried = false;
+        loop {
+            let nonce = Nonce::random();
+            let header = request::sign(&self.path, self.server.server, time, nonce, asked);
+            let answer = self.send(asked, header, limit).await?;
+            let status = answer.status();
+            if status == StatusCode::OK {
+                return Ok((nonce, answer));
+            }
+            let problem = serde_json::from_slice::<ErrorAnswer>(answer.body()).ok();
+            if !retried
+                && status == StatusCode::UNAUTHORIZED
+                && let Some(error) = &problem
+                && error.error == "clock"
+                && let Some(server_time) = error.server_time
+            {
+                // Only for the next signature. Never set a clock by an unsigned answer.
+                time = server_time;
+                retried = true;
+                continue;
+            }
+            // Only a short error word can reach the terminal, never the server's message.
+            let word = problem
+                .as_ref()
+                .map(|p| p.error.as_str())
+                .filter(|word| {
+                    (1..=64).contains(&word.len())
+                        && word.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+                })
+                .unwrap_or("unexpected_response");
+            return Err(format!("{} returned HTTP {status} ({word})", asked.target).into());
+        }
+    }
+
+    async fn send(
+        &self,
+        asked: Asked<'_>,
+        header: String,
+        limit: usize,
+    ) -> Result<Response<Vec<u8>>, Error> {
+        let tcp = TcpStream::connect(&self.server.address).await?;
+        tcp.set_nodelay(true)?;
+        let stream = Connector::new(&self.server.tls)
+            .connect(self.server.host(), tcp)
+            .await?;
+        let (mut sender, connection) = http1::Builder::new()
+            .max_buf_size(SMALL_ANSWER)
+            .handshake(TokioIo::new(stream))
+            .await?;
+        // Dropping the set also closes a stalled connection on cancellation.
+        let mut driver = JoinSet::new();
+        driver.spawn(connection);
+        let request = Request::builder()
+            .method(asked.method)
+            .uri(asked.target)
+            .header(HOST, &self.server.address)
+            .header(AUTHORIZATION, header)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Full::new(Bytes::copy_from_slice(asked.body)))?;
+        let (head, mut body) = sender.send_request(request).await?.into_parts();
+        let limit = if head.status == StatusCode::OK {
+            limit
+        } else {
+            SMALL_ANSWER
+        };
+        if body.size_hint().lower() > limit as u64 {
+            return Err("control server answer too large".into());
+        }
+        let mut bytes = Vec::new();
+        while let Some(frame) = body.frame().await {
+            let data = frame?.into_data().map_err(|_| "unexpected HTTP trailers")?;
+            if data.len() > limit - bytes.len() {
+                return Err("control server answer too large".into());
+            }
+            bytes.extend_from_slice(&data);
+        }
+        Ok(Response::from_parts(head, bytes))
+    }
+}
