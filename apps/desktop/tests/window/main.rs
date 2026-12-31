@@ -16,6 +16,10 @@ mod page;
 #[cfg(any(windows, target_os = "macos"))]
 mod states;
 
+/// Says to a process which part of the test it is.
+#[cfg(any(windows, target_os = "macos"))]
+const GROUP: &str = "MESHNET_TEST_GROUP";
+
 #[cfg(any(windows, target_os = "macos"))]
 fn main() {
     use std::{panic, thread};
@@ -33,6 +37,19 @@ fn main() {
     if std::env::args().any(|word| word == "--ignored" || word == "--list") {
         return;
     }
+    // Most of the time a window waits for the next second. So several do it side by side, each
+    // in a process of its own, because a process has only one first thread.
+    let Ok(group) = std::env::var(GROUP) else {
+        let program = std::env::current_exe().unwrap();
+        let start = |group: usize| {
+            let mut command = std::process::Command::new(&program);
+            command.env(GROUP, group.to_string()).spawn().unwrap()
+        };
+        let windows: Vec<_> = (0..states::GROUPS.len()).map(start).collect();
+        let good = |mut window: std::process::Child| window.wait().unwrap().success();
+        let failed = windows.into_iter().map(good).filter(|good| !good).count();
+        std::process::exit(i32::from(failed > 0));
+    };
     #[cfg_attr(windows, allow(unused_mut))]
     let mut event_loop = EventLoopBuilder::<Wish>::with_user_event().build();
     #[cfg(target_os = "macos")]
@@ -58,7 +75,7 @@ fn main() {
         commands: fake::place(),
         start: fake::start,
     };
-    let data = concat!(env!("CARGO_TARGET_TMPDIR"), "/window").into();
+    let data = format!("{}/window-{group}", env!("CARGO_TARGET_TMPDIR")).into();
     let window = Window::open(&event_loop, window, service, data).unwrap();
     #[cfg(windows)]
     if std::env::var_os("MESHNET_DARK").is_some() {
@@ -76,7 +93,9 @@ fn main() {
         std::fs::create_dir_all(folder).unwrap();
     }
     thread::spawn(move || {
-        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| states::all(&page)));
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            states::check(&page, group.parse().unwrap())
+        }));
         page.wish(Wish::Quit(i32::from(result.is_err())));
     });
 

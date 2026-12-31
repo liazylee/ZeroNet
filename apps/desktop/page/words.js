@@ -4,6 +4,7 @@ const WORDS = {
   copy: ["Copy", "复制"],
   copied: ["Copied", "已复制"],
   cancel: ["Cancel", "取消"],
+  details: ["In detail: {0}", "详细信息：{0}"],
   service_says: ["The service says: {0}", "服务给出的说明：{0}"],
   footer: [
     "You can close this window. MeshNet goes on in the background.",
@@ -11,6 +12,14 @@ const WORDS = {
   ],
 
   version: ["Version {0}", "版本 {0}"],
+
+  asking: ["Asking the service…", "正在询问后台服务…"],
+  asking_help: ["In a moment this window knows how things are.", "稍后会显示当前状态。"],
+  broken: ["This window has a problem", "本窗口出现问题"],
+  broken_help: [
+    "It cannot show how this computer is connected. The service in the background is not affected. The window goes on trying. If it stays like this, close it, open it again, and tell whoever gave you MeshNet.",
+    "无法显示这台电脑的连接状态。后台服务不受影响，本窗口会继续尝试。如果一直这样，请关闭后重新打开，并把下面的信息告诉提供 MeshNet 的人。",
+  ],
 
   starting: ["Starting MeshNet…", "正在启动 MeshNet…"],
   starting_help: [
@@ -33,8 +42,8 @@ const WORDS = {
   ],
   not_running: ["The service does not run", "后台服务没有运行"],
   not_running_help: [
-    "This computer is not connected. Press “Start”. If that does not help, restart the computer, and after that install MeshNet again.",
-    "这台电脑现在没有连接。请点“启动”。如果没有用，请重启电脑；仍然不行就重新安装 MeshNet。",
+    "This computer is not connected. During an update the service comes back by itself. Otherwise press “Start”. If that does not help, restart the computer, and after that install MeshNet again.",
+    "这台电脑现在没有连接。如果正在升级，服务会自己恢复，否则请点“启动”。如果没有用，请重启电脑；仍然不行就重新安装 MeshNet。",
   ],
   start_failed: ["The system says: {0}", "系统给出的说明：{0}"],
   start_cancelled: ["Nobody gave the permission.", "没有得到许可。"],
@@ -70,6 +79,20 @@ const WORDS = {
   device_name: ["Name of this computer", "这台电脑的名称"],
   device_name_help: ["Lowercase letters, digits and hyphens", "小写字母、数字和连字符"],
   join: ["Join", "加入"],
+  join_another_help: [
+    "As soon as it lets this computer in, it takes the place of {0}.",
+    "新空间放行后，会取代正在使用的 {0}。",
+  ],
+  empty_key: ["Paste the key of the space first.", "请先粘贴空间密钥。"],
+  no_key: [
+    "There is no complete key in this. A key looks like mesh.example.org/AQ… and is about 90 letters long.",
+    "这里面没有完整的密钥。密钥形如 mesh.example.org/AQ…，大约 90 个字符。",
+  ],
+  several_keys: [
+    "There is more than one key in this. Paste only the one for the space that you want to join.",
+    "这里面有多个密钥。请只粘贴要加入的那个空间的密钥。",
+  ],
+  empty_name: ["Give this computer a name.", "请填写这台电脑的名称。"],
   trust: [
     "Whoever runs a space decides what its devices may reach on this computer.",
     "空间的管理员决定其中的设备可以访问这台电脑上的什么。",
@@ -101,6 +124,12 @@ const WORDS = {
     "恢复之前，不会收发任何数据。电脑重启后会自动重新连接。",
   ],
   pause: ["Pause", "暂停"],
+  pause_ask: ["Pause MeshNet?", "暂停 MeshNet？"],
+  pause_text: [
+    "This computer disconnects at once. If you are working on it from elsewhere through MeshNet, you are cut off, and only somebody who sits at it can resume.",
+    "这台电脑会立即断开。如果您正通过 MeshNet 远程操作它，连接会中断，只有坐在这台电脑前的人才能恢复。",
+  ],
+  pause_more: ["After a restart it connects again by itself.", "电脑重启后会自动重新连接。"],
   resume: ["Resume", "恢复连接"],
   cut_off: ["Lost contact with the server", "与服务器失去联系"],
   cut_off_help: [
@@ -121,6 +150,10 @@ const WORDS = {
     "Often it is another VPN, or a network with the same addresses. MeshNet tries again by itself.",
     "常见原因是开着其他 VPN，或者所在网络用了相同的地址。MeshNet 会自动重试。",
   ],
+  failed_files_help: [
+    "MeshNet cannot use its own files on this computer. It tries again by itself. If it stays like this, remove MeshNet together with its keys and spaces, install it again, and join with the key of the space.",
+    "MeshNet 无法使用保存在这台电脑上的文件，会自动重试。如果一直这样，请卸载 MeshNet 并同时删除密钥和空间，重新安装后再用空间密钥加入。",
+  ],
   problem: ["There is a problem", "出现问题"],
   problem_help: [
     "This window does not know what the service reports. Maybe MeshNet should be installed again.",
@@ -130,6 +163,7 @@ const WORDS = {
   this_computer: ["This computer", "这台电脑"],
   address: ["Address", "虚拟地址"],
   space: ["Space", "空间"],
+  your_space: ["the space", "空间"],
   look_only: [
     "This login may only look. Changes are for whoever sits at this computer.",
     "当前用户只能查看。只有直接使用这台电脑的用户才能更改。",
@@ -190,6 +224,10 @@ const WORDS = {
     "{0} stays in use until the new space has let this computer in.",
     "新空间批准这台电脑之前，会继续使用 {0}。",
   ],
+  joining_replaces: [
+    "It takes the place of {0} as soon as it lets this computer in.",
+    "新空间放行后，会取代 {0}。",
+  ],
   spaces: ["Spaces", "空间"],
   spaces_help: [
     "This computer uses one at a time, and remembers the others.",
@@ -198,6 +236,12 @@ const WORDS = {
   in_use: ["in use", "使用中"],
   comes_next: ["comes next", "等待切换"],
   use: ["Switch to it", "切换"],
+  use_ask: ["Switch to {0}?", "切换到 {0}？"],
+  use_text: [
+    "As soon as {0} lets this computer in, it leaves {1}, and the devices there cannot be reached any more. If you are working on this computer from elsewhere through {1}, you are cut off then.",
+    "{0} 放行后，这台电脑会离开 {1}，不能再访问其中的设备。如果您正通过 {1} 远程操作这台电脑，连接会在那时中断。",
+  ],
+  use_more: ["You can switch back in the same way.", "以后可以用同样的方法切换回来。"],
   remove: ["Remove", "移除"],
   remove_ask: ["Remove {0}?", "移除 {0}？"],
   remove_in_use: [
@@ -214,8 +258,8 @@ const WORDS = {
   ],
 
   not_done: [
-    "The service did not answer, so it is not clear whether this was done. See below.",
-    "后台服务没有响应，不确定刚才的操作是否完成。请看下面的状态。",
+    "The service did not answer, so it is not clear whether this was done. This window shows it as soon as the service answers again.",
+    "后台服务没有响应，不确定刚才的操作是否完成。服务恢复后，本窗口会显示结果。",
   ],
   refused_not_allowed: ["This login may only look.", "当前用户只能查看，不能更改。"],
   refused_bad_key: [

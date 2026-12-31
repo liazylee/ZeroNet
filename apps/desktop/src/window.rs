@@ -11,6 +11,13 @@ const PROTOCOL: &str = "meshnet";
 const PAGE: &str = "meshnet://localhost/";
 /// What becomes of it on Windows, where WebView2 knows only `http`.
 const PAGE_ON_WINDOWS: &str = "http://meshnet.localhost/";
+/// The first is what `wry` always says. The second finds no address for any name but ours.
+/// Otherwise the web view itself, not the page, talks to servers of Microsoft, Google and
+/// Cloudflare when it starts. Microsoft does not promise that this stays possible. If it ends,
+/// those connections are back, and nothing else changes.
+#[cfg(windows)]
+const ARGUMENTS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+                         --host-resolver-rules=\"MAP * ~NOTFOUND , EXCLUDE meshnet.localhost\"";
 
 /// The window with its page. The page asks for everything itself: see [`page::answer`].
 pub struct Window {
@@ -62,6 +69,7 @@ impl Window {
             builder
                 // Such as F5 and Ctrl-P. Copying and pasting still work.
                 .with_browser_accelerator_keys(false)
+                .with_additional_browser_args(ARGUMENTS)
                 .with_scroll_bar_style(ScrollBarStyle::FluentOverlay)
         };
         let webview = builder.build(&window)?;

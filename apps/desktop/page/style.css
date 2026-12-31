@@ -72,9 +72,8 @@ h1::before {
 .warn { --tone: var(--warn); }
 .bad { --tone: var(--bad); }
 .off { --tone: var(--faint); }
-.busy h1::before { animation: breathe 1.6s ease-in-out infinite alternate; }
-@keyframes breathe { to { opacity: .25; } }
-@media (prefers-reduced-motion: reduce) { .busy h1::before { animation: none; } }
+/* It does not move: that would cost a seventh of a processor core for as long as it waits. */
+h1:focus, h2:focus { outline: none; }
 
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 14px 16px; margin: 12px 0; }
 .alert { border: 1px solid var(--bad); border-radius: 8px; padding: 8px 12px; margin: 12px 0; background: var(--card); }
@@ -101,10 +100,10 @@ dd { margin: 0; }
 dd button { margin-left: 6px; }
 
 ul { list-style: none; margin: 0; padding: 0; }
-li { display: flex; align-items: center; gap: 10px; border-top: 1px solid var(--line); padding: 9px 0; }
+li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; border-top: 1px solid var(--line); padding: 9px 0; }
 li:first-child { border-top: 0; }
 li:last-child { padding-bottom: 0; }
-li > div { flex: 1; min-width: 0; }
+li > div { flex: 1 1 130px; min-width: 0; }
 li small { display: block; }
 .part { display: inline-block; }
 #adding { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
@@ -117,9 +116,7 @@ textarea { resize: none; font-family: ui-monospace, Consolas, Menlo, monospace; 
 button { cursor: pointer; background: var(--main); color: var(--on-main); border-color: var(--main); white-space: nowrap; }
 button.quiet { background: transparent; color: var(--main); border-color: var(--line); font-size: 13px; padding: 3px 10px; }
 button.danger { background: var(--bad); color: var(--card); border-color: var(--bad); }
-button:disabled { opacity: .5; cursor: default; }
-/* What the button is for changed a moment ago: this click was meant for the one before. */
-.settling button { pointer-events: none; }
+button:disabled, .settling button { opacity: .5; cursor: default; }
 :focus-visible { outline: 2px solid var(--main); outline-offset: 2px; }
 .buttons { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 

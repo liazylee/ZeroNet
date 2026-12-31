@@ -9,10 +9,11 @@ use wry::http::{Method, Request, Response, StatusCode, header};
 
 use crate::{CannotStart, Service};
 
-const FILES: [(&str, &str, &str); 5] = [
+const FILES: [(&str, &str, &str); 6] = [
     ("/", "text/html", include_str!("../page/index.html")),
     ("/style.css", "text/css", include_str!("../page/style.css")),
     ("/app.js", "text/javascript", include_str!("../page/app.js")),
+    ("/key.js", "text/javascript", include_str!("../page/key.js")),
     (
         "/words.js",
         "text/javascript",
