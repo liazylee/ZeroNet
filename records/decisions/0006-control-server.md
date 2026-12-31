@@ -39,6 +39,8 @@ After the review: news are held back for half a second, or hundreds of quick cha
 
 After the second review, on Linux: the last changes of a killed server lie beside its database, and SQLite adds them to whatever is there next. `init` deletes them. `restored` must not, because a backup may need them. It refuses what does not fit together, and names the state for the admin to judge. SQLite's own check is not enough for that: just after its log has begun anew, it finds nothing wrong with a mixture. But each change adds one numbered entry to our audit log, so a gap, a missing end, or another number of members than the log says gives it away. A mixture that changes only rules or names can still pass, which is why the admin is told the last change.
 
+TLS came later: [0010](0010-control-server-tls.md).
+
 ## What this does not solve
 The server is trusted completely: whoever controls it can invent a member. The lease is a compromise: short means a server failure soon stops the network, long means a removed device keeps reaching others that have lost the server.
 

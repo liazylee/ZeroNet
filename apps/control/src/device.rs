@@ -152,7 +152,7 @@ async fn snapshot(
             // Not "wake me at the next change": one could have come since we looked. This
             // compares first, so it returns at once if we are already behind.
             let news = version.wait_for(|version| *version != held.version);
-            if !matches!(timeout(server.longest_wait, news).await, Ok(Ok(_))) {
+            if !matches!(timeout(server.limits.question, news).await, Ok(Ok(_))) {
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
         }

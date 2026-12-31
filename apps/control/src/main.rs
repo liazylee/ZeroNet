@@ -2,6 +2,7 @@
 
 use std::{
     io::{self, Write},
+    net::SocketAddr,
     path::Path,
     process::ExitCode,
     time::SystemTime,
@@ -9,18 +10,21 @@ use std::{
 
 use meshnet_control::{
     admin::AdminToken,
-    folder::{Folder, join_text},
-    server::{COMPLAINTS, LONGEST_WAIT, Server},
+    connections::Limits,
+    folder::{Folder, is_private, join},
+    server::{COMPLAINTS, Server},
 };
-use meshnet_control_domain::{DeviceName, DeviceState, Prefix};
+use meshnet_control_domain::{ClientTls, DeviceName, DeviceState, Join, PeerId, Prefix};
 use meshnet_telemetry::Lines;
+use meshnet_tls::{Acceptor, Certificate, LOOK_EVERY};
 use tokio::net::TcpListener;
 
 const USAGE: &str = "usage:
   meshnet-control init <folder> <network name> <addresses>
                                    create a network, for example: init ~/control home 10.77.0.0/24
   meshnet-control run <folder> [--listen-without-encryption]
-                                   serve it until Ctrl-C
+                                   serve it until Ctrl-C. Uses TLS, unless you say otherwise:
+                                   for a proxy on this computer, or for experiments
   meshnet-control new-admin-token <folder>
                                    the old token stops working at once
   meshnet-control restored <folder>
@@ -123,14 +127,11 @@ async fn serve(path: &Path, without_encryption: bool, log: &Lines) -> Result<(),
         .overview(SystemTime::now())
         .map_err(|error| error.to_string())?;
     let file = folder.read_settings(overview.prefix)?;
-    if !file.is_private() && !without_encryption {
-        return Err(format!(
-            "{} can be reached from other computers, and this server has no encryption yet.\n\
-             Anyone on the way could read the admin token and take over the network. Listen on\n\
-             127.0.0.1, or add {NO_ENCRYPTION} if you know that nobody can listen.",
-            file.listen
-        ));
-    }
+    let certificate = if without_encryption {
+        None
+    } else {
+        Some(folder.certificate().map_err(|error| error.to_string())?)
+    };
     if store
         .apply_settings(&file.settings, SystemTime::now())
         .map_err(|error| error.to_string())?
@@ -145,22 +146,76 @@ async fn serve(path: &Path, without_encryption: bool, log: &Lines) -> Result<(),
     let address = listener.local_addr().map_err(|error| error.to_string())?;
     let key = store.server_key().map_err(|error| error.to_string())?;
     let version = store.version().map_err(|error| error.to_string())?;
-    let server = Server::new(store, LONGEST_WAIT).map_err(|error| error.to_string())?;
+    let server = Server::new(store, Limits::default()).map_err(|error| error.to_string())?;
+    let scheme = if certificate.is_some() {
+        "https"
+    } else {
+        "http"
+    };
     log.say(format!(
-        "ready: network {} with {}, version {version}, on http://{address}",
+        "ready: network {} with {}, version {version}, on {scheme}://{address}",
         overview.name, overview.prefix
     ));
-    log.say(format!("devices join with {}", join_text(address, &key)));
-    if !file.is_private() {
-        log.say("warning: no encryption. Anyone on the way can read the admin token");
+    for line in announcement(address, key.id(), certificate.as_ref()) {
+        log.say(line);
     }
+    let acceptor = match certificate {
+        None => Acceptor::plain(),
+        Some(certificate) => {
+            let acceptor = Acceptor::tls(&certificate);
+            let log = log.clone();
+            tokio::spawn(async move { certificate.watch(LOOK_EVERY, |line| log.say(line)).await });
+            acceptor
+        }
+    };
     tokio::select! {
-        result = server.serve(listener) => result.map_err(|error| error.to_string()),
+        never = server.serve(listener, acceptor) => never,
         // No need to wait for open requests: whatever was confirmed is on the disk.
         () = stop => {
             log.say("stopped");
             Ok(())
         }
+    }
+}
+
+/// How devices get here, and what the admin must know about that.
+fn announcement(
+    address: SocketAddr,
+    server: PeerId,
+    certificate: Option<&Certificate>,
+) -> Vec<String> {
+    let line = |tls| format!("devices join with {}", join(address, server, tls));
+    let with_public_name = Join {
+        address: format!("<name in the certificate>:{}", address.port()),
+        server,
+        tls: ClientTls::PublicCa,
+    };
+    match certificate {
+        Some(certificate) => {
+            let mut lines = vec![line(ClientTls::Pinned(vec![certificate.fingerprint()]))];
+            if certificate.has_issuer() {
+                lines.push(format!(
+                    "This certificate comes with its issuer's. If that is a public authority, the\n\
+                     fingerprint changes with every renewal. Then devices should join with\n  \
+                     {with_public_name}"
+                ));
+            }
+            lines
+        }
+        None if is_private(address) => vec![
+            line(ClientTls::None),
+            format!(
+                "That is only for this computer. Behind a proxy that has a certificate from a public\n\
+                 authority, devices join with the proxy's port, and never with http:\n  \
+                 {with_public_name}"
+            ),
+        ],
+        None => vec![
+            line(ClientTls::None),
+            "warning: no encryption. Anyone on the way can read the admin token, and take\n\
+             over the network"
+                .into(),
+        ],
     }
 }
 
@@ -228,4 +283,62 @@ fn stop_signal() -> io::Result<impl Future<Output = ()>> {
             _ = terminate.recv() => {}
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use meshnet_control_domain::Identity;
+    use meshnet_tls::CERTIFICATE_FILE;
+
+    use super::*;
+
+    /// Whatever the server prints for devices is a line that they can use, or one with a gap
+    /// that a person must fill. It never leads to less protection than there is.
+    #[test]
+    fn what_it_says_fits_to_how_it_can_be_reached() {
+        let path = std::env::temp_dir().join(format!("ct10-announce-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        let certificate = Certificate::make(&path).unwrap();
+        let key = Identity::generate().id();
+        let say = |address: &str, certificate| {
+            let lines = announcement(address.parse().unwrap(), key, certificate);
+            let join = lines[0].strip_prefix("devices join with ").unwrap();
+            (
+                join.parse::<Join>().map(|join| join.tls),
+                lines[1..].join("\n"),
+            )
+        };
+        let (here, everywhere) = ("127.0.0.1:8070", "0.0.0.0:8070");
+        let pinned = Ok(ClientTls::Pinned(vec![certificate.fingerprint()]));
+
+        assert_eq!(
+            say(here, Some(&certificate)),
+            (pinned.clone(), String::new())
+        );
+        // Nobody can connect to 0.0.0.0, so the line has a gap, and no device takes it as it is.
+        assert!(say(everywhere, Some(&certificate)).0.is_err());
+        let line = &announcement(everywhere.parse().unwrap(), key, Some(&certificate))[0];
+        assert!(
+            line.contains("https://<address of this computer>:8070#"),
+            "{line}"
+        );
+
+        let (tls, more) = say(here, None);
+        assert_eq!(tls, Ok(ClientTls::None));
+        assert!(more.contains("https://<name in the certificate>") && more.contains(",public-ca"));
+        let (tls, more) = say("192.0.2.1:8070", None);
+        assert_eq!(tls, Ok(ClientTls::None));
+        assert!(more.contains("can read the admin token"), "{more}");
+
+        // An authority's certificate comes with others behind it.
+        let file = path.join(CERTIFICATE_FILE);
+        let text = fs::read_to_string(&file).unwrap();
+        fs::write(&file, text.repeat(2)).unwrap();
+        let (tls, more) = say(here, Some(&Certificate::load(&path).unwrap()));
+        assert_eq!(tls, pinned);
+        assert!(more.contains(",public-ca"), "{more}");
+        fs::remove_dir_all(&path).unwrap();
+    }
 }

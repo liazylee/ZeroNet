@@ -15,7 +15,7 @@ MeshNet aims to let remote computers reach each other as if they shared one priv
 | [Addresses and access rules](docs/features/03-addresses-and-access.md) | Virtual address assignment, route conflict detection, default-deny firewall | Library |
 | [Engine](docs/features/04-engine.md) | Joins identity, access rules and tunnel, so no packet skips a check | Library, tested in memory |
 | [Agent](docs/features/05-agent.md) | The program that runs on each device: virtual network card, engine and path finder together | Works in the Linux lab; on Windows only its in-memory tests have run |
-| [Control server](docs/features/06-control-server.md) | One place that knows who is in the network: approval, addresses, rules, signed snapshots, audit log | Works on Windows and Linux; the agent does not use it yet, and it has no TLS |
+| [Control server](docs/features/06-control-server.md) | One place that knows who is in the network: approval, addresses, rules, signed snapshots, audit log | Works on Linux; an earlier version without TLS also on Windows. The agent does not use it yet |
 | [TLS for the relay](docs/features/08-relay-tls.md) | Protects the connection to the relay; devices recognise their relay by its certificate's fingerprint | Works in tests on Windows and Linux, and in the Linux lab |
 | [Subnet gateway](docs/features/07-subnet-gateway.md) | Reaches one service on a machine that cannot run MeshNet, through a Linux computer beside it | Works in the Linux lab; on Windows only in-memory tests have run |
 | [Status and diagnosis](docs/features/09-status-and-diagnose.md) | `meshnet status`, `peers` and `diagnose` ask the running agent; it warns when another network uses the same addresses | Works in the Linux lab; on Windows tried only with test pipes |
@@ -73,7 +73,7 @@ These examples run in memory and change nothing on your system. The live demos, 
 | Path | Contents |
 |---|---|
 | `crates/tunnel` | Encrypted tunnel |
-| `crates/tls` | TLS for our own servers: certificates and their fingerprints |
+| `crates/tls` | TLS for our own servers, relay and control server: certificates and their fingerprints |
 | `crates/connectivity` | STUN, path probing, relay client |
 | `crates/ipam` | Address pool and route conflict detection |
 | `crates/policy` | Access rules and stateful firewall |

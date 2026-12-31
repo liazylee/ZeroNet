@@ -10,11 +10,12 @@ use http_body_util::{BodyExt, Full};
 use hyper::{Request, body::Bytes, client::conn::http1, header::AUTHORIZATION};
 use hyper_util::rt::TokioIo;
 use meshnet_control_domain::{
-    ErrorAnswer, Identity, Nonce, PeerId, Position, PublicKey, Registration, RegistrationAnswer,
+    ErrorAnswer, Identity, Join, Nonce, Position, PublicKey, Registration, RegistrationAnswer,
     SignedSnapshot, Snapshot,
     request::{self, Asked},
     snapshot::snapshot_target,
 };
+use meshnet_tls::{Connector, Stream};
 use tokio::{net::TcpStream, task::JoinHandle};
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -42,15 +43,25 @@ impl Drop for Connection {
     }
 }
 
+/// Returns only once the server is known to be the right one.
+pub async fn connect(server: &Join) -> Result<Stream, Error> {
+    let tcp = TcpStream::connect(&server.address).await?;
+    // Otherwise the system holds the request back until the server has confirmed the end of
+    // the TLS handshake, and that takes 40 ms.
+    tcp.set_nodelay(true)?;
+    let connector = Connector::new(&server.tls);
+    Ok(connector.connect(server.host(), tcp).await?)
+}
+
 /// One request on a connection of its own.
 pub async fn send(
-    address: &str,
+    server: &Join,
     method: &str,
     target: &str,
     authorization: &str,
     body: &str,
 ) -> Result<Answer, Error> {
-    let stream = TcpStream::connect(address).await?;
+    let stream = connect(server).await?;
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
     let _connection = Connection(tokio::spawn(async {
         let _ = connection.await;
@@ -58,7 +69,7 @@ pub async fn send(
     let request = Request::builder()
         .method(method)
         .uri(target)
-        .header("host", address)
+        .header("host", &server.address)
         .header(AUTHORIZATION, authorization)
         .body(Full::new(Bytes::from(body.to_owned())))?;
     let answer = sender.send_request(request).await?;
@@ -87,10 +98,8 @@ pub fn now() -> u64 {
 /// The device's side of the contract.
 #[derive(Clone)]
 pub struct Device {
-    /// `host:port` of the server.
-    pub address: String,
-    /// The key of the server. Known before the first contact, from the admin.
-    pub server: PeerId,
+    /// Known before the first contact, from the admin.
+    pub server: Join,
     pub path: Identity,
     pub tunnel_key: PublicKey,
     /// What the server's clock shows more than ours. We use it for signing and never set
@@ -116,7 +125,7 @@ impl Device {
             target,
             body: body.as_bytes(),
         };
-        let header = request::sign(&self.path, self.server, time, nonce, asked);
+        let header = request::sign(&self.path, self.server.server, time, nonce, asked);
         (nonce, header)
     }
 
@@ -129,7 +138,7 @@ impl Device {
     ) -> Result<(Nonce, Answer), Error> {
         for _ in 0..3 {
             let (nonce, header) = self.authorization(method, target, body);
-            let answer = send(&self.address, method, target, &header, body).await?;
+            let answer = send(&self.server, method, target, &header, body).await?;
             match answer.error().and_then(|error| error.server_time) {
                 Some(server_time) => self.clock_difference = server_time as i64 - now() as i64,
                 None => return Ok((nonce, answer)),
@@ -160,7 +169,8 @@ impl Device {
                     signature: answer.signature.ok_or("no signature")?.parse()?,
                     document: answer.body.to_vec(),
                 };
-                let snapshot = signed.open_answer(self.server, self.path.id(), request, held)?;
+                let snapshot =
+                    signed.open_answer(self.server.server, self.path.id(), request, held)?;
                 Ok(News::Snapshot(Box::new(snapshot), signed))
             }
             (204, _) => Ok(News::Nothing),

@@ -2,6 +2,7 @@
 //!
 //! - `control.db`: the network, the server's own secret key, the audit log.
 //! - `control.toml`: settings, for a person to edit.
+//! - `tls.key` and `tls.crt`: how devices recognise the server before they say anything.
 //! - `control.lock`: held by whoever needs the folder alone, such as the running server.
 
 use std::{
@@ -13,9 +14,12 @@ use std::{
     time::SystemTime,
 };
 
-use meshnet_control_domain::{DeviceName, Identity, Prefix, snapshot::Relay};
+use meshnet_control_domain::{
+    ClientTls, DeviceName, Identity, Join, PeerId, Prefix, snapshot::Relay,
+};
 use meshnet_engine::{Config, ConfigError, Connection};
 use meshnet_storage::{self as storage, LEASES, NewNetwork, Settings, Store};
+use meshnet_tls::{Certificate, CertificateError};
 use serde::Deserialize;
 use toml::{Table, Value};
 
@@ -23,8 +27,8 @@ use crate::admin::AdminToken;
 
 const FIRST_SETTINGS: &str = r#"# Settings of the control server. A change counts from the next start.
 
-# Where to listen. The server has no encryption of its own yet, so any address that other
-# computers can reach is refused, unless you add --listen-without-encryption.
+# Where to listen. This one can be reached from this computer only. For devices elsewhere,
+# write "0.0.0.0:8070", or the address of one network card.
 listen = "127.0.0.1:8070"
 
 # How long a device may go on without hearing from this server. Also: how long a removed
@@ -204,6 +208,11 @@ impl Folder {
         }
     }
 
+    /// Made at the first start. The caller holds the lock, or two would be made.
+    pub fn certificate(&self) -> Result<Certificate, CertificateError> {
+        Certificate::load_or_make(&self.0)
+    }
+
     pub fn read_settings(&self, network: Prefix) -> Result<ControlFile, String> {
         let path = self.settings_file();
         let text = fs::read_to_string(&path)
@@ -257,11 +266,11 @@ impl ControlFile {
             },
         })
     }
+}
 
-    /// Whether only programs on this computer can connect.
-    pub fn is_private(&self) -> bool {
-        self.listen.ip().to_canonical().is_loopback()
-    }
+/// Whether only programs on this computer can connect to it.
+pub fn is_private(address: SocketAddr) -> bool {
+    address.ip().to_canonical().is_loopback()
 }
 
 /// Lets the agent's own config reader look at the settings that are meant for devices.
@@ -289,13 +298,18 @@ fn read_as_an_agent(
     }
 }
 
-/// What a device needs to join: where the server is, and how to recognise it.
-pub fn join_text(listen: SocketAddr, server: &Identity) -> String {
-    let id = server.id();
-    if listen.ip().is_unspecified() {
-        format!("http://<address of this computer>:{}#{id}", listen.port())
+/// The line for devices. If we listen on every address, we do not know which one of them
+/// others can reach, and a person has to fill it in.
+pub fn join(listen: SocketAddr, server: PeerId, tls: ClientTls) -> Join {
+    let address = if listen.ip().is_unspecified() {
+        format!("<address of this computer>:{}", listen.port())
     } else {
-        format!("http://{listen}#{id}")
+        listen.to_string()
+    };
+    Join {
+        address,
+        server,
+        tls,
     }
 }
 
@@ -312,7 +326,7 @@ mod tests {
         let file = parse(FIRST_SETTINGS).unwrap();
         assert_eq!(file.listen, "127.0.0.1:8070".parse().unwrap());
         assert_eq!(file.settings, Settings::default());
-        assert!(file.is_private());
+        assert!(is_private(file.listen));
 
         // The examples in the comments work too.
         let text = FIRST_SETTINGS
@@ -416,7 +430,11 @@ mod tests {
             ("192.168.1.5:1", false),
         ] {
             let text = format!("listen = \"{listen}\"\nlease_minutes = 5\n");
-            assert_eq!(parse(&text).unwrap().is_private(), expected, "{listen}");
+            assert_eq!(
+                is_private(parse(&text).unwrap().listen),
+                expected,
+                "{listen}"
+            );
         }
     }
 }

@@ -14,9 +14,12 @@ import ipaddress
 import json
 import os
 import random
+import resource
 import secrets
 import signal
+import socket
 import sqlite3
+import ssl
 import struct
 import subprocess
 import sys
@@ -29,6 +32,10 @@ from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 PROGRAM, FOLDER = sys.argv[1:]
 broken = []
+# Python checks that the server has the key of its certificate. Which one it is, we check.
+TLS = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+TLS.check_hostname = False
+TLS.verify_mode = ssl.CERT_NONE
 
 
 def check(holds, what):
@@ -41,9 +48,12 @@ def public_bytes(key):
     return key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
 
 
-def ask(port, method, target, authorization, body=None):
-    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=40)
+def ask(server, method, target, authorization, body=None):
+    connection = http.client.HTTPSConnection("127.0.0.1", server.port, timeout=40, context=TLS)
     try:
+        connection.connect()
+        certificate = connection.sock.getpeercert(binary_form=True)
+        assert hashlib.sha256(certificate).hexdigest() == server.fingerprint
         connection.request(method, target, body=body, headers={"authorization": authorization})
         answer = connection.getresponse()
         return answer.status, answer.getheader("meshnet-signature"), answer.read()
@@ -63,12 +73,16 @@ class Server:
         self.start()
 
     def start(self):
+        # What a service or a terminal often gets.
+        few_files = lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (1024, 1024))
         self.process = subprocess.Popen(
-            [PROGRAM, "run", self.folder], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
+            [PROGRAM, "run", self.folder],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, preexec_fn=few_files,
         )
         for line in self.process.stdout:
             if "#" in line:
-                self.key = bytes.fromhex(line.split("#")[1].strip())
+                key, fingerprint = line.split("#")[1].strip().split(",")
+                self.key, self.fingerprint = bytes.fromhex(key), fingerprint.removeprefix("sha256:")
                 return
         raise RuntimeError("the server did not start")
 
@@ -78,7 +92,7 @@ class Server:
 
     def admin(self, method, page, body=None):
         body = None if body is None else json.dumps(body)
-        status, _, answer = ask(self.port, method, f"/v1/admin/{page}", f"Bearer {self.token}", body)
+        status, _, answer = ask(self, method, f"/v1/admin/{page}", f"Bearer {self.token}", body)
         return status, json.loads(answer) if answer else None
 
     def database(self):
@@ -101,7 +115,7 @@ class Device:
             message += struct.pack(">Q", len(method)) + method.encode() + target.encode()
             signature = base64.b64encode(self.path_key.sign(message)).decode()
             header = f"MeshNet {self.path_id.hex()}.{now}.{nonce.hex()}.{signature}"
-            status, signed, answer = ask(self.server.port, method, target, header, body or None)
+            status, signed, answer = ask(self.server, method, target, header, body or None)
             if status != 401 or json.loads(answer)["error"] != "clock":
                 break
             self.difference = json.loads(answer)["server_time"] - int(time.time() * 1000)
@@ -193,6 +207,31 @@ def a_full_disk():
         database.close()
     finally:
         subprocess.run(["umount", "-l", disk])
+
+
+def silent_strangers():
+    print("--- A thousand strangers connect and say nothing")
+    server = Server("silent", 8074)
+    laptop, desk = Device(server, "laptop"), Device(server, "desk")
+    laptop.join(), desk.join()
+    began = time.monotonic()
+    strangers = [socket.create_connection(("127.0.0.1", 8074), timeout=20) for _ in range(1000)]
+    time.sleep(0.5)
+    refused = 0
+    while True:
+        try:
+            status, _ = laptop.snapshot()
+            break
+        except (OSError, http.client.HTTPException):
+            refused += 1
+            time.sleep(0.05)
+    waited = time.monotonic() - began
+    check(refused > 0, "with all places taken, a member is sent away")
+    check(status == 200 and waited < 8, f"after {waited:.1f} s the strangers are gone, and it gets in")
+    check(server.admin("POST", "rules", rule(laptop, desk, "tcp/443"))[0] == 201, "the server can still write to its database")
+    for stranger in strangers:
+        stranger.close()
+    server.kill()
 
 
 # Room for every address that is given back in this time. In a smaller network a fast computer
@@ -308,5 +347,6 @@ def everybody_at_once():
 
 the_contract()
 a_full_disk()
+silent_strangers()
 everybody_at_once()
 sys.exit(1 if broken else 0)

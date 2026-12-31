@@ -21,8 +21,9 @@ use common::{
     value,
 };
 use meshnet_control::folder::{Folder, LockedStore};
-use meshnet_control_domain::{DeviceId, Identity, PeerId, Registration};
+use meshnet_control_domain::{ClientTls, DeviceId, Identity, Join, Registration};
 use meshnet_storage::Settings;
+use meshnet_tls::{CERTIFICATE_FILE, Certificate, KEY_FILE};
 use serde_json::{Value, json};
 use tokio::time::{sleep, timeout};
 
@@ -75,8 +76,7 @@ fn listen_on(folder: &Path, address: &str) {
 
 struct Running {
     child: Child,
-    address: String,
-    key: PeerId,
+    join: Join,
 }
 
 impl Running {
@@ -101,16 +101,11 @@ impl Running {
         let join = BufReader::new(output)
             .lines()
             .map(|line| line.unwrap())
-            .find_map(|line| {
-                line.strip_prefix("devices join with http://")
-                    .map(str::to_owned)
-            })
+            .find_map(|line| line.strip_prefix("devices join with ").map(str::to_owned))
             .expect("the server should say where it is");
-        let (address, key) = join.split_once('#').unwrap();
         Self {
             child,
-            address: address.into(),
-            key: key.parse().unwrap(),
+            join: join.parse().unwrap(),
         }
     }
 
@@ -122,14 +117,14 @@ impl Running {
 
     async fn admin(&self, token: &str, method: &str, target: &str, body: &str) -> (u16, Value) {
         let header = format!("Bearer {token}");
-        let answer = send(&self.address, method, target, &header, body)
+        let answer = send(&self.join, method, target, &header, body)
             .await
             .unwrap();
         (answer.status, value(&answer))
     }
 
     async fn join(&self, token: &str, name: &str) -> TestDevice {
-        let mut device = TestDevice::new(&self.address, self.key);
+        let mut device = TestDevice::new(&self.join);
         device.register(name).await;
         let target = format!("/v1/admin/devices/{}/approve", device.id);
         let body = json!({"fingerprint": device.fingerprint()}).to_string();
@@ -162,7 +157,7 @@ impl Confirmed {
 
 /// Adds rules, and removes every third one again, until the server is gone.
 async fn hammer(
-    address: String,
+    server: Join,
     token: String,
     ids: (u64, u64),
     ports: Arc<AtomicU16>,
@@ -173,7 +168,7 @@ async fn hammer(
         let port = ports.fetch_add(1, Relaxed);
         let rule = json!({"source": ids.0, "destination": ids.1, "service": format!("tcp/{port}")});
         let rule = rule.to_string();
-        let answer = send(&address, "POST", "/v1/admin/rules", &header, &rule);
+        let answer = send(&server, "POST", "/v1/admin/rules", &header, &rule);
         let id = match answer.await {
             Ok(answer) => {
                 assert_eq!(answer.status, 201);
@@ -187,7 +182,7 @@ async fn hammer(
         };
         if port.is_multiple_of(3) {
             let target = format!("/v1/admin/rules/{id}");
-            let answer = send(&address, "DELETE", &target, &header, "").await;
+            let answer = send(&server, "DELETE", &target, &header, "").await;
             let mut confirmed = confirmed.lock().unwrap();
             confirmed.added.remove(&port);
             match answer {
@@ -220,7 +215,7 @@ async fn killed_in_the_middle_of_many_changes_nothing_confirmed_is_lost() {
         let workers: Vec<_> = (0..6)
             .map(|_| {
                 tokio::spawn(hammer(
-                    server.address.clone(),
+                    server.join.clone(),
                     token.clone(),
                     (a.id, b.id),
                     ports.clone(),
@@ -265,7 +260,7 @@ async fn killed_in_the_middle_of_many_changes_nothing_confirmed_is_lost() {
         }
 
         // The version, the log and what a device is told all agree.
-        b.client.address = server.address.clone();
+        b.client.server = server.join.clone();
         let snapshot = b.snapshot().await;
         assert_eq!(snapshot.rules.len(), present.len());
         assert!(snapshot.version > last_version);
@@ -303,34 +298,110 @@ async fn a_recorded_request_does_not_work_after_a_restart() {
     device.snapshot().await; // so that it knows a time that is accepted
     let target = "/v1/device/snapshot";
     let (_, recorded) = device.client.authorization("GET", target, "");
-    let ask = async |address: &str| {
-        let answer = send(address, "GET", target, &recorded, "").await.unwrap();
+    let ask = async |server: &Join| {
+        let answer = send(server, "GET", target, &recorded, "").await.unwrap();
         (answer.status, value(&answer)["error"].clone())
     };
-    assert_eq!(ask(&server.address).await.0, 200);
+    assert_eq!(ask(&server.join).await.0, 200);
     server.kill();
     server = Running::start(&folder.0, &[]);
-    assert_eq!(ask(&server.address).await, (401, json!("clock")));
+    assert_eq!(ask(&server.join).await, (401, json!("clock")));
     // The device itself gets through, with a new request.
-    device.client.address = server.address.clone();
+    device.client.server = server.join.clone();
     device.snapshot().await;
 }
 
+/// What the program answers to somebody who speaks without TLS.
+fn plain_answer(server: &Running) -> String {
+    let mut tcp = std::net::TcpStream::connect(&server.join.address).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    tcp.write_all(b"GET /v1/admin/status HTTP/1.1\r\nhost: x\r\n\r\n")
+        .unwrap();
+    let mut answer = Vec::new();
+    let _ = tcp.read_to_end(&mut answer);
+    text(&answer)
+}
+
 #[tokio::test]
-async fn an_address_that_others_can_reach_needs_the_dangerous_option() {
-    let folder = TestFolder::new("public");
-    init(&folder.0);
-    // An address for documentation, which no computer has. Should the check ever be missing,
-    // this test must not open a door on the computer that runs it.
-    listen_on(&folder.0, "192.0.2.1:8070");
+async fn it_speaks_tls_unless_told_otherwise() {
+    let folder = TestFolder::new("speaks");
+    let token = init(&folder.0);
     let path = folder.0.to_str().unwrap();
-    let message = refusal(&["run", path]);
-    assert!(
-        message.contains("admin token") && message.contains("--listen-without-encryption"),
-        "{message}"
+    let (key, certificate) = (folder.0.join(KEY_FILE), folder.0.join(CERTIFICATE_FILE));
+    let mut server = Running::start(&folder.0, &[]);
+    assert!(!plain_answer(&server).contains("HTTP"));
+    let status = "/v1/admin/status";
+    assert_eq!(server.admin(&token, "GET", status, "").await.0, 200);
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&key).unwrap().permissions()) & 0o777,
+        0o600
     );
+
+    // Devices know this certificate, so it stays the same.
+    let first = server.join.tls.clone();
+    server.kill();
+    server = Running::start(&folder.0, &[]);
+    assert_eq!(server.join.tls, first);
+    server.kill();
+
+    server = Running::start(&folder.0, &["--listen-without-encryption"]);
+    assert_eq!(server.join.tls, ClientTls::None);
+    assert!(plain_answer(&server).contains("not_admin"));
+    server.kill();
     // A mistake in the option is not taken for consent.
     assert_eq!(output(&["run", path, "--listen"]).status.code(), Some(2));
+
+    // Half of a pair: a new one would lock out every device.
+    fs::remove_file(&certificate).unwrap();
+    let message = refusal(&["run", path]);
+    assert!(message.contains("from a backup"), "{message}");
+    assert!(key.exists() && !certificate.exists());
+}
+
+/// Whoever renews a certificate copies the files into the folder. Nobody is disconnected.
+#[tokio::test]
+async fn a_replaced_certificate_is_used_without_a_restart() {
+    let folder = TestFolder::new("replaced");
+    let token = init(&folder.0);
+    let server = Running::start(&folder.0, &[]);
+    let (mut a, b) = (
+        server.join(&token, "a").await,
+        server.join(&token, "b").await,
+    );
+    let waiting = a.wait_for_news(a.clone().snapshot().await.position());
+
+    let next = TestFolder::new("replaced-next");
+    let certificate = Certificate::make(&next.0).unwrap();
+    for file in [KEY_FILE, CERTIFICATE_FILE] {
+        fs::copy(next.0.join(file), folder.0.join(file)).unwrap();
+    }
+    let new = Join {
+        tls: ClientTls::Pinned(vec![certificate.fingerprint()]),
+        ..server.join.clone()
+    };
+    let status = "/v1/admin/status";
+    let header = format!("Bearer {token}");
+    let seen = async {
+        while send(&new, "GET", status, &header, "").await.is_err() {
+            sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let seen = timeout(Duration::from_secs(20), seen).await;
+    seen.expect("the new certificate should be used");
+    assert!(
+        send(&server.join, "GET", status, &header, "")
+            .await
+            .is_err()
+    );
+
+    // A question that was open all the time is still answered.
+    let rule = json!({"source": a.id, "destination": b.id, "service": "ping"}).to_string();
+    let added = send(&new, "POST", "/v1/admin/rules", &header, &rule).await;
+    assert_eq!(added.unwrap().status, 201);
+    assert!(matches!(waiting.await.unwrap(), News::Snapshot(..)));
+    a.client.server = new;
+    assert_eq!(a.snapshot().await.rules.len(), 1);
 }
 
 #[tokio::test]
@@ -414,7 +485,7 @@ async fn an_old_backup_is_noticed_and_brings_no_old_token_back() {
     let page = format!("/v1/admin/devices/{}", lost.id);
     let (status, _) = server.admin(present.trim(), "DELETE", &page, "").await;
     assert_eq!(status, 200);
-    a.client.address = server.address.clone();
+    a.client.server = server.join.clone();
     let held = a.snapshot().await.position();
     server.kill();
     for (file, content) in DATABASE.iter().zip(backup) {
@@ -424,7 +495,7 @@ async fn an_old_backup_is_noticed_and_brings_no_old_token_back() {
 
     // `restored` was forgotten. The first device that names its version gives it away.
     server = Running::start(&folder.0, &[]);
-    (a.client.address, c.client.address) = (server.address.clone(), server.address.clone());
+    (a.client.server, c.client.server) = (server.join.clone(), server.join.clone());
     let warnings = || fs::read_to_string(folder.0.join("stderr.txt")).unwrap();
     let ahead = async || {
         let status = server.admin(&stolen, "GET", "/v1/admin/status", "").await.1;
@@ -468,7 +539,7 @@ async fn an_old_backup_is_noticed_and_brings_no_old_token_back() {
         let (status, _) = server.admin(token, "GET", "/v1/admin/status", "").await;
         assert_eq!(status, expected);
     }
-    a.client.address = server.address.clone();
+    a.client.server = server.join.clone();
     let News::Snapshot(news, _) = a.client.news(Some(held)).await.unwrap() else {
         panic!("no snapshot");
     };
@@ -484,7 +555,7 @@ async fn a_new_network_takes_nothing_from_what_a_killed_server_left() {
     let mut server = Running::start(&folder.0, &[]);
     server.join(&old, "a").await;
     server.kill();
-    let old_key = server.key;
+    let old_key = server.join.server;
     fs::remove_file(folder.0.join("control.db")).unwrap();
     // As long as there is no new network, this is all that is left of the old one.
     let path = folder.0.to_str().unwrap();
@@ -497,7 +568,7 @@ async fn a_new_network_takes_nothing_from_what_a_killed_server_left() {
     let (answer, network) = server.admin(&new, "GET", status, "").await;
     assert_eq!((answer, &network["devices"]["approved"]), (200, &json!(0)));
     assert_eq!(server.admin(&old, "GET", status, "").await.0, 401);
-    assert_ne!(server.key, old_key);
+    assert_ne!(server.join.server, old_key);
 }
 
 /// A server that was stopped once in between leaves a short `-wal`. It has the whole log, but
