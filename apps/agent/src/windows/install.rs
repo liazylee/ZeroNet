@@ -24,7 +24,8 @@ use windows_service::{
 use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
 
 use super::{
-    SERVICE, data_folder, firewall, is_same, known_folder, processes, program_folder, run, security,
+    SERVICE, data_folder, firewall, is_same, known_folder, processes, program_folder, run,
+    security, security::Found,
 };
 use crate::{
     control::usable_key,
@@ -165,28 +166,43 @@ pub(crate) fn uninstall(forget: bool) -> Result<(), String> {
     firewall::remove(firewall::RULE);
     println!("The MeshNet service is removed.");
     let data = &computer.data;
-    // A folder of somebody else could lead elsewhere.
-    if !data.exists() || !security::is_private(data)? {
+    let place = data.display();
+    if forget {
+        delete(data).map_err(|error| format!("the keys are still in {place}: {error}"))?;
+        println!("The keys of this device and its spaces are deleted.");
         return Ok(());
     }
-    let failed = |error: io::Error| format!("cannot delete what is in {}: {error}", data.display());
-    if forget {
-        fs::remove_dir_all(data).map_err(failed)?;
-        println!("The keys of this device and its spaces are deleted.");
-    } else {
-        for log in ["agent.log", "agent.old.log"] {
-            match fs::remove_file(data.join(log)) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(failed(error)),
-                _ => {}
+    match security::look(data)? {
+        Found::Private | Found::Readable => {
+            for log in ["agent.log", "agent.old.log"] {
+                match fs::remove_file(data.join(log)) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                        return Err(format!("cannot delete {log} in {place}: {error}"));
+                    }
+                    _ => {}
+                }
             }
+            println!(
+                "The keys of this device and its spaces stay in {place}. With them, a new \
+                 installation is the same device."
+            );
         }
-        println!(
-            "The keys of this device and its spaces stay in {}. With them, a new installation is \
-             the same device.",
-            data.display()
-        );
+        Found::Nothing => {}
+        // Somebody else could lead us elsewhere.
+        Found::Open | Found::NoFolder => println!("{place} stays as it is."),
     }
     Ok(())
+}
+
+/// Whoever else may use the folder: somebody wants the keys to be gone, and believes it when we
+/// say so. Of a link, only the link goes. What it leads to is not ours.
+fn delete(data: &Path) -> io::Result<()> {
+    match security::is_folder(data) {
+        Ok(true) => fs::remove_dir_all(data), // follows no links that are in there
+        Ok(false) => fs::remove_dir(data).or_else(|_| fs::remove_file(data)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 struct ThisComputer {
@@ -461,7 +477,7 @@ fn place_in(runner: &str) -> Option<(String, String)> {
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
+    use std::{cell::RefCell, os::windows::fs::OpenOptionsExt};
 
     use meshnet_telemetry::{Phase, Space, ThisDevice};
 
@@ -728,6 +744,44 @@ mod tests {
         let arguments = [r"windows-service", r"C:\ProgramData\MeshNet"];
         assert_eq!(info.launch_arguments, arguments);
         assert_eq!(info.account_name, None);
+    }
+
+    #[test]
+    fn forgetting_deletes_the_keys_and_nothing_elsewhere() {
+        let folder = std::env::temp_dir().join(format!("st15-forget-{}", std::process::id()));
+        let (data, elsewhere) = (folder.join("data"), folder.join("elsewhere"));
+        let link_to_elsewhere = |link: &Path| {
+            let words = ["/d", "/c", "mklink", "/J"].map(std::ffi::OsStr::new);
+            let words = [&words[..], &[link.as_os_str(), elsewhere.as_os_str()]].concat();
+            run("cmd.exe", &words, PATIENCE).unwrap();
+        };
+        fs::create_dir_all(data.join("node")).unwrap();
+        fs::create_dir(&elsewhere).unwrap();
+        for file in [
+            data.join("node").join("tunnel.key"),
+            elsewhere.join("theirs"),
+        ] {
+            fs::write(file, "x").unwrap();
+        }
+        // A folder in which others may write, as this one, is no reason to keep the keys.
+        link_to_elsewhere(&data.join("link"));
+        assert_eq!(security::look(&data), Ok(Found::Open));
+        delete(&data).unwrap();
+        assert!(!data.exists());
+        link_to_elsewhere(&data);
+        assert_eq!(security::look(&data), Ok(Found::NoFolder));
+        delete(&data).unwrap();
+        assert!(fs::symlink_metadata(&data).is_err());
+        assert!(elsewhere.join("theirs").exists());
+        // Nothing to do is fine. But if it does not work, nobody hears that it did.
+        delete(&data).unwrap();
+        fs::create_dir(&data).unwrap();
+        let mut alone = fs::OpenOptions::new();
+        alone.write(true).create_new(true).share_mode(0);
+        let in_use = alone.open(data.join("tunnel.key")).unwrap();
+        assert!(delete(&data).is_err());
+        drop(in_use);
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     /// Only the first look, which every command begins with: whoever runs the tests as an

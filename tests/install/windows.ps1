@@ -380,13 +380,13 @@ try {
             $made = Wait-Program (Start-AsUser "-Command `"`$ErrorActionPreference = 'Stop'; $($ways[$way]); Set-Content '$data\spaces.json' '[]'`"") 60
             Assert-Same "somebody can make $way" $made 0
             Assert-Same "$way`: the installer says that it failed" (Invoke-Setup $Setup 'prepared') 10
-            Assert-That "$way`: and why" { $script:setupLog -match 'other users may have changed what is in it' }
+            Assert-That "$way`: and why" { $script:setupLog -match 'other users could have changed what is in|is a link or a file' }
             Assert-NothingRuns $way
             Assert-Same "$way`: nothing was put there" ((Get-ChildItem $data).Name -join ' ') 'spaces.json'
             Assert-Same "$way`: it can be removed" (Uninstall-MeshNet 'prepared-uninstall' '/FORGET') 0
-            Assert-That "$way`: the uninstaller leaves it alone" { Test-Path "$data\spaces.json" }
-            Remove-Item "$data\spaces.json"
-            [IO.Directory]::Delete($data)
+            Assert-That "$way`: and then it is gone" { -not (Test-Path $data) }
+            if ($way -eq 'a link') { Assert-That "$way`: but not what it led to" { Test-Path "$outside\spaces.json" } }
+            if (Test-Path $data) { [IO.Directory]::Delete($data, $way -ne 'a link') }
         }
     }
 
