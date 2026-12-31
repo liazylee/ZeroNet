@@ -1,6 +1,6 @@
 # 09: Asking the running agent
 
-> **Works in the Linux lab, for an ordinary user without any rights.** On Windows it was tried with real named pipes under a test name. A real agent on Windows, started as administrator and asked by a normal user, is **untested**.
+> **Works in the Linux lab, for an ordinary user without any rights.** On Windows a normal user has asked a real agent, which an administrator had started, with `status` and `peers`. `diagnose` was tried there only with test pipes.
 
 ## 1. What problem does this solve?
 
@@ -357,11 +357,11 @@ Expect 81 passes on Linux. On Windows it is 74. Two are only about what Windows 
 
 **Unproven:**
 
-- **A real agent on Windows.** We have no administrator session. So we could not try the real, protected pipe name, whether a normal user may read from an agent that an administrator started (Microsoft's documentation says yes), and the clash check beside a real card. We did see that a normal user cannot create the protected name: "Access is denied".
+- **The clash check beside a real card on Windows**, and `meshnet diagnose` there. What did work, on 2026-12-31: `status` and `peers` at the real, protected pipe name, [asked by a normal user](../../records/acceptance/managed-trio.md) while the agent ran as administrator. A normal user cannot create that name: "Access is denied".
 - **Antivirus programs** may not like the pipe.
 - **Suggested commands on Windows.** The quotes follow the rules of its two shells, but nobody has typed such a command there.
-- **macOS.** The agent runs there since the end of 2026, but nobody has asked it with `meshnet`. If it is not running, `meshnet` still advises that it cannot run on this system, which is no longer true.
-- **An agent that [joined through a control server](10-managed-connections.md).** It answers too, except with `--probe`, while it waits for approval, and after its lease has ended. No test covers it.
+- **macOS.** The agent runs there since the end of 2026, but nobody has asked it with `meshnet`.
+- **An agent that [joined through a control server](10-managed-connections.md).** It answers too, as tried once on Linux and Windows, except with `--probe`, while it waits for approval, and after its lease has ended. Then `meshnet` says that it is not running. No automatic test covers this.
 - **Several hundred devices.** The document then becomes larger than the system's buffers. Tested only with one made-up large document.
 - **Computers with very many routes.** Reading them took less than a millisecond here.
 

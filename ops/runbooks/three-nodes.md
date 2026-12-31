@@ -6,7 +6,8 @@
 
 - 程序未经安全审计，不要用来保护重要数据。
 - **安装脚本刚写好，还没有在任何一台机器上运行过。** 遇到问题先用第 4 节的前台方式。
-- Windows 系统网卡、三台同时使用系统网卡，都还没有验证。
+- 三个系统都单独用过系统网卡，但**三台同时使用还没有验证**。使用系统网卡的 Windows 能访问别人，但别人 ping 它没有回应，多半是 Windows 防火墙拦截，见第 5 节。
+- 目前只在同一个家庭网络里试过，不同网络之间能否直连还不清楚。不能直连时会走中继。
 - 服务器这套文件已在一台 VPS 上运行过。第 1 节的命令按这些文件整理，没有逐条照抄重跑。
 
 文中 `mesh.example.org` 换成自己的域名，`VPS_IP` 换成服务器公网 IPv4，`10.214.87.0/24` 换成一个与所有设备现有网络都不重叠的私有网段。
@@ -79,7 +80,7 @@ nginx -t && systemctl reload nginx
 
 > **注意**　nginx 会读取 `/var/lib/meshnet/control/tls.crt`。站点启用期间如果删掉这个目录，下一次 nginx 重新加载会失败，**影响这台服务器上的所有网站**。先停用站点，再删目录，见第 6 节。
 
-若域名经过 Cloudflare 等代理，请让 `/v1/device/` 不受人机验证和防火墙规则影响。代理返回的任何 HTTP 403 都会被设备当作“被拒绝”而退出。
+若域名经过 Cloudflare 等代理，请让 `/v1/device/` 不受人机验证和防火墙规则影响。设备把代理的拦截当作控制端失联，拦截时间超过租约，通信就会停止。
 
 ### 1.4 检查并取得加入行
 
@@ -157,7 +158,7 @@ meshnet-admin allow-ping 1 2 3
 | `meshnet-admin remove-rule 编号` | 删除一条规则 |
 | `meshnet-admin remove 编号` | 移除设备并删除它的所有规则。它仍可能继续申请，只有再次 `approve` 才能回来，届时地址会变，规则要重新添加 |
 
-设备约五秒内收到变化。每次变化都会重建加密会话，可能丢几秒的包，正在进行的下载可能中断。`meshnet-admin` 随后更新中继的设备对名单，只有名单变了才重启中继。
+设备约五秒内收到变化。只有与某台设备有关的变化，例如它的规则或对端变了，才会让**这台设备**重建所有加密会话，可能丢几秒的包，正在进行的下载可能中断。其他设备不受影响。`meshnet-admin` 随后更新中继的设备对名单，只有名单变了才重启中继。
 
 ### 检查是否连通
 
@@ -195,11 +196,12 @@ sudo ./meshnet-agent connect node '加入行' linux
 | `no valid answer from the control server` | 控制端暂时不可用。**现有连接继续**，直到租约结束 |
 | `the lease ended. Nothing passes` | 失联超过租约，通信已停。网卡保留，控制端恢复后自动继续。此时 `meshnet status` 会说没有运行 |
 | `HTTP 403 Forbidden (removed)`、`is removed` 或 `is rejected` | 已被移除或拒绝，Agent 退出。要恢复，请管理员核对指纹后再次 `approve`，前台运行的需重新启动 |
-| `HTTP 403 Forbidden (unexpected_response)` | 403 不是控制端发的，多半来自前面的代理。检查它的防护规则 |
+| `HTTP 403 Forbidden (unexpected_response)` | 403 不是控制端发的，多半来自前面的代理。Agent 会继续重试，租约内通信不断。检查代理的防护规则 |
 | `HTTP 409 Conflict (other_tunnel_key)` | `node` 里的两个密钥不是原来的一对。恢复原文件，或换新目录重新申请 |
 | 批准时出现 `HTTP 409 (name_taken)` | 已有同名成员。先移除旧设备，或让新设备换一个密钥目录和名称重新申请 |
 | `relay: still not connected` | 检查 `VPS_IP`、TCP 28080 和 `control.toml` 里的证书指纹 |
 | 有会话但访问不了 | 缺规则，方向反了，或对方系统防火墙拦截 |
+| Windows 能 ping 别人，别人 ping 不到 Windows | 多半是 Windows 防火墙，原因尚未证实。安装脚本会添加规则 `MeshNet ping`；前台运行时没有这条规则 |
 
 Agent 退出后网卡消失，发往虚拟网段的包会走普通路由，**没有加密**。先停止依赖虚拟地址的程序，再停 Agent。
 
