@@ -439,11 +439,36 @@ try {
         Assert-That 'meshnet diagnose finds nothing' { (Invoke-Meshnet diagnose).Code -eq 0 } 10
     }
 
-    Start-Part 'killed, stopped and started' {
+    # Before anybody kills it: after that, Windows starts it once more at a time of its own choice.
+    Start-Part 'stopped for new programs' {
         # Whatever happens from here on, for Windows it must stay the same network.
         Assert-That 'Windows knows the network' { $script:why = (Get-Network).Name; $script:why } 30
         Set-NetConnectionProfile -InterfaceAlias meshnet0 -NetworkCategory Private
         $script:networks = Get-Networks
+        # The same order as the installer gives.
+        $agent = "$Programs\meshnet-agent.exe"
+        $held = 0
+        foreach ($i in 1..10) {
+            Assert-That "stop $i" { (Invoke-Program $agent 'stop').Code -eq 0 }
+            try { [IO.File]::Open("$folder\meshnet-agent.exe", 'Open', 'ReadWrite', 'None').Dispose() } catch { $held++ }
+            Assert-That "start $i" { (Invoke-Program $agent 'start').Code -eq 0 }
+        }
+        Assert-Same 'the program could be replaced at once each time' $held 0
+        foreach ($i in 1..3) {
+            Assert-Connected "before $i" $desk
+            $first = (Invoke-Program sc.exe 'stop', 'MeshNet').Said
+            Assert-That "stop while it stops, $i" { $answer = Invoke-Program $agent 'stop'; $script:why += " after $($first -replace '\s+', ' ')"; $answer.Code -eq 0 }
+            Assert-Same "it is stopped, $i" (Get-MeshNetService).State 'Stopped'
+            Assert-That "no agent, $i" { $script:why = Get-Agents; -not $script:why } 5
+            [void](Invoke-Program sc.exe 'start', 'MeshNet')
+            Assert-That "stop while it starts, $i" { (Invoke-Program $agent 'stop').Code -eq 0 }
+            Assert-Same "it is stopped again, $i" (Get-MeshNetService).State 'Stopped'
+            Start-Service MeshNet
+        }
+        Assert-Connected 'after all that' $desk
+    }
+
+    Start-Part 'killed, stopped and started' {
         # After five seconds, and after 15 for the second time.
         foreach ($time in 'first', 'second') {
             $killed = Get-Agents
@@ -479,30 +504,6 @@ try {
         Assert-Service 'started'
     }
 
-    Start-Part 'stopped for new programs' {
-        # The same order as the installer gives.
-        $agent = "$Programs\meshnet-agent.exe"
-        $held = 0
-        foreach ($i in 1..10) {
-            Assert-That "stop $i" { (Invoke-Program $agent 'stop').Code -eq 0 }
-            try { [IO.File]::Open("$folder\meshnet-agent.exe", 'Open', 'ReadWrite', 'None').Dispose() } catch { $held++ }
-            Assert-That "start $i" { (Invoke-Program $agent 'start').Code -eq 0 }
-        }
-        Assert-Same 'the program could be replaced at once each time' $held 0
-        foreach ($i in 1..3) {
-            Assert-Connected "before $i" $desk
-            $first = (Invoke-Program sc.exe 'stop', 'MeshNet').Said
-            Assert-That "stop while it stops, $i" { $answer = Invoke-Program $agent 'stop'; $script:why += " after $($first -replace '\s+', ' ')"; $answer.Code -eq 0 }
-            Assert-Same "it is stopped, $i" (Get-MeshNetService).State 'Stopped'
-            Assert-That "no agent, $i" { $script:why = Get-Agents; -not $script:why } 5
-            [void](Invoke-Program sc.exe 'start', 'MeshNet')
-            Assert-That "stop while it starts, $i" { (Invoke-Program $agent 'stop').Code -eq 0 }
-            Assert-Same "it is stopped again, $i" (Get-MeshNetService).State 'Stopped'
-            Start-Service MeshNet
-        }
-        Assert-Connected 'after all that' $desk
-    }
-
     Start-Part 'the firewall command does not end' {
         # Windows starts another program in its place, one that waits for ten minutes.
         $instead = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\netsh.exe'
@@ -520,7 +521,7 @@ try {
         } finally {
             Remove-Item $instead -Force
             Get-CimInstance Win32_Process -Filter "Name = 'powershell.exe'" | Where-Object CommandLine -like '*Start-Sleep 600*' | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
-            Assert-That 'it can be started again' { (Get-MeshNetService).State -eq 'Stopped' } 30
+            Assert-That 'it does not hang' { $script:why = (Get-MeshNetService).State; $script:why -notlike '*Pending' } 30
             Start-Service MeshNet
         }
         Assert-Connected 'after it' $desk
