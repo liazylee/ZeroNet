@@ -50,6 +50,7 @@ install_version() {
     mkdir -p "$data" "$fake/Applications/MeshNet.app"
     programs "$1" "${2-}"
     cp "$fake/scripts/common.sh" "$fake/scripts/uninstall.sh" "$data"
+    echo licences >"$data/third-party-licenses.txt"
     COMMAND_LINE_INSTALL=1 sh "$fake/scripts/postinstall" >>"$fake/said" 2>&1
 }
 

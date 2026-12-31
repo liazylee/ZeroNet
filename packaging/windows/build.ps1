@@ -3,7 +3,7 @@
 #   $env:RUSTFLAGS = '-C target-feature=+crt-static'
 #   cargo build --release --locked -p meshnet-agent -p meshnet-cli -p meshnet-desktop
 #   packaging\windows\build.ps1 -Programs target\release -Wintun <wintun.dll>
-# Needs Inno Setup 6 (winget install JRSoftware.InnoSetup). wintun.dll is not in this
+# Needs Python 3 and Inno Setup 6 (winget install JRSoftware.InnoSetup). wintun.dll is not in this
 # repository: take the one for amd64 from https://www.wintun.net.
 # The installer is not signed by a known publisher: that needs a certificate.
 param(
@@ -44,6 +44,9 @@ if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notm
 $version = (Select-String -LiteralPath "$PSScriptRoot\..\..\Cargo.toml" -Pattern '^version = "(.*)"$').Matches[0].Groups[1].Value
 [void](New-Item -ItemType Directory -Force $To)
 $To = (Resolve-Path -LiteralPath $To).ProviderPath
-& (Find-Compiler) /Qp "/DPrograms=$Programs" "/DWintun=$Wintun" "/DVersion=$version" "/O$To" "$PSScriptRoot\meshnet.iss"
+$licenses = "$To\third-party-licenses-windows.txt"
+& python "$PSScriptRoot\..\licenses.py" x86_64-pc-windows-msvc $licenses | Out-Host
+if ($LASTEXITCODE -ne 0) { throw 'The licences of the libraries could not be collected.' }
+& (Find-Compiler) /Qp "/DPrograms=$Programs" "/DWintun=$Wintun" "/DLicenses=$licenses" "/DVersion=$version" "/O$To" "$PSScriptRoot\meshnet.iss"
 if ($LASTEXITCODE -ne 0) { throw 'The installer could not be made.' }
 Get-Item -LiteralPath "$To\MeshNet-Setup.exe"

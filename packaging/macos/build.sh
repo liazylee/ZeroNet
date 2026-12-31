@@ -31,6 +31,7 @@ install -m 644 apps/desktop/icon/meshnet.icns "$app/Contents/Resources/MeshNet.i
 sed "s/VERSION/$version/" "$here/Info.plist" >"$app/Contents/Info.plist"
 install -m 755 "$programs/meshnet" "$programs/meshnet-agent" "$here/uninstall.sh" "$data"
 install -m 644 "$here/scripts/common.sh" "$data"
+python3 packaging/licenses.py aarch64-apple-darwin "$data/third-party-licenses.txt"
 # Apple Silicon runs only programs with a signature. This one names nobody.
 codesign --force --sign - "$data/meshnet" "$data/meshnet-agent" "$app"
 
