@@ -339,6 +339,9 @@ async fn a_device_joins_waits_connects_pauses_and_leaves() {
         .until(|state| state.device.name == "office-desk".into())
         .await;
     assert_eq!(state.phase, Phase::Connected);
+    // Whether another network of this computer has the same addresses is looked at all the time.
+    let looked = |state: &State| state.status.as_ref().is_some_and(|s| s.clashes.is_some());
+    service.until(looked).await;
     let document = fetch(&service.status).await.unwrap();
     assert_eq!(
         Status::from_json(&document).unwrap().device.name,

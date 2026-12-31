@@ -115,6 +115,7 @@ pub(super) fn join(
             say: &say,
             said: RefCell::default(),
         };
+        let our_address = Cell::new(None);
         let membership = Membership {
             client,
             tunnel: keys.tunnel,
@@ -124,6 +125,7 @@ pub(super) fn join(
             started,
             say: say.clone(),
             held: Cell::new(None),
+            our_address: &our_address,
         };
         let result = membership.keep(None, stop).await;
         log.flush();

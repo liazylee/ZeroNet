@@ -20,6 +20,7 @@ pub(crate) mod spaces;
 use std::{
     cell::Cell,
     io,
+    net::Ipv4Addr,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Instant,
@@ -138,6 +139,7 @@ async fn serve_until(
             status,
             started,
             say,
+            our_address: Cell::new(None),
         };
         tokio::join!(work.stay_connected(), work.join_the_next());
     };
@@ -577,6 +579,7 @@ struct Work<'a, S> {
     status: watch::Sender<Option<Document>>,
     started: Instant,
     say: &'a S,
+    our_address: Cell<Option<Ipv4Addr>>,
 }
 
 impl<S: Fn(String) + Clone + Send + Sync + 'static> Work<'_, S> {
@@ -653,7 +656,7 @@ impl<S: Fn(String) + Clone + Send + Sync + 'static> Work<'_, S> {
     }
 
     fn membership<'a>(
-        &self,
+        &'a self,
         attempt: &'a Attempt<'a>,
         status: StatusPlace,
     ) -> Membership<'a, Attempt<'a>, S> {
@@ -669,6 +672,7 @@ impl<S: Fn(String) + Clone + Send + Sync + 'static> Work<'_, S> {
             started: self.started,
             say: self.say.clone(),
             held: Cell::new(None),
+            our_address: &self.our_address,
         }
     }
 }

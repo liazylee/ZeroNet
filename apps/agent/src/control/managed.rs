@@ -19,8 +19,8 @@ use meshnet_agent::{
     agent::{self, Failure, IfRefused, Parts},
     card::{self, Card as _},
     clashes,
-    lans::Found,
-    local_networks::local_networks,
+    lans::{Found, LOOK_EVERY},
+    local_networks::networks_of_others,
     probe_card::ProbeCard,
     status::{Publisher, Sources},
 };
@@ -33,6 +33,7 @@ use serde_json::json;
 use tokio::{
     net::lookup_host,
     sync::{mpsc, watch},
+    task::spawn_blocking,
     time::{sleep, timeout},
 };
 
@@ -195,6 +196,9 @@ pub(crate) struct Membership<'a, O, S> {
     pub(crate) say: S,
     /// The newest snapshot seen. The server must never go back behind it.
     pub(crate) held: Cell<Option<Position>>,
+    /// Of the last card that this program has made, for whatever network. It is no obstacle
+    /// for the next one.
+    pub(crate) our_address: &'a Cell<Option<Ipv4Addr>>,
 }
 
 /// Why nothing passes any more.
@@ -364,6 +368,7 @@ impl<O: Owner, S: Fn(String) + Clone + Send + Sync + 'static> Membership<'_, O, 
         *card = None;
         self.look_for_obstacles(own).await?;
         let system = Arc::new(card::create(own, &self.say).await?);
+        self.our_address.set(Some(own.address));
         #[cfg(windows)]
         let _door = (self.card == CardKind::SystemWithOpenDoor)
             .then(|| crate::windows::firewall::Door::open(own, &self.say))
@@ -378,7 +383,7 @@ impl<O: Owner, S: Fn(String) + Clone + Send + Sync + 'static> Membership<'_, O, 
     }
 
     async fn look_for_obstacles(&self, own: &Device) -> Result<(), Error> {
-        let networks = local_networks(card::NAME)?;
+        let networks = networks_of_others(self.our_address.get())?;
         if let Some(clash) = clashes::find(own.network, &networks).first() {
             return Err(format!("virtual network conflicts with {clash}").into());
         }
@@ -409,11 +414,13 @@ impl<O: Owner, S: Fn(String) + Clone + Send + Sync + 'static> Membership<'_, O, 
         let endpoint = crate::endpoint(&config, self.client.path.clone()).await?;
         self.describe(&grant.snapshot, &config);
         self.owner.hears(News::Connected(&grant.snapshot))?;
+        let (found, networks) = watch::channel(Found::default());
+        let own = config.device().clone();
         let sources = Sources {
             started: self.started,
             listening: endpoint.local_address(),
             public_address: endpoint.public_address(),
-            networks: watch::channel(Found::default()).1,
+            networks,
         };
         let mut server = None;
         let status = match &self.status {
@@ -462,6 +469,7 @@ impl<O: Owner, S: Fn(String) + Clone + Send + Sync + 'static> Membership<'_, O, 
         let until_the_end = async {
             tokio::select! {
                 () = stop => {}
+                never = self.look_around(&own, &found) => never,
                 error = self.follow(config, device, &expires, &next, reloads, &mut in_force) => {
                     *refused.borrow_mut() = Some(error);
                 }
@@ -550,6 +558,33 @@ impl<O: Owner, S: Fn(String) + Clone + Send + Sync + 'static> Membership<'_, O, 
                     failing = true;
                 }
             }
+        }
+    }
+
+    /// For the status document: this computer may come into another network at any time, and
+    /// that one can have the addresses of ours.
+    async fn look_around(&self, own: &Device, found: &watch::Sender<Found>) -> ! {
+        let (network, address) = (own.network, own.address);
+        loop {
+            let look = move || networks_of_others(Some(address));
+            let networks = spawn_blocking(look)
+                .await
+                .unwrap_or_else(|e| Err(io::Error::other(e)));
+            let clashes = networks
+                .ok()
+                .map(|networks| clashes::find(network, &networks));
+            found.send_if_modified(|last| {
+                let news = last.clashes != clashes;
+                for clash in clashes.iter().flatten().filter(|_| news) {
+                    (self.say)(format!(
+                        "address clash: {clash}. What to do: {}",
+                        clash.advice()
+                    ));
+                }
+                last.clashes = clashes;
+                news
+            });
+            sleep(LOOK_EVERY).await;
         }
     }
 
