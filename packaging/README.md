@@ -26,7 +26,7 @@ packaging/macos/build.sh target/release
 packaging/macos/test.sh
 ```
 
-Neither test needs special rights or touches an installed MeshNet. They play the parts that would: `meshnet-agent` on Windows, `launchd` on macOS.
+Neither test needs special rights or touches an installed MeshNet. They play the parts that would: `meshnet-agent` on Windows, `launchd` on macOS. With all rights, [another trial](../tests/install/README.md) does it for real on computers that are thrown away. [GitHub](../.github/workflows/installers.yml) runs all three after each change, and keeps the installers of each run.
 
 What each part of a computer gets:
 
@@ -47,7 +47,7 @@ What each part of a computer gets:
 
 ## 安装和加入（Windows、macOS）
 
-**两个安装程序都还没有在真实电脑上以管理员身份运行过。** 每一步都用模拟的方式测试过，见[功能说明](../docs/features/14-desktop-app.md)第 5 节。
+**两个安装程序还没有在 Windows 10、11 上运行过。** 每次修改后，GitHub 会在 Windows Server 2022、2025 和 macOS 15、26 的临时电脑上以管理员身份完整地安装、升级、卸载一遍，见[功能说明](../docs/features/14-desktop-app.md)第 5 节。
 
 1. 从自己服务器的管理页面下载安装程序，双击打开。
    - **Windows**：`MeshNet-Setup.exe`。安装程序没有购买签名证书，Windows 会提示“未知发布者”。如果出现蓝色的 SmartScreen 提示，点“更多信息”，再点“仍要运行”。
@@ -86,6 +86,7 @@ sudo installer -pkg MeshNet.pkg -target /
 | 看到 | 含义和处理 |
 |---|---|
 | “MeshNet 没有安装完整” | 后台服务没有装上。重新运行安装程序 |
+| 安装时提示 `other users could have changed what is in C:\ProgramData\MeshNet` | 除管理员以外还有人能修改这个文件夹。不要删除它，里面有这台电脑的密钥。按提示里的命令查看并恢复权限，再安装一次 |
 | “后台服务没有运行” | 点“启动”。macOS 会要求管理员密码。如果在“登录项与扩展”里关闭过 MeshNet，先在那里打开 |
 | “密钥不完整或有误” | 重新复制，从第一个字符到最后一个 |
 | “管理员没有允许这台电脑加入” | 请管理员核对指纹后重新批准，窗口会自动更新 |
@@ -104,3 +105,5 @@ sudo '/Library/Application Support/MeshNet/uninstall.sh'
 ```
 
 保留密钥的话，重新安装后仍是同一台设备。不再使用时，请管理员在页面里移除这台设备。
+
+**Windows 上会留下的东西**：虚拟网卡的驱动 Wintun。别的 VPN 软件可能也在用它，所以卸载程序不动它。确定不再需要时，管理员可以用 `pnputil /enum-drivers` 找到 `wintun.inf` 对应的 `oem` 编号，再用 `pnputil /delete-driver` 删除。如果别的用户也打开过 MeshNet 窗口，他们各自的 `AppData\Local\MeshNet` 里还有几 MB 界面缓存，可以直接删除。

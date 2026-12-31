@@ -1,6 +1,6 @@
 # 14: The app, and installers that you open with a double click
 
-> **Works on two computers, not installed yet.** The window runs on Windows 11 and macOS 26, and on Windows it joined and left real spaces together with the real service. Both installers are built, and their steps were tried without administrator rights. **Nobody has run them for real yet.** They are not signed by a known publisher, so Windows and macOS warn before they start.
+> **Works, and is installed for real only on test computers.** The window runs on Windows 11 and macOS 26, and on Windows it joined and left real spaces together with the real service. After each change, GitHub installs, upgrades and removes everything [with administrator rights](../../tests/install/README.md) on Windows Server 2022 and 2025 and on macOS 15 and 26. **Nobody has done that on Windows 10 or 11 yet.** The installers are not signed by a known publisher, so Windows and macOS warn before they start.
 
 ## 1. What problem does this solve?
 
@@ -151,6 +151,8 @@ The window asks for a key. Take one from a [server on your own computer](12-spac
 | Installing, upgrading with an open window, going back after a failure, and removing with and without the keys, on Windows | Test with the real installer and a played `meshnet-agent`, in a folder of its own and without administrator rights |
 | `PATH` keeps every other entry exactly as it was, also names such as `%SystemRoot%`, empty entries and quotes, and one that cannot be read is left alone | The same test |
 | The same steps on macOS, and that folders of somebody else and links are refused | Test with the real scripts and a played launchd, in another folder and without root |
+| All of that with real rights: from version 0.1.0 to this one as the same device, two kinds of upgrades that fail and leave the old version running, removing with and without the keys | [trial](../../tests/install/README.md) on GitHub: Windows Server 2022 and 2025, macOS 15 and 26, each with a real card, service and server |
+| The installed window says that this computer is connected. On Windows an ordinary user pauses and resumes with it, and it starts the service that was stopped. On macOS it lets the system ask for the password | The same, with pictures. Nobody typed the password |
 
 **Not safe:**
 
@@ -169,10 +171,10 @@ The window asks for a key. Take one from a [server on your own computer](12-spac
 
 **Unproven:**
 
-- **Both installers with real rights**: the real service, the real `launchd`, the question for the password, and taking over a real old installation.
-- The password dialog of the app on macOS.
+- **The installers on Windows 10 and 11**, and opened with a double click: their pages, the warnings, and the window that opens at the end.
+- The password dialog of the app on macOS, after somebody has typed the password.
 - **The "Copy" buttons.** A test would overwrite what you have copied yourself, so nobody has pressed them yet.
-- Other versions than Windows 11 and macOS 26.2.
+- Other versions of Windows and macOS than those above.
 - Screen readers.
 
 ## 6. Where is the code?

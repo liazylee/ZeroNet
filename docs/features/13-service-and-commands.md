@@ -88,7 +88,7 @@ Windows starts `meshnet-agent.exe` as the service `MeshNet`, before anybody logs
 - **Who may do what.** Whoever is logged in at the computer may give commands and start the service, but not stop it. The pipe for commands lets them read and write and nothing else. Windows' own "write" also contains the right to make another end of the same pipe. A program with that right could answer in the place of the service, and collect keys.
 - **Start arguments are ignored.** Everybody who may start a service can give it arguments. Ours takes its folder only from its registration.
 - **The firewall.** While there is a card, one rule lets in what comes from the virtual network to this device's own address there. The space's rules have already refused the rest. The rule goes with the card.
-- **The installer** copies the programs and leaves the rest to `meshnet-agent`: `stop` before the files are replaced, `install` afterwards, `start` if something went wrong in between, and later `uninstall [--forget]`. `install` refuses a program outside of `Program Files`, where others could replace it, and a data folder that others could have filled.
+- **The installer** copies the programs and leaves the rest to `meshnet-agent`: `stop` before the files are replaced, `install` afterwards, `start` if something went wrong in between, and later `uninstall [--forget]`. `install` refuses a program outside of `Program Files`, where others could replace it, and a data folder that others could have filled. If others can only read there, as after "Continue" in Explorer, it takes that back and goes on.
 - **A pause may survive "Shut down".** With its fast start, which most computers use, Windows does not end services then, but puts them to sleep and wakes them up at the next start. "Restart" ends them. So a restart ends the pause, and shutting down and switching on again may not. We have not tried it.
 - **The log** is `C:\ProgramData\MeshNet\agent.log`. At 1 MB it becomes `agent.old.log`, and the one before that is deleted.
 
@@ -276,7 +276,11 @@ packaging/linux/test.sh
 | No key and no secret in the log, in an answer or on the way to the server | Tests search everything that was said |
 | An ordinary user on Linux may look and change nothing | A test with the real program as `nobody`, and by hand in the container |
 | On Windows nobody but the service can make a second end of the pipe for commands, and the pipe has exactly the rights of the contract | Tests that read the rights back from Windows, and try it |
-| The Windows installation does its steps in the right order, and goes back after each possible failure | **Only with a pretended computer.** No step has changed a real one |
+| The Windows installation does its steps in the right order, and goes back after each possible failure | Tests with a pretended computer. With real rights: an old version that is taken over, programs that do not start, and a service that cannot start, in the [trial](../../tests/install/README.md) on GitHub with Windows Server 2022 and 2025 |
+| On Windows the service starts again 5 and 15 seconds after it was killed, a pause ends with its restart, and there is always one card and one firewall rule, or none | The same |
+| From the virtual network, a program on Windows is reached if the space allows it and not otherwise. Without our firewall rule Windows itself keeps it out | The same, with a member that ignores the rules |
+| On Windows an ordinary user gives commands and starts the service, but does not stop or change it, read its folder, or take its place while it is stopped. A login by the network and a service with an account of its own may not give commands | The same |
+| On macOS the card under the service, also with another address in another space. The person at the screen gives commands, another user only looks | The same trial with macOS 15 and 26 |
 
 To see that the tests notice something, we removed 20 safeguards from a copy, one at a time: the look at who asks, the wait for the new server's yes, the end of an engine that cannot take a new version, the minute after a refusal, the rights of the pipe, and others. Each time a test failed.
 
@@ -298,10 +302,8 @@ To see that the tests notice something, we removed 20 safeguards from a copy, on
 
 **Unproven:**
 
-- **Everything on Windows that needs an administrator**: `meshnet-agent install`, `uninstall`, `stop` and `start`, the service under Windows' own control, its restart after a crash, the protected folder, the card, and the firewall rule.
-- **The card on macOS under the service.** Without a card the tests pass on a Mac. If a new space gives another address, macOS may list the old one for a moment. Then the first try fails, and the next one comes five seconds later.
+- **The service on Windows 10 and 11.** GitHub has only Windows Server.
 - **A restart of a real computer**, sleep and wake.
-- **Who may give commands on a Mac** was tested only for the user who runs the service. That it is the person at the screen is a small function with a test of its own.
 
 ## 6. Where is the code?
 
