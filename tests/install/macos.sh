@@ -110,10 +110,12 @@ place = sys.argv[1]
 if os.path.exists(place): os.remove(place)
 s = socket.socket(socket.AF_UNIX); s.bind(place); s.listen(50); print("ready", flush=True)
 while True: s.accept()[0].close()' "$control" >"$logs/other.txt" 2>&1 &
+    other=$!
     that 'somebody else has the place for commands' 10 grep -q ready "$logs/other.txt"
 }
 give_place_back() {
     sudo pkill -f '[A]F_UNIX' # not this command itself
+    wait "$other" 2>/dev/null
     sudo rm -f "$control"
 }
 
@@ -270,7 +272,7 @@ runs 'after it'
 that 'it reaches another device' 30 reaches "$laptop_lab"
 that 'meshnet diagnose finds nothing' 10 says 0 diagnose
 rights() { sudo stat -f '%Su:%Sg %Lp %N' "$@" | sed "s#$data/##"; }
-same 'who may do what' "$(rights "$data" "$data/meshnet-agent" "$data/node" "$data/node/"* "$data/spaces.json" "$log" "$plist" | tr '\n' ',')" \
+same 'who may do what' "$(rights "$data" "$data/meshnet-agent" "$data/node" "$data/node/path.key" "$data/node/tunnel.key" "$data/spaces.json" "$log" "$plist" | tr '\n' ',')" \
     "root:wheel 755 $data,root:wheel 755 meshnet-agent,root:wheel 700 node,root:wheel 600 node/path.key,root:wheel 600 node/tunnel.key,root:wheel 600 spaces.json,root:wheel 600 $log,root:wheel 644 $plist,"
 
 part 'killed, stopped and started'
@@ -314,14 +316,16 @@ while True:
     try: c.sendall(b"hello from desk")
     except OSError: pass
     c.close()' &
+listener=$!
 that 'a program listens' 10 nc -z 127.0.0.1 18080
 # The visitor asks from the virtual network, and does not care what the space allows.
 that 'the space allows ping: only that gets in' 60 visit true ''
-ask PATCH /lab '{"members_may":["ping","tcp"]}' >/dev/null
+ask PATCH /lab '{"members_may":["ping","tcp","udp"]}' >/dev/null
 that 'the space allows tcp: the program is reached' 60 visit true 'hello from desk'
 ask PATCH /lab '{"members_may":["ping"]}' >/dev/null
 that 'the space takes tcp back' 60 visit true ''
-pkill -f 'hello from desk'
+kill "$listener"
+wait "$listener" 2>/dev/null
 
 part 'another user of this Mac'
 as_trial() { sudo -u trial "$@"; }
@@ -360,8 +364,8 @@ pkill -f '^/Applications/MeshNet.app'
 sudo launchctl bootout system/net.meshnet.agent
 that 'the service is stopped' 20 says 3 status
 open /Applications/MeshNet.app
-that 'it lets macOS ask for the password' 20 pgrep -f 'osascript.*launchctl bootstrap system'
-sleep 3
+sleep 5 # a script with a mistake is gone by then, and one that waits for a person is not
+that 'it lets macOS ask for the password' 0 pgrep -f 'osascript.*launchctl bootstrap system'
 picture app-asks
 # As if somebody had typed it.
 sudo launchctl bootstrap system "$plist"

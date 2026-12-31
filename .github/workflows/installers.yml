@@ -154,6 +154,8 @@ jobs:
           packaging/macos/build.sh target/release 2>&1 | tee -a logs/package.txt
       - name: The package without rights
         run: packaging/macos/test.sh 2>&1 | tee logs/without-rights.txt
+      - name: What the app says to macOS
+        run: cargo test --locked -p meshnet-desktop --lib 2>&1 | tee logs/app.txt
       - name: The package for real
         if: ${{ !cancelled() && steps.made.outcome == 'success' }}
         env:

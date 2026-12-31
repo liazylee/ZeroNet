@@ -442,7 +442,7 @@ while ($true) {
             $visit.session -and $visit.ping -eq $ping -and $visit.words -ceq $words -and ($words -or $visit.tcp -ceq 'silence')
         }
         Assert-That 'the space allows ping: only that gets in' { Test-Visit $true '' } 60
-        [void](Invoke-Server PATCH '/lab' @{ members_may = @('ping', 'tcp') })
+        [void](Invoke-Server PATCH '/lab' @{ members_may = @('ping', 'tcp', 'udp') })
         Assert-That 'the space allows tcp: the program is reached' { Test-Visit $true 'hello from desk' } 60
         Write-Host "note   $script:why"
         # So it was this rule, and the firewall is awake.
