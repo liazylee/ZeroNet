@@ -50,6 +50,8 @@ impl Window {
             .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
             .with_download_started_handler(|_, _| false)
             .with_permission_handler(|_| PermissionResponse::Deny)
+            // Or the web view would remember what somebody types, such as the name.
+            .with_general_autofill_enabled(false)
             .with_devtools(false);
         #[cfg(windows)]
         let builder = {
