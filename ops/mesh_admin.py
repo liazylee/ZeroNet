@@ -119,6 +119,13 @@ def show(device):
           device["fingerprint"], device["address"] or "-")
 
 
+def allow(admin, source, destination, service):
+    rule = admin.request("POST", "rules", {
+        "source": source, "destination": destination, "service": service,
+    })
+    print(f"rule {rule['id']} allows {service} from {source} to {destination}")
+
+
 def allow_ping(admin, ids):
     if len(ids) < 2 or len(set(ids)) != len(ids):
         raise ValueError("supply at least two distinct device IDs")
@@ -128,10 +135,7 @@ def allow_ping(admin, ids):
         raise ValueError(f"unapproved or unknown devices {sorted(missing)}")
     # POST returns the existing rule on a retry. Each direction is independent.
     for source, destination in itertools.permutations(ids, 2):
-        rule = admin.request("POST", "rules", {
-            "source": source, "destination": destination, "service": "ping",
-        })
-        print(f"rule {rule['id']} allows ping from {source} to {destination}")
+        allow(admin, source, destination, "ping")
 
 
 def main():
@@ -147,6 +151,10 @@ def main():
     approve.add_argument("fingerprint", help="compare with the device's own screen")
     commands.add_parser("remove").add_argument("id", type=int)
     commands.add_parser("allow-ping").add_argument("ids", type=int, nargs="+")
+    grant = commands.add_parser("allow")
+    grant.add_argument("source", type=int)
+    grant.add_argument("destination", type=int)
+    grant.add_argument("service", help="one service, for example tcp/39862")
     commands.add_parser("remove-rule").add_argument("id", type=int)
     args = parser.parse_args()
     if os.name == "posix" and args.folder.exists() and args.folder.stat().st_mode & 0o022:
@@ -166,6 +174,8 @@ def main():
         show(admin.request("DELETE", f"devices/{args.id}"))
     elif args.command == "allow-ping":
         allow_ping(admin, args.ids)
+    elif args.command == "allow":
+        allow(admin, args.source, args.destination, args.service)
     elif args.command == "remove-rule":
         admin.request("DELETE", f"rules/{args.id}")
         print(f"removed rule {args.id}")

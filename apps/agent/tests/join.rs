@@ -3,7 +3,12 @@
 #[path = "../../control/tests/common/mod.rs"]
 mod common;
 
-use std::{fs, path::Path, process::Command};
+use std::{
+    fs,
+    path::Path,
+    process::{Child, Command},
+    time::Duration,
+};
 
 use common::{TestFolder, TestServer, limits};
 use meshnet_control_domain::{ClientTls, Join};
@@ -59,7 +64,12 @@ async fn the_same_keys_go_from_waiting_to_a_verified_preview_to_removal() {
     let laptop = device("agent-laptop");
     let attempt = |code| join(&laptop.0, &server.join, code);
     let (waiting, _) = attempt(3);
-    assert!(waiting.contains("device 1 is pending"), "{waiting}");
+    assert!(
+        waiting
+            .lines()
+            .any(|line| line.starts_with("device 1 is pending")),
+        "{waiting}"
+    );
     let fingerprint = waiting
         .lines()
         .find_map(|line| line.strip_prefix("device fingerprint: "))
@@ -101,12 +111,60 @@ async fn the_same_keys_go_from_waiting_to_a_verified_preview_to_removal() {
             "missing {expected} in {approved}"
         );
     }
+    // The running agent must lose an existing rule, then exit when removed.
+    let rule_id = answer["id"].as_u64().unwrap();
+    let logs = TestFolder::new("managed-output");
+    fs::create_dir(&logs.0).unwrap();
+    let file = logs.0.join("log");
+    let log = fs::File::create(&file).unwrap();
+    let mut running = Running(
+        Command::new(AGENT)
+            .current_dir(&laptop.0)
+            .args([
+                "connect",
+                ".",
+                &server.join.to_string(),
+                "laptop",
+                "--probe",
+            ])
+            .stderr(log.try_clone().unwrap())
+            .stdout(log)
+            .spawn()
+            .unwrap(),
+    );
+    wait_for(&file, "peers: 1, rules: 1").await;
+    let (status, _) = server
+        .admin("DELETE", &format!("/v1/admin/rules/{rule_id}"), Value::Null)
+        .await;
+    assert_eq!(status, 204);
+    wait_for(&file, "peers: 0, rules: 0").await;
     let (status, answer) = server
         .admin("DELETE", "/v1/admin/devices/1", Value::Null)
         .await;
     assert_eq!(status, 200, "{answer}");
+    wait_for(&file, "403 Forbidden (removed)").await;
+    assert_eq!(running.0.wait().unwrap().code(), Some(1));
     let (_, err) = attempt(1);
     assert!(err.contains("removed"), "{err}");
+}
+
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+async fn wait_for(log: &Path, text: &str) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !fs::read_to_string(log).unwrap().contains(text) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("missing {text}: {}", fs::read_to_string(log).unwrap()));
 }
 
 #[tokio::test]

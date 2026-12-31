@@ -241,3 +241,87 @@ impl card::Card for ManagedCard {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control::Identity;
+    use meshnet_control_domain::{Nonce, Position, snapshot::FORMAT};
+
+    fn example(client: &Client) -> Snapshot {
+        serde_json::from_value(json!({
+            "format": FORMAT, "generation": "9f3c5a0b7d21e846", "version": 5,
+            "request": Nonce::random().to_string(), "issued_at": 1, "lease_seconds": 300,
+            "network": {"name": "home", "prefix": "10.77.0.0/24"},
+            "device": {"name": "desk", "address": "10.77.0.2", "id": 1,
+                "path_id": client.path.id().to_string(), "publishes": ["192.168.10.0/24"]},
+            "peers": [{"name": "laptop", "address": "10.77.0.3", "id": 2,
+                "path_id": Identity::generate().id().to_string(),
+                "tunnel_key": PrivateKey::generate().public_key().to_string()}],
+            "rules": [
+                {"source": 2, "destination": {"gateway": 1, "prefix": "192.168.10.3/32"}, "service": "tcp/22"},
+                {"source": 1, "destination": 2, "service": "ping"}
+            ]
+        })).unwrap()
+    }
+
+    fn client(server: &Identity) -> Client {
+        Client {
+            server: format!("https://localhost:8070#{},public-ca", server.id())
+                .parse()
+                .unwrap(),
+            path: Identity::generate(),
+        }
+    }
+
+    #[test]
+    fn only_the_private_device_rule_survives() {
+        let mut snapshot = example(&client(&Identity::generate()));
+        let accepted = config(&snapshot).unwrap();
+        assert!(accepted.device().publishes.is_empty());
+        assert_eq!(accepted.rules().len(), 1);
+        assert_eq!(accepted.rules()[0].service.to_string(), "ping");
+        snapshot.network.prefix = "11.0.0.0/24".parse().unwrap();
+        snapshot.device.address = "11.0.0.2".parse().unwrap();
+        snapshot.peers[0].address = "11.0.0.3".parse().unwrap();
+        assert!(
+            config(&snapshot)
+                .unwrap_err()
+                .to_string()
+                .contains("private")
+        );
+    }
+
+    #[test]
+    fn renewal_requires_one_signature_the_right_nonce_and_no_rollback() {
+        let server = Identity::generate();
+        let device = client(&server);
+        let snapshot = example(&device);
+        let signed = snapshot.sign(&server);
+        let answer = || {
+            hyper::Response::builder()
+                .header("meshnet-signature", signed.signature.to_string())
+                .body(signed.document.clone())
+                .unwrap()
+        };
+        let held = Some(snapshot.position());
+        let request = snapshot.request;
+        assert_eq!(device.verify(request, answer(), held).unwrap(), snapshot);
+        let mut changed = answer();
+        changed.body_mut().push(b' ');
+        assert!(device.verify(request, changed, held).is_err());
+        let mut duplicate = answer();
+        duplicate.headers_mut().append(
+            "meshnet-signature",
+            signed.signature.to_string().parse().unwrap(),
+        );
+        assert!(device.verify(request, duplicate, held).is_err());
+        assert!(device.verify(Nonce::random(), answer(), held).is_err());
+        assert!(client(&server).verify(request, answer(), held).is_err());
+        let newer = Position {
+            version: 6,
+            ..snapshot.position()
+        };
+        assert!(device.verify(request, answer(), Some(newer)).is_err());
+    }
+}
