@@ -1090,6 +1090,7 @@ dependencies = [
  "meshnet-engine",
  "meshnet-gateway",
  "meshnet-ipam",
+ "meshnet-relay",
  "meshnet-storage",
  "meshnet-telemetry",
  "meshnet-tls",

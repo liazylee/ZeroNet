@@ -29,6 +29,7 @@ windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] 
 
 [dev-dependencies]
 meshnet-control = { path = "../control" }
+meshnet-relay = { path = "../relay" }
 meshnet-storage = { path = "../../crates/storage" }
 meshnet-tls = { path = "../../crates/tls", features = ["server"] }
 

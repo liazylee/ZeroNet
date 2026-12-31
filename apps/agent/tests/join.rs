@@ -2,30 +2,27 @@
 
 #[path = "../../control/tests/common/mod.rs"]
 mod common;
+mod managed;
 
 use std::{
-    fs, io,
+    fs,
     path::Path,
     process::{Child, Command},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicU32, Ordering::Relaxed},
     },
     time::Duration,
 };
 
 use common::{TestFolder, TestServer, limits};
-use meshnet_control_domain::{ClientTls, Identity, Join, Snapshot, snapshot::FORMAT};
+use managed::{Changes, Line, PREFIX, fake_server};
+use meshnet_control_domain::{ClientTls, Identity, Join};
 use meshnet_engine::PrivateKey;
-use meshnet_tls::{Acceptor, Certificate, Fingerprint, Stream};
+use meshnet_tls::Fingerprint;
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
-    net::{TcpListener, TcpStream},
-};
 
 const AGENT: &str = env!("CARGO_BIN_EXE_meshnet-agent");
-const PREFIX: &str = "10.77.0.0/24";
 
 fn server(name: &str) -> TestServer {
     TestServer::start_as(name, PREFIX, &Default::default(), limits(), true)
@@ -243,86 +240,6 @@ async fn an_answer_that_cannot_be_used_stops_the_traffic_and_not_the_agent() {
     running.says_times("using signed snapshot", 2).await;
 }
 
-/// What the fake server says differently from its usual snapshot, and `answer_after_ms`.
-type Changes = Arc<Mutex<Value>>;
-
-/// The real server gives no lease below five minutes and never goes back. This one speaks
-/// the same way, and knows a single device that is always a member.
-async fn fake_server(seconds: u32, changes: Changes) -> Join {
-    static NUMBER: AtomicU32 = AtomicU32::new(0);
-    let number = NUMBER.fetch_add(1, Relaxed);
-    let folder = TestFolder::new(&format!("agent-fake-server-{number}"));
-    let certificate = Certificate::make(&folder.0).unwrap();
-    let key = Identity::generate();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let join = Join {
-        address: listener.local_addr().unwrap().to_string(),
-        server: key.id(),
-        tls: ClientTls::Pinned(vec![certificate.fingerprint()]),
-    };
-    let acceptor = Acceptor::tls(&certificate);
-    tokio::spawn(async move {
-        loop {
-            let (tcp, _) = listener.accept().await.unwrap();
-            // Whoever cuts the line can end this at any point.
-            if let Ok(stream) = acceptor.accept(tcp).await {
-                let changes = changes.lock().unwrap().clone();
-                let _ = answer(stream, &key, seconds, changes).await;
-            }
-        }
-    });
-    join
-}
-
-async fn answer(
-    mut stream: Stream,
-    key: &Identity,
-    lease_seconds: u32,
-    mut changes: Value,
-) -> io::Result<()> {
-    let mut asked = Vec::new();
-    while !asked.windows(4).any(|end| end == b"\r\n\r\n") {
-        if stream.read_buf(&mut asked).await? == 0 {
-            return Ok(());
-        }
-    }
-    let asked = String::from_utf8_lossy(&asked);
-    let (_, proof) = asked.split_once("MeshNet ").unwrap();
-    let proof: Vec<_> = proof.split('.').collect();
-    let (signature, document) = if asked.starts_with("GET") {
-        let wait = changes
-            .as_object_mut()
-            .and_then(|changes| changes.remove("answer_after_ms"));
-        let wait = wait.and_then(|wait| wait.as_u64()).unwrap_or_default();
-        tokio::time::sleep(Duration::from_millis(wait)).await;
-        let mut snapshot = json!({
-            "format": FORMAT, "generation": "9f3c5a0b7d21e846", "version": 1,
-            "request": proof[2], "issued_at": 1, "lease_seconds": lease_seconds,
-            "network": {"name": "home", "prefix": PREFIX},
-            "device": {"id": 1, "name": "laptop", "path_id": proof[0],
-                "address": "10.77.0.2", "publishes": []},
-            "stun_server": null, "relay": null, "peers": [], "rules": []
-        });
-        for (field, value) in changes.as_object().into_iter().flatten() {
-            snapshot[field] = value.clone();
-        }
-        let snapshot: Snapshot = serde_json::from_value(snapshot).unwrap();
-        let signed = snapshot.sign(key);
-        (signed.signature.to_string(), signed.document)
-    } else {
-        let registered = json!({"device": 1, "state": "approved"});
-        ("none".into(), registered.to_string().into_bytes())
-    };
-    let head = format!(
-        "HTTP/1.1 200 OK\r\nconnection: close\r\nmeshnet-signature: {signature}\r\ncontent-length: {}\r\n\r\n",
-        document.len()
-    );
-    stream
-        .write_all(&[head.as_bytes(), &document].concat())
-        .await?;
-    stream.shutdown().await
-}
-
 async fn approve(server: &TestServer, folder: &Path) {
     let (waiting, _) = join(folder, &server.join, 3);
     let fingerprint = waiting
@@ -334,42 +251,6 @@ async fn approve(server: &TestServer, folder: &Path) {
         .admin("POST", "/v1/admin/devices/1/approve", body)
         .await;
     assert_eq!(status, 200, "{answer}");
-}
-
-/// The way to a server, which can be cut.
-struct Line {
-    join: Join,
-    cut: Arc<AtomicBool>,
-}
-
-impl Line {
-    async fn to(server: &Join) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let join = Join {
-            address: listener.local_addr().unwrap().to_string(),
-            ..server.clone()
-        };
-        let (cut, target) = (Arc::new(AtomicBool::new(false)), server.address.clone());
-        let is_cut = Arc::clone(&cut);
-        tokio::spawn(async move {
-            loop {
-                let (mut device, _) = listener.accept().await.unwrap();
-                if is_cut.load(Relaxed) {
-                    continue;
-                }
-                let target = target.clone();
-                tokio::spawn(async move {
-                    let mut server = TcpStream::connect(target).await.unwrap();
-                    let _ = copy_bidirectional(&mut device, &mut server).await;
-                });
-            }
-        });
-        Self { join, cut }
-    }
-
-    fn cut(&self, cut: bool) {
-        self.cut.store(cut, Relaxed);
-    }
 }
 
 struct Running {
