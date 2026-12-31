@@ -486,6 +486,38 @@ fn answer_from_port_80() -> [u8; 20] {
     body
 }
 
+/// The word of a control server may take a right away. If the engine cannot follow, whatever
+/// the reason, the old rules must not live on.
+#[tokio::test]
+async fn where_the_old_config_may_not_stay_a_refused_one_ends_the_agent() {
+    for (what, change) in [
+        ("cannot be read", None),
+        (
+            "the network needs a restart",
+            Some(("10.77.0.0/24", "10.77.0.0/16")),
+        ),
+    ] {
+        let (mut a, b) = (Ready::new("a", 1).await, Ready::new("b", 2).await);
+        a.if_refused = IfRefused::Stop;
+        let ad = a.device.clone();
+        let old = config(&ad, &[&b.known()], RULES);
+        let new = match change {
+            Some((from, to)) => Ok(old.replace(from, to).parse().unwrap()),
+            None => Err(what.into()),
+        };
+        let a = a.start(&old);
+        let card = a.card_in_use.clone();
+        a.reloads.send(new).await.unwrap();
+        let (_, result) = timeout(PATIENCE, a.task).await.unwrap().unwrap();
+        assert!(
+            matches!(result, Err(Failure::Config(_))),
+            "{what}: {result:?}"
+        );
+        assert_eq!(card.strong_count(), 0, "{what}");
+        assert!(a.new_configs.try_recv().is_err(), "{what}");
+    }
+}
+
 #[tokio::test]
 async fn a_full_card_drops_and_the_agent_keeps_working() {
     let (a, b) = (Ready::new("a", 1).await, Ready::new("b", 2).await);

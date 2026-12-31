@@ -20,7 +20,7 @@ pub fn name(space: &Space) -> String {
 /// One word for a table.
 pub fn word(phase: Phase) -> &'static str {
     match phase {
-        Phase::NoSpace => "none",
+        Phase::NoSpace => "in no space",
         Phase::Connecting => "connecting",
         Phase::Waiting => "waiting for the admin",
         Phase::Connected => "connected",
