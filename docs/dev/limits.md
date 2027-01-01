@@ -79,7 +79,7 @@ State of 1.0, 2027-01-01. Delete a line when it is no longer true. The short lis
 **Programs**
 - No known publisher signs the installers. No update by itself, no icon beside the clock, no Windows on ARM, no Intel Macs.
 - Linux packages are for x64 and ARM64, not for 32-bit ARM or MIPS (many cheap routers). `install.sh` needs systemd, OpenRC or procd, so not runit (Void) or SysV init (Devuan).
-- ARM64 was tried in emulated machines only, never on a real board. The page of the admin offers the x64 package only.
+- ARM64 was tried in emulated machines only, never on a real board.
 - With OpenRC and procd the agent is root without the limits that our systemd unit sets. `meshnet` still advises `systemctl` there.
 - Going back after a failed upgrade starts and enables the service also if somebody had switched it off. On OpenWrt, `install.sh` also commits changes of the firewall that the admin had not committed yet. If OpenRC's `supervise-daemon` was killed, the orphaned agent must be ended by hand before an upgrade.
 - A new firmware of OpenWrt (`sysupgrade`) removes the programs and `kmod-tun`, and the keys unless `/etc/meshnet-agent` stands in `/etc/sysupgrade.conf`.

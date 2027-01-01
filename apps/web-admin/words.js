@@ -152,12 +152,22 @@ const WORDS = {
     "Come back here, compare the fingerprint, and approve it.",
     "回到本页面，核对指纹后批准。",
   ],
-  linux_get: ["Run this one command on the device:", "在设备上运行这一行命令："],
+  linux_get: [
+    "Run the one command for the device's CPU. uname -m says x86_64 for x64, aarch64 for ARM64.",
+    "按设备的处理器选一行命令运行。uname -m 显示 x86_64 就用 x64，显示 aarch64 就用 ARM64。",
+  ],
+  linux_get_root: [
+    "The same packages, for systems without curl and sudo. Run one command as root.",
+    "安装包相同，用于没有 curl 和 sudo 的系统。以 root 登录后选一行运行。",
+  ],
   linux_unpacked: [
     "Unpack the MeshNet package on the device, and run this beside the folder:",
     "在设备上解开 MeshNet 安装包，在解开的位置运行：",
   ],
-  linux_installed: ["If MeshNet is installed there already:", "如果已经安装过 MeshNet："],
+  linux_installed: [
+    "If MeshNet is installed on a Linux device already (as root, leave out sudo):",
+    "如果 Linux 设备上已经安装过 MeshNet（用 root 登录时去掉 sudo）：",
+  ],
   copy: ["Copy", "复制"],
   copied: ["Copied", "已复制"],
   no_public_join: [

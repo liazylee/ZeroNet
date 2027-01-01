@@ -689,7 +689,21 @@ function membersTable(page, { devices, keyLetsIn }, replaceKey) {
 }
 
 /// What is on this server for people to download. It is there only if a proxy serves it.
-const FILES = { windows: "MeshNet-Setup.exe", macos: "MeshNet.pkg", linux: "meshnet-linux-x64.tar.gz" };
+const FILES = {
+  windows: "MeshNet-Setup.exe",
+  macos: "MeshNet.pkg",
+  linux_x64: "meshnet-linux-x64.tar.gz",
+  linux_arm64: "meshnet-linux-arm64.tar.gz",
+};
+/// One package for each CPU, whatever the distribution.
+const LINUX_CPUS = { linux_x64: "x64 (Intel, AMD)", linux_arm64: "ARM64" };
+/// Alpine and OpenWrt come without curl and sudo. There /tmp is used, as the disk of a router is small.
+const LINUX_KINDS = [
+  ["Linux: Debian, Ubuntu, Rocky Linux", "linux_get", (url, file, key) =>
+    `curl -fO ${url} && tar xzf ${file} && sudo ./meshnet/install.sh ${key}`],
+  ["Linux: Alpine, OpenWrt", "linux_get_root", (url, file, key) =>
+    `cd /tmp && wget -O ${file} ${url} && tar xzf ${file} && ./meshnet/install.sh ${key}`],
+];
 let downloads;
 const findDownloads = () =>
   (downloads ??= Promise.all(
@@ -772,9 +786,21 @@ function addDevice({ join, admission }, key, problem, found) {
       ? h("a", { className: "button", href: found[system], download: "" }, say("download_for", text))
       : null;
   const nothing = !found.windows && !found.macos;
-  const install = found.linux
-    ? `curl -fO ${location.origin}${found.linux} && tar xzf ${FILES.linux} && sudo ./meshnet/install.sh ${key}`
-    : `sudo ./meshnet/install.sh ${key}`;
+  const cpus = Object.keys(LINUX_CPUS).filter((system) => found[system]);
+  const linux = cpus.length
+    ? LINUX_KINDS.flatMap(([title, help, command]) => [
+        h("h3", {}, title),
+        h("p", { className: "help" }, say(help)),
+        ...cpus.flatMap((system) => [
+          h("small", {}, LINUX_CPUS[system]),
+          copyable(command(location.origin + found[system], FILES[system], key)),
+        ]),
+      ])
+    : [
+        h("h3", {}, "Linux"),
+        h("p", { className: "help" }, say("linux_unpacked")),
+        copyable(`sudo ./meshnet/install.sh ${key}`),
+      ];
   return [
     warning,
     h("h3", {}, say("space_key")),
@@ -788,7 +814,7 @@ function addDevice({ join, admission }, key, problem, found) {
         "li",
         {},
         say("step_get"),
-        h("div", { className: "buttons" }, link("windows", "Windows"), link("macos", "macOS")),
+        h("div", { className: "buttons" }, link("windows", "Windows"), link("macos", "macOS (Apple silicon)")),
         nothing ? h("p", { className: "help" }, say("no_downloads")) : null,
         ["macos", "windows"].map((system) =>
           found[system] || nothing ? h("p", { className: "help" }, say(`unsigned_${system}`)) : null,
@@ -797,9 +823,12 @@ function addDevice({ join, admission }, key, problem, found) {
       h("li", {}, say("step_paste")),
       admission === "approval" ? h("li", {}, say("step_approve")) : null,
     ),
-    h("h3", {}, "Linux"),
-    h("p", { className: "help" }, say(found.linux ? "linux_get" : "linux_unpacked")),
-    copyable(install),
+    ...linux,
+    h(
+      "div",
+      { className: "buttons" },
+      cpus.map((system) => link(system, `Linux ${LINUX_CPUS[system]}`)),
+    ),
     h("p", { className: "help" }, say("linux_installed")),
     copyable(`sudo meshnet join ${key}`),
   ];
