@@ -51,6 +51,8 @@ tar -C "$work" -xzf "$archive"
 installer=$work/meshnet/install.sh
 same 'the archive' "$(ls "$work/meshnet" | tr '\n' ' ')" 'install.sh license.txt meshnet meshnet-agent third-party-licenses.txt '
 
+echo "note   it needs $(objdump -T "$work/meshnet/meshnet" "$work/meshnet/meshnet-agent" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -n 1)"
+
 part 'a folder for programs in which everybody may write'
 # GitHub's computers have it like that.
 sudo chmod 777 /usr/local/bin

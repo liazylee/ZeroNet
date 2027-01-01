@@ -280,6 +280,7 @@ packaging/linux/test.sh
 | On Windows the service starts again 5 and 15 seconds after it was killed, a pause ends with its restart, and there is always one card and one firewall rule, or none | The same |
 | From the virtual network, a program on Windows is reached if the space allows it and not otherwise. Without our firewall rule Windows itself keeps it out | The same, with a member that ignores the rules |
 | On Windows an ordinary user gives commands and starts the service, but does not stop or change it, read its folder, or take its place while it is stopped. A login by the network and a service with an account of its own may not give commands | The same |
+| `install.sh` with one key, twice, after `kill -9`, and removing it with and without the keys. It refuses a folder for programs in which everybody may write. An ordinary user only looks | The same trial with Ubuntu 24.04 and its own systemd |
 | On macOS the card under the service, also with another address in another space. The person at the screen gives commands, another user only looks | The same trial with macOS 15 and 26 |
 
 To see that the tests notice something, we removed 20 safeguards from a copy, one at a time: the look at who asks, the wait for the new server's yes, the end of an engine that cannot take a new version, the minute after a refusal, the rights of the pipe, and others. Each time a test failed.
