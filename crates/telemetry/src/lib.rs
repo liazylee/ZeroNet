@@ -21,8 +21,9 @@ mod text;
 
 pub use command::{Command, Joining, Phase, Refused, RefusedKind, Reply, Space, State, ThisDevice};
 pub use document::{
-    Agent, Clash, Device, Direction, Dropped, Lan, LanState, Overlap, Packets, Path, Peer, Relay,
-    RelayProblem, RelayProblemKind, RelayState, SILENT_AFTER, Session, Status, Traffic, Version,
+    Agent, Clash, Device, Direction, Dropped, Lan, LanState, MappingProtocol, Overlap, Packets,
+    Path, Peer, PortMapping, Relay, RelayProblem, RelayProblemKind, RelayState, SILENT_AFTER,
+    Session, Status, Traffic, Version,
 };
 pub use lines::Lines;
 pub use local::{

@@ -32,7 +32,7 @@ use meshnet_control_domain::{
 use meshnet_engine::Keys;
 use meshnet_telemetry::{Lines, printable};
 use meshnet_tls::Connector;
-use tokio::{net::TcpStream, runtime, task::JoinSet, time::timeout};
+use tokio::{net::TcpStream, runtime, sync::watch, task::JoinSet, time::timeout};
 
 use managed::{CardKind, Membership, News, Owner, StatusPlace};
 
@@ -127,6 +127,8 @@ pub(super) fn join(
             say: say.clone(),
             held: Rc::default(),
             our_address: &our_address,
+            // Only the service and a config file can be told otherwise.
+            map_port: watch::channel(false).1,
         };
         let result = membership.keep(None, stop).await;
         log.flush();

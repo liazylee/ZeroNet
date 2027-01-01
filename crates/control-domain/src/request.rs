@@ -24,6 +24,10 @@ impl Nonce {
         getrandom::fill(&mut bytes).expect("the operating system must provide random bytes");
         Self(bytes)
     }
+
+    pub fn to_bytes(self) -> [u8; 16] {
+        self.0
+    }
 }
 
 impl fmt::Display for Nonce {

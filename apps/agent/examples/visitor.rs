@@ -98,6 +98,7 @@ async fn visit(
         started,
         listening: endpoint.local_address(),
         public_address: endpoint.public_address(),
+        port_mapping: watch::channel(None).1,
         networks,
     });
     let (send, from_us) = mpsc::unbounded_channel();

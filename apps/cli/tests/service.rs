@@ -11,8 +11,8 @@ use std::{
 };
 
 use meshnet_telemetry::{
-    Command, CommandListener, Joining, Location, Phase, Refused, RefusedKind, Reply, Space, State,
-    Status, ThisDevice, serve_commands,
+    Command, CommandListener, Joining, Location, MappingProtocol, Phase, PortMapping, Refused,
+    RefusedKind, Reply, Space, State, Status, ThisDevice, serve_commands,
 };
 use tokio::task::{AbortHandle, block_in_place};
 
@@ -125,6 +125,7 @@ fn state(phase: Phase) -> State {
             name: "desk".into(),
             fingerprint: Some(FINGERPRINT.into()),
         },
+        map_port: false,
         status: (phase == Phase::Connected).then(healthy),
     }
 }
@@ -259,8 +260,10 @@ async fn a_list_that_cannot_be_read_is_not_an_empty_one() {
     };
     let service = Service::start_with(vec![damaged], Some(refused));
     let (_, status, _) = service.meshnet(&["status"]);
-    let (code, text, _) = service.meshnet(&["spaces"]);
-    assert_eq!((code, &text), (1, &status));
+    for question in ["spaces", "port-mapping"] {
+        let (code, text, _) = service.meshnet(&[question]);
+        assert_eq!((code, &text), (1, &status));
+    }
     for words in [
         &["pause"][..],
         &["resume"],
@@ -352,6 +355,85 @@ async fn a_refusal_is_said_in_the_services_words_and_not_with_the_key() {
             assert!(error.contains("sudo meshnet join <key>"), "{error}");
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_port_at_the_router_is_switched_and_explained() {
+    let with = |mapping: Option<PortMapping>| {
+        let mut state = state(Phase::Connected);
+        state.map_port = true;
+        state.status.as_mut().unwrap().device.port_mapping = mapping;
+        state
+    };
+    let open = PortMapping::Open {
+        address: "203.0.113.2:41000".parse().unwrap(),
+        protocol: MappingProtocol::Pcp,
+    };
+    // It waits for what the router says.
+    let service = Service::start(vec![
+        with(None),
+        with(Some(PortMapping::Asking)),
+        with(Some(open)),
+    ]);
+    let (code, text, error) = service.meshnet(&["port-mapping", "on"]);
+    assert_eq!((code, error.as_str()), (0, ""));
+    assert_eq!(service.heard(), [Command::MapPort { on: true }]);
+    assert!(
+        text.starts_with("Port mapping is on. The router passes on 203.0.113.2:41000"),
+        "{text}"
+    );
+    assert!(text.contains("meshnet port-mapping off"), "{text}");
+    let (_, text, _) = service.meshnet(&["port-mapping"]);
+    assert!(text.contains("passes on 203.0.113.2:41000"), "{text}");
+    assert_eq!(service.heard(), [], "only a question");
+    let (_, text, _) = service.meshnet(&["status"]);
+    assert!(text.contains("\nport     the router passes on"), "{text}");
+
+    // That it does not work here is no mistake of whoever has switched it on.
+    let why = "the router does not answer".into();
+    let service = Service::start(vec![with(Some(PortMapping::Failed { why }))]);
+    let (code, text, _) = service.meshnet(&["port-mapping", "on"]);
+    assert_eq!(code, 0);
+    assert!(
+        text.contains("does not work here: the router does not answer.\nswitch on PCP"),
+        "{text}"
+    );
+
+    let service = Service::start(vec![alone()]);
+    let (code, text, _) = service.meshnet(&["port-mapping", "off"]);
+    assert_eq!(
+        (code, service.heard()),
+        (0, vec![Command::MapPort { on: false }])
+    );
+    assert!(text.starts_with("Port mapping is off"), "{text}");
+    let waiting = State {
+        map_port: true,
+        ..alone()
+    };
+    let (_, text, _) = Service::start(vec![waiting]).meshnet(&["port-mapping", "on"]);
+    assert!(
+        text.contains("as soon as this device is connected"),
+        "{text}"
+    );
+    let (code, text, _) = service.meshnet(&["port-mapping", "--json"]);
+    let read: State = serde_json::from_str(&text).unwrap();
+    assert_eq!((code, read.map_port), (0, false));
+}
+
+/// A service from before there was this command.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_service_is_named_as_the_reason() {
+    let refused = Refused {
+        kind: RefusedKind::NotUnderstood,
+        text: "this service does not know such a command".into(),
+    };
+    let service = Service::start_with(vec![state(Phase::Connected)], Some(refused));
+    let (code, text, error) = service.meshnet(&["port-mapping", "on"]);
+    assert_eq!((code, text.as_str()), (1, ""));
+    assert!(
+        error.starts_with("error: this service does not know such a command. It is older than"),
+        "{error}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

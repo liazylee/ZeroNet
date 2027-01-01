@@ -1,7 +1,7 @@
 //! The document in words. Names in it are [`Text`](meshnet_telemetry::Text), which is safe
 //! to print.
 
-use meshnet_telemetry::{Path, Peer, RelayState, Session, State, Status};
+use meshnet_telemetry::{Path, Peer, PortMapping, RelayState, Session, State, Status};
 
 use crate::{Places, diagnose, phase, shell};
 
@@ -45,6 +45,9 @@ pub fn status(status: &Status, state: Option<&State>, places: &Places) -> String
             None => format!("{}, public address not known", device.listen),
         },
     );
+    if let Some(mapping) = &device.port_mapping {
+        line("port", port_mapping(mapping));
+    }
     line("peers", peer_summary(&status.peers));
     for lan in &status.lans {
         line("network", format!("{} {lan}", lan.network));
@@ -68,6 +71,17 @@ pub fn status(status: &Status, state: Option<&State>, places: &Places) -> String
         ));
     }
     lines.join("\n")
+}
+
+/// What came of asking the router.
+pub fn port_mapping(mapping: &PortMapping) -> String {
+    match mapping {
+        PortMapping::Asking => "the router is asked to pass one on".into(),
+        PortMapping::Open { address, protocol } => {
+            format!("the router passes on {address} to this device ({protocol})")
+        }
+        PortMapping::Failed { why } => format!("not passed on: {why}"),
+    }
 }
 
 fn relay(status: &Status) -> String {

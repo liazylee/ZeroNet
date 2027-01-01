@@ -318,6 +318,22 @@ async fn it_runs_without_a_space_and_says_what_is_wrong_with_a_command() {
     assert_eq!(state.device.fingerprint, Some(fingerprint));
 }
 
+/// In no space, so that the real router of this computer is asked for nothing.
+#[tokio::test]
+async fn whether_the_router_is_asked_is_remembered() {
+    let mut service = Service::start("port").await;
+    assert!(!service.does(Command::Look).await.map_port);
+    service.does(Command::MapPort { on: false }).await;
+    assert!(!service.spaces_file().exists(), "that was no news");
+    for on in [true, false] {
+        assert_eq!(service.does(Command::MapPort { on }).await.map_port, on);
+        service.restart().await;
+        let state = service.does(Command::Look).await;
+        assert_eq!((state.map_port, state.phase), (on, Phase::NoSpace));
+    }
+    assert!(service.log().contains("says: MapPort(on)"));
+}
+
 /// With the real control server, from the first question to the end.
 #[tokio::test]
 async fn a_device_joins_waits_connects_pauses_and_leaves() {
@@ -346,6 +362,7 @@ async fn a_device_joins_waits_connects_pauses_and_leaves() {
     assert_eq!(state.why, None);
     assert_eq!(state.space.unwrap().name, Some("home".into()));
     assert_eq!(status.device.address.to_string(), "10.77.0.2");
+    assert_eq!(status.device.port_mapping, None, "nobody has asked for it");
     let state = service
         .until(|state| state.device.name == "office-desk".into())
         .await;
@@ -1069,6 +1086,8 @@ async fn a_signal_ends_it_and_its_places_are_gone() {
 /// a network of its own, where nothing leads outside.
 #[cfg(target_os = "linux")]
 mod card {
+    use meshnet_telemetry::PortMapping;
+
     use super::*;
 
     fn ip(arguments: &str) -> String {
@@ -1146,6 +1165,19 @@ mod card {
         ip("link del st15");
         service.connected().await;
         assert_eq!(card(), "10.77.0.2/24");
+
+        // At once, and without a new connection. There is no router in this network.
+        let connections = || service.log().matches("using signed snapshot").count();
+        let before = connections();
+        let found = |state: &State| state.status.as_ref()?.device.port_mapping.clone();
+        service.does(Command::MapPort { on: true }).await;
+        let has_failed = |state: &State| matches!(found(state), Some(PortMapping::Failed { .. }));
+        let state = service.until(has_failed).await;
+        assert!(state.map_port);
+        service.says("port mapping: there is no router", 1).await;
+        service.does(Command::MapPort { on: false }).await;
+        service.until(|state| found(state).is_none()).await;
+        assert_eq!(connections(), before);
 
         // Without the card, programs would send what is for the space out unencrypted.
         let swallows = || {

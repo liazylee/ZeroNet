@@ -91,6 +91,43 @@ pub fn routes_into(own_card: &str) -> io::Result<BTreeSet<Prefix>> {
     Ok(ours.map(|network| network.prefix).collect())
 }
 
+/// The router on the way to the internet. `None` without one, also if that way needs none.
+pub fn default_router() -> io::Result<Option<Ipv4Addr>> {
+    Ok(router_among(&RouteManager::new()?.list()?))
+}
+
+fn router_among(routes: &[Route]) -> Option<Ipv4Addr> {
+    let everywhere = routes.iter().filter(|route| {
+        route.destination() == IpAddr::V4(Ipv4Addr::UNSPECIFIED)
+            && route.prefix() == 0
+            && leads_somewhere(route)
+            && is_for_every_packet(route)
+    });
+    match everywhere.min_by_key(|route| metric(route))?.gateway()? {
+        IpAddr::V4(router) if !router.is_unspecified() => Some(router),
+        _ => None,
+    }
+}
+
+/// Of the route alone. Windows adds another number for each card, which our library does not say.
+#[cfg(not(target_os = "macos"))]
+fn metric(route: &Route) -> u32 {
+    route.metric().unwrap_or(0)
+}
+
+#[cfg(target_os = "macos")]
+fn metric(_: &Route) -> u32 {
+    0
+}
+
+/// And does not throw them away.
+fn is_for_every_packet(route: &Route) -> bool {
+    #[cfg(target_os = "macos")]
+    return !route.if_scope() && route.kind() == route_manager::RouteKind::Unicast;
+    #[cfg(not(target_os = "macos"))]
+    return throws_away(route).is_none();
+}
+
 fn all_networks() -> io::Result<Vec<LocalNetwork>> {
     let routes = RouteManager::new()?.list()?;
     Ok(routes.iter().filter_map(from_route).collect())
@@ -225,6 +262,33 @@ mod tests {
         assert_eq!(reach(route("192.168.1.0", 24)), Reach::Attached);
         assert_eq!(reach(through("0.0.0.0")), Reach::Attached);
         assert_eq!(reach(through("192.168.1.1")), Reach::Router);
+    }
+
+    #[test]
+    fn the_router_is_where_everything_else_goes() {
+        let to =
+            |prefix, router: &str| route("0.0.0.0", prefix).with_gateway(router.parse().unwrap());
+        let home = Some(Ipv4Addr::new(192, 168, 1, 1));
+        assert_eq!(router_among(&[]), None);
+        let lan = route("192.168.1.0", 24);
+        assert_eq!(
+            router_among(&[lan, to(1, "10.8.0.1"), to(0, "192.168.1.1")]),
+            home
+        );
+        // Another VPN takes everything, and there is no router on that way.
+        assert_eq!(router_among(&[route("0.0.0.0", 0)]), None);
+        assert_eq!(router_among(&[to(0, "0.0.0.0")]), None);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let routes = [(600, "10.0.0.1"), (100, "192.168.1.1"), (9999, "10.9.0.1")]
+                .map(|(metric, router)| to(0, router).with_metric(metric));
+            assert_eq!(router_among(&routes), home);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let hole = route("0.0.0.0", 0).with_kind(route_manager::RouteKind::Unreachable);
+            assert_eq!(router_among(&[hole, to(0, "192.168.1.1")]), home);
+        }
     }
 
     #[cfg(target_os = "linux")]

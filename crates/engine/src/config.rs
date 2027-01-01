@@ -48,6 +48,9 @@ pub struct Connection {
     pub listen: SocketAddr,
     pub stun_server: Option<SocketAddr>,
     pub relay: Option<Relay>,
+    /// Ask the router to pass on our UDP port. Only if somebody says so here.
+    #[serde(default)]
+    pub map_port: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -296,6 +299,7 @@ impl Default for Connection {
             listen: any_port(),
             stun_server: None,
             relay: None,
+            map_port: false,
         }
     }
 }

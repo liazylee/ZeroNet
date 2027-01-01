@@ -134,6 +134,7 @@ impl Ready {
             started: Instant::now(),
             listening: address,
             public_address: endpoint.public_address(),
+            port_mapping: latest::channel(None).1,
             networks: found,
         });
         let parts = Parts {

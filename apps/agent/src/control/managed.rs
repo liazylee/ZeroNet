@@ -39,6 +39,7 @@ use tokio::{
 };
 
 use super::{Client, Error, Grant, PATIENCE, Refused};
+use crate::port_mapping::Mapper;
 
 pub(crate) const ASK_EVERY: Duration = Duration::from_secs(5);
 /// After this, whoever waits wants to know why nothing happens.
@@ -209,6 +210,9 @@ pub(crate) struct Membership<'a, O, S> {
     /// Of the last card that this program has made, for whatever network. It is no obstacle
     /// for the next one.
     pub(crate) our_address: &'a Cell<Option<Ipv4Addr>>,
+    /// Whether the router should be asked to pass on our port. That is for whoever sits at this
+    /// computer to say, and never for the control server.
+    pub(crate) map_port: watch::Receiver<bool>,
 }
 
 /// Why nothing passes any more.
@@ -447,12 +451,14 @@ impl<O: Owner, S: Fn(String) + Clone + Send + Sync + 'static> Membership<'_, O, 
         let endpoint = crate::endpoint(&config, self.client.path.clone()).await?;
         self.describe(&grant.snapshot, &config);
         self.owner.hears(News::Connected(&grant.snapshot))?;
+        let mapper = Mapper::start(&endpoint, self.map_port.clone(), self.say.clone());
         let (found, networks) = watch::channel(Found::default());
         let own = config.device().clone();
         let sources = Sources {
             started: self.started,
             listening: endpoint.local_address(),
             public_address: endpoint.public_address(),
+            port_mapping: mapper.found(),
             networks,
         };
         let mut server = None;
@@ -518,6 +524,7 @@ impl<O: Owner, S: Fn(String) + Clone + Send + Sync + 'static> Membership<'_, O, 
             // The place is free when this returns, so before the next round needs it.
             let _ = server.await;
         }
+        mapper.stop().await;
         Ok(match (refused.into_inner(), next.into_inner(), result) {
             (Some(error), ..) => Over::Refused(error),
             (None, _, Ok(())) => Over::Stopped,
@@ -745,6 +752,18 @@ mod tests {
                 .to_string()
                 .contains("private")
         );
+    }
+
+    /// Whoever runs a space has no say in what the router at home lets in.
+    #[test]
+    fn no_snapshot_has_the_router_asked() {
+        let snapshot = example(&client(&Identity::generate()));
+        assert!(!config(&snapshot).unwrap().connection().map_port);
+        for place in ["", "/network", "/device"] {
+            let mut document = serde_json::to_value(&snapshot).unwrap();
+            document.pointer_mut(place).unwrap()["map_port"] = json!(true);
+            assert!(serde_json::from_value::<Snapshot>(document).is_err());
+        }
     }
 
     /// 43 letters are also what a key looks like without its "=".

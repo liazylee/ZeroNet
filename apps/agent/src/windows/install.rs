@@ -585,6 +585,7 @@ mod tests {
                     name: "desk".into(),
                     fingerprint: None,
                 },
+                map_port: false,
                 status: None,
             })
         }

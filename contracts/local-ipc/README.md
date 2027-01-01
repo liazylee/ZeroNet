@@ -45,7 +45,8 @@ On Windows, open the pipe **for reading only** (`GENERIC_READ`), or you get "acc
     "card": "meshnet0",
     "listen": "0.0.0.0:41000",
     "stun_server": "10.1.0.1:3478",
-    "public_address": "10.1.0.2:41000"
+    "public_address": "10.1.0.2:41000",
+    "port_mapping": null
   },
   "relay": {
     "address": "10.1.0.1:8080",
@@ -107,6 +108,7 @@ On Windows, open the pipe **for reading only** (`GENERIC_READ`), or you get "acc
 | `version` | Always `1`. If it is another number, stop: fields have another meaning |
 | `agent.config_refused` | The config file was changed and cannot be used; the last good one is in force. The reason is only in the agent's log |
 | `device` | This computer. `stun_server` and `public_address` may be `null`. `public_address` is what the STUN server last said, and `null` again when it has not answered for a minute |
+| `device.port_mapping` | `null`, also if it is missing, unless somebody has switched on that the router is asked to pass on the UDP port of this device. Then `{"state": "asking"}`; `{"state": "open", "address": "203.0.113.2:41000", "protocol": "pcp"}`, where `protocol` can also be `nat_pmp`: what arrives at that address of the router comes to this device, and peers are told so; or `{"state": "failed", "why": "..."}`, for people. After a failure it is tried again by itself |
 | `relay` | `null` if none is configured. `state`: `connected` or `not_connected`, both with `for_seconds`, or `unknown`, which happens only without peers |
 | `relay.problem` | Only with `not_connected`: `null` before the first failure, then `{"kind": "unreachable", "text": "cannot connect: ..."}` about the last one. The kinds are below, the text is for people. It never contains the fingerprint that was shown, because that may be an attacker's |
 | `peers[].path` | Where packets go now: `{"kind": "relay"}`, `{"kind": "direct", "address": ...}`, or `null` for nowhere. **It does not say that the peer is there** |
@@ -157,6 +159,7 @@ How a program tells the service to join, leave or pause, and asks for its state.
 | `{"do":"leave"}` | Forgets the space in use, or with `"space":"3f0a..."` another one from the list. The keys of the device stay. A space that is joining takes the place of the one in use at once, and a pause ends |
 | `{"do":"pause"}` | Nothing passes until `resume`, or until the service starts again. A restart of the computer does that. On Windows, shutting down and switching on again may not: Windows can put a service to sleep in place of ending it |
 | `{"do":"resume"}` | |
+| `{"do":"map_port","on":true}` | From now on the service asks the home router to pass on one UDP port to this device (PCP or NAT-PMP), in every space and also after a restart. With `false`, it tells the router to stop that, and never asks again. No connection is interrupted. This needs no space. Nobody else can switch it on, also not the control server |
 
 The answer to each of them:
 
@@ -173,6 +176,7 @@ The answer to each of them:
     "joining": null,
     "spaces": [{ "id": "0101010101010101", "name": null, "server": "mesh.example.org:443" }],
     "device": { "name": "desk", "fingerprint": "0bfc-3b74-63db-366b-49de" },
+    "map_port": false,
     "status": null
   }
 }
@@ -188,6 +192,7 @@ The answer to each of them:
 | `joining` | `null`, or `{"space": {...}, "phase": "waiting", "for_seconds": 3, "why": "..."}`: a space that takes the place of the one in use as soon as it lets this device in. Its phase is `connecting`, `waiting`, `refused` or `failed`. Without a space in use, the new one is `space` from the beginning |
 | `spaces` | All that this device remembers, also those two |
 | `device.fingerprint` | For the admin to compare. `null` until the device has keys |
+| `map_port` | Whether the router is asked to pass on a port, see the command. What came of it is `status.device.port_mapping`. If it is missing, the service is older, and never asks |
 | `status` | The [document above](#the-document) while the phase is `connected`, otherwise `null` |
 
 | `phase` | Meaning |

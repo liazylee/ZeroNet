@@ -1,6 +1,7 @@
 //! Commands for a device, both before and after it has a config file.
 
 mod control;
+mod port_mapping;
 mod service;
 #[cfg(windows)]
 mod windows;
@@ -26,9 +27,13 @@ use meshnet_agent::{
 use meshnet_connectivity::{ClientTls, Endpoint, EndpointConfig, PathConfig, RelayConfig};
 use meshnet_engine::{Config, Engine, Keys, PeerChanges};
 use meshnet_telemetry::{Lines, Listener, Location, printable, serve};
-use tokio::{runtime::Runtime, sync::mpsc};
+use tokio::{
+    runtime::Runtime,
+    sync::{mpsc, watch},
+};
 
 use control::managed::CardKind;
+use port_mapping::Mapper;
 use service::{
     Options,
     spaces::{self, Entry},
@@ -398,10 +403,13 @@ async fn join(file: &Path, place: &Location, log: Lines) -> Result<(), String> {
 
     let (reloads, reload_queue) = mpsc::channel(1);
     let watcher = tokio::spawn(config_file::watch(file, text, LOOK_EVERY, reloads));
+    let (_, map_port) = watch::channel(config.connection().map_port);
+    let mapper = Mapper::start(&endpoint, map_port, say.clone());
     let (status, latest_status) = Publisher::new(Sources {
         started,
         listening,
         public_address: endpoint.public_address(),
+        port_mapping: mapper.found(),
         networks: lans.found(),
     });
     // Carrying traffic matters more than being asked about it.
@@ -429,7 +437,7 @@ async fn join(file: &Path, place: &Location, log: Lines) -> Result<(), String> {
         // The socket is gone when this returns, so before the next agent can have the card.
         let _ = server.await;
     }
-    lans.stop().await;
+    tokio::join!(lans.stop(), mapper.stop());
     drop(card);
     say(format!("total {totals}"));
     say(format!("stopped, card {} removed", card::NAME));

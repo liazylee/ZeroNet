@@ -43,6 +43,9 @@ pub(crate) struct Spaces {
     in_use: Option<Entry>,
     joining: Option<Entry>,
     others: Vec<Entry>,
+    /// Whether the router is asked to pass on a port. Not in files from before there was this.
+    #[serde(default)]
+    map_port: bool,
 }
 
 impl Default for Spaces {
@@ -52,6 +55,7 @@ impl Default for Spaces {
             in_use: None,
             joining: None,
             others: Vec::new(),
+            map_port: false,
         }
     }
 }
@@ -71,6 +75,14 @@ impl Spaces {
 
     pub(crate) fn joining(&self) -> Option<&Entry> {
         self.joining.as_ref()
+    }
+
+    pub(crate) fn map_port(&self) -> bool {
+        self.map_port
+    }
+
+    pub(crate) fn set_map_port(&mut self, on: bool) {
+        self.map_port = on;
     }
 
     /// Each space once.
@@ -380,6 +392,17 @@ pub(crate) mod tests {
             let mode = |path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
             assert_eq!((mode(&folder), mode(&file)), (0o700, 0o600));
         }
+
+        // A file from before there was this setting is a whole one.
+        let good = fs::read_to_string(&file).unwrap();
+        let older = good.replace(",\n  \"map_port\": false", "");
+        assert_ne!(older, good);
+        fs::write(&file, older).unwrap();
+        let mut spaces = Spaces::read(&folder).unwrap().unwrap();
+        assert!(spaces.in_use().is_some() && !spaces.map_port());
+        spaces.set_map_port(true);
+        spaces.write(&folder).unwrap();
+        assert_eq!(Spaces::read(&folder), Ok(Some(spaces)));
 
         let good = fs::read_to_string(&file).unwrap();
         let key = entry.key.to_string();
