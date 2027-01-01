@@ -10,7 +10,7 @@ Three scripts that install, upgrade and remove MeshNet with all rights, and look
 | `windows-user.ps1` | Its part for an ordinary user who is logged in |
 | `window.mjs` | Reads the window of the app, and presses its buttons. Only on Windows |
 | `macos.sh` | The trial on macOS, as the user at the screen, with `sudo` that asks nothing |
-| `linux.sh` | The trial of the archive for Linux, with systemd, as an ordinary user with such a `sudo`. Not from an older version |
+| `linux.sh` | The trial of the archive for Linux, with systemd (other systems: [`tests/platform/linux`](../platform/linux/README.md)), as an ordinary user with such a `sudo`. Not from an older version |
 | `common.sh` | What the last two share |
 | `server.mjs` | A control server with two spaces, a relay and other devices, on the same computer |
 

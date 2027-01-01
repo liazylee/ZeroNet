@@ -104,7 +104,8 @@ Since 1.0 (2027-01-01) `docs/guide` is for the owner, in Chinese, and `docs/dev`
 ## 0018 Linux programs with their own C library
 
 Agent and command are built with musl, so one package runs on old and small systems. The size was never what stopped them: with glibc the programs did not start on Debian 11, Ubuntu 20.04, Rocky 8, Alpine and OpenWrt. Costs 0.13 MB and a fifth of the speed by relay, which is still a gigabit. Server and relay stay with glibc: they run on one known computer, and a relay with musl was another 15% slower.
-**Rejected:** building against an old glibc (not for Alpine and OpenWrt), a package for each distribution.
+One package for each CPU, and `install.sh` adapts: it asks which service manager runs (systemd, OpenRC, procd), never for the name of the distribution. On OpenWrt it opens the firewall for the card, as on Windows: the rules of the space have decided already, and without it nobody could reach the router.
+**Rejected:** building against an old glibc (not for Alpine and OpenWrt), a package for each distribution, starting without a service manager (nothing would start it again).
 **Again if** the speed of a real device is limited by this; then first try another allocator.
 
 ## 0019 Direct paths: what others have proven, and no more

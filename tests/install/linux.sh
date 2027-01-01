@@ -2,7 +2,7 @@
 # Installs and removes MeshNet for real, with systemd and a card, and looks from outside at what a
 # person would rely on. It stops at nothing: it removes the MeshNet of this computer with its keys.
 # Only for computers that are thrown away afterwards. README.md here says how to run it.
-#   linux.sh <programs> <meshnet-linux-x64.tar.gz> <folder for logs>
+#   linux.sh <programs> <meshnet-linux-....tar.gz> <folder for logs>
 # <programs>  has meshnet-agent, meshnet-control, meshnet-relay and examples/visitor
 set -u
 [ $# = 3 ] || { sed -n 's/^#   //p' "$0" >&2; exit 2; }
