@@ -32,7 +32,7 @@ script_of() {
 [ $# -eq 0 ] || [ "$1" = shell ] || script_of "$1" >/dev/null || usage
 [ -c /dev/net/tun ] || { echo "/dev/net/tun is missing. Load it with: sudo modprobe tun" >&2; exit 1; }
 export PATH="$PATH:$HOME/.cargo/bin"
-missing() { echo "$1. See \"The test lab\" in docs/README.md" >&2; exit 1; }
+missing() { echo "$1. See \"The lab\" in docs/dev/testing.md" >&2; exit 1; }
 command -v rustc >/dev/null || missing "there is no Rust for the user $(id -un): install it from https://rustup.rs"
 command -v docker >/dev/null || missing "Docker is not installed"
 docker info >/dev/null 2>&1 || missing "$(id -un) cannot use Docker: it does not run, or you are not in the group docker"

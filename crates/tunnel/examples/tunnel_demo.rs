@@ -8,7 +8,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("this demo needs Linux; see docs/features/01-encrypted-tunnel.md");
+    eprintln!("this demo needs Linux: tests/network-lab/run.sh tunnel");
 }
 
 #[cfg(target_os = "linux")]

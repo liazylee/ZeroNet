@@ -1,6 +1,6 @@
 # The admin's page in a real browser
 
-Four scripts that click through the [page](../../docs/features/11-admin-page.md) with the real server, relay and agents, on this computer only and without special rights. They are not a part of `cargo test`, because they need Node.js and Chrome.
+Four scripts that click through the admin's page with the real server, relay and agents, on this computer only and without special rights. They are not a part of `cargo test`, because they need Node.js and Chrome.
 
 ```sh
 cargo build -p meshnet-agent -p meshnet-control -p meshnet-relay
@@ -23,7 +23,7 @@ Each takes about a minute. They can run at the same time.
 
 # The app with the real service
 
-`desktop-app.mjs` does the same with the [window](../../docs/features/14-desktop-app.md): it joins one space with its key, a second one that has to approve, pauses, clicks twice where people should not, and leaves. It also looks whether the web view talks to anybody on the internet. Only on Windows. The window appears for a moment at the start, and then stays off every screen.
+`desktop-app.mjs` does the same with the window of the app: it joins one space with its key, a second one that has to approve, pauses, clicks twice where people should not, and leaves. It also looks whether the web view talks to anybody on the internet. Only on Windows. The window appears for a moment at the start, and then stays off every screen.
 
 ```sh
 cargo build -p meshnet-agent -p meshnet-cli -p meshnet-control -p meshnet-relay -p meshnet-desktop

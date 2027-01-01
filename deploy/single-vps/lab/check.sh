@@ -1,5 +1,5 @@
 #!/bin/bash
-# Installs the control server and nginx as ops/runbooks/three-nodes.md says, and asks for
+# Installs the control server and nginx as docs/guide/3-服务器手册.md says, and asks for
 # everything that must and must not be reachable. As root, on Linux with nginx:
 #   bash deploy/single-vps/lab/check.sh <folder with meshnet-control>
 # It gets a network and copies of the system's folders of its own, so nothing on this computer

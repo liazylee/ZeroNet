@@ -166,7 +166,7 @@ fn invalid_rules_are_refused() {
     );
 }
 
-/// docs/TODO/06: B may use TCP 443 on E. C may not.
+/// The example of the PRD, section 5.1: B may use TCP 443 on E. C may not.
 #[test]
 fn site_access_scenario() {
     let mut firewall = firewall(10);

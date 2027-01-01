@@ -1,5 +1,5 @@
 //! Three devices in memory, a few packets, and who stops each one. No network involved.
-//! Explained in docs/features/04-engine.md.
+//! Explained in docs/guide/4-工作原理.md.
 
 use std::{error::Error, net::Ipv4Addr, time::Instant};
 

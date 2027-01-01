@@ -1,6 +1,6 @@
 # Contract: device and control server
 
-How a device joins a network and hears about changes. Built by [feature 06](../../docs/features/06-control-server.md); the types are in `crates/control-domain`. HTTP/1.1 with JSON. All numbers are whole numbers.
+How a device joins a network and hears about changes. The types are in `crates/control-domain`. Background: [architecture](../../docs/dev/architecture.md). HTTP/1.1 with JSON. All numbers are whole numbers.
 
 ## The join line
 
@@ -126,7 +126,7 @@ With `?after=<generation>.<version>` of the snapshot in use, the answer comes wh
 }
 ```
 
-`stun_server` and `relay` can be `null`. `relay.tls` says the same as in an [agent's config](../../docs/features/08-relay-tls.md): a list of one or more certificate fingerprints, or the text `"public-ca"`, or the text `"none"`. `peers` are only the devices that share a rule with this one. `service` is `tcp`, `udp`, `ping`, `tcp/443` or `udp/5000-5010`. `destination` is the number of a device, or an object for machines behind one, see [below](#networks-behind-a-gateway). `device.publishes` is not empty only on a gateway.
+`stun_server` and `relay` can be `null`. `relay.tls` says the same as in an [agent's config](../../crates/engine/examples/laptop.toml): a list of one or more certificate fingerprints, or the text `"public-ca"`, or the text `"none"`. `peers` are only the devices that share a rule with this one. `service` is `tcp`, `udp`, `ping`, `tcp/443` or `udp/5000-5010`. `destination` is the number of a device, or an object for machines behind one, see [below](#networks-behind-a-gateway). `device.publishes` is not empty only on a gateway.
 
 ### Before using a snapshot
 
@@ -142,7 +142,7 @@ Refuse it, and keep the one in use, unless all of this holds:
 
 ### Networks behind a gateway
 
-A [gateway](../../docs/features/07-subnet-gateway.md) is a member that leads others to machines without MeshNet. A `prefix` is a block of private IPv4 addresses; one machine is a `/32`.
+A gateway ([decision 0007](../../docs/dev/decisions.md#0007-the-subnet-gateway-the-linux-kernel-forwards-the-engine-decides)) is a member that leads others to machines without MeshNet. A `prefix` is a block of private IPv4 addresses; one machine is a `/32`.
 
 | Where | Meaning |
 |---|---|

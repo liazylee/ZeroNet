@@ -10,8 +10,9 @@
 //! ```
 //!
 //! Commands only change what is written down, and are answered at once. The two memberships
-//! notice that, and never keep a command waiting. `records/decisions/0015-service-and-app.md`
-//! says why it is made like this, and `contracts/local-ipc/README.md` what others may rely on.
+//! notice that, and never keep a command waiting. Decision 0015 in
+//! `docs/dev/decisions.md` says why it is made like this, and `contracts/local-ipc/README.md`
+//! what others may rely on.
 
 mod computer_name;
 mod log_file;

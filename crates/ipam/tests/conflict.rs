@@ -1,4 +1,6 @@
-//! The five cases of the table in docs/TODO/06, then an exhaustive check.
+//! Five cases: two sites with the same block, a remote one like the local one, the virtual pool
+//! inside a physical network, a block inside another, and a gateway's own LAN, which is fine.
+//! Then an exhaustive check.
 
 use ipnet::Ipv4Net;
 use meshnet_ipam::{Claim, DeviceId, NetworkId, Overlap, Prefix, Reason, User, conflicts};

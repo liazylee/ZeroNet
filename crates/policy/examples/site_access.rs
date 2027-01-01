@@ -1,4 +1,4 @@
-//! The scenario of docs/TODO/06: reach one machine at a site through a gateway.
+//! The example of the PRD, section 5.1: reach one machine at a site through a gateway.
 
 use meshnet_ipam::{Claim, Pool, User, conflicts};
 use meshnet_policy::{

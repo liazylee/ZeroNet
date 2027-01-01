@@ -1,5 +1,5 @@
 //! The key of a space: one word that leads a device to its server and, if the admin wants it
-//! so, in. The decision is `records/decisions/0014-spaces-with-a-key.md`.
+//! so, in. The decision is 0014 in `docs/dev/decisions.md`.
 
 use std::{fmt, str::FromStr};
 

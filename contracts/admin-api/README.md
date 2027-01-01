@@ -1,6 +1,6 @@
 # Contract: admin and control server
 
-What the admin can do over HTTP. Built by [feature 06](../../docs/features/06-control-server.md) and [feature 11](../../docs/features/11-admin-page.md), the page that uses all of this. HTTP/1.1 with JSON, times in seconds since 1970.
+What the admin can do over HTTP. Served by `apps/control`; the page in `apps/web-admin` uses all of this. Background: [architecture](../../docs/dev/architecture.md). HTTP/1.1 with JSON, times in seconds since 1970.
 
 ## Who is the admin
 
@@ -37,7 +37,7 @@ curl -K admin.curl https://meshnet/v1/admin/status
 
 **Do not leave out `pinnedpubkey`.** With `cacert` alone, curl also believes the authorities that your computer trusts anyway, for example one of your company, and each of them can make a certificate for `meshnet`. **Never use `-k` without it:** that sends the token to whoever answers. If the server gets a new certificate, do this again. Each connection carries one request, and the server ends slow ones, see [the other contract](../device-sync/README.md#the-join-line).
 
-**On the server itself there is a second way**, without TLS: the address `admin_listen` or the Unix socket `admin_socket` in `control.toml`, `127.0.0.1:8071` in a new folder. It serves the [web page](../../docs/features/11-admin-page.md) and everything below, and nothing for devices. The server refuses to start if other computers could reach that address. From elsewhere, use an SSH tunnel.
+**On the server itself there is a second way**, without TLS: the address `admin_listen` or the Unix socket `admin_socket` in `control.toml`, `127.0.0.1:8071` in a new folder. It serves the web page and everything below, and nothing for devices. The server refuses to start if other computers could reach that address. From elsewhere, use an SSH tunnel.
 
 **It does not accept the token**, because nothing there tells you who has the port. Both sides show that they know it instead. All codes are HMAC-SHA256 in 64 lowercase hexadecimal digits, and the key is the SHA-256 of the token, 32 bytes.
 
@@ -130,7 +130,7 @@ An audit entry. `version` is the version of the network after this. Several entr
 
 ## Machines behind a gateway
 
-A camera cannot run MeshNet. A member beside it can lead others there; it is the [gateway](../../docs/features/07-subnet-gateway.md). That takes two steps, and the first one permits nothing:
+A camera cannot run MeshNet. A member beside it can lead others there; it is the gateway ([decision 0007](../../docs/dev/decisions.md#0007-the-subnet-gateway-the-linux-kernel-forwards-the-engine-decides)). That takes two steps, and the first one permits nothing:
 
 ```json
 POST /v1/admin/published   { "gateway": 2, "prefix": "192.168.10.0/24" }

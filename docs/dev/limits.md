@@ -1,0 +1,82 @@
+# Known limits
+
+State of 1.0, 2027-01-01. Delete a line when it is no longer true. The short list for the owner is in the [overview](../guide/1-项目概览.md); what shall be done about it in the [roadmap](../guide/5-待办与路线图.md).
+
+## Not proven
+
+- Devices behind **different real home routers**. All three trial devices were in one home network, Linux as WSL2 on the Windows computer. NAT was only simulated.
+- **Installers 0.2.0 on Windows 10 and 11** and on the owner's Mac, opened by double click: warnings, pages, window at the end. Only Windows Server 2022/2025, macOS 15/26 and Ubuntu 24.04, by script.
+- **Restart** of a real Windows or Linux computer (the Mac did reconnect, with 0.1.0). Sleep and wake, change of Wi-Fi.
+- 72 hours without stopping; the longest heavy run took about 4 minutes. More than three devices; hundreds only for the waiting of devices at the server (300).
+- The admin's page behind the real Cloudflare, in other browsers than Chrome, on a phone.
+- A gateway at a real site, on Wi-Fi, and its route on Windows. `meshnet-agent run` with a real card on Windows and macOS.
+- A public certificate in the relay or control server itself (nginx with one works).
+- **No security expert has reviewed any of this.**
+
+## Not safe
+
+**Server and admin**
+- The server is trusted completely: whoever controls it can add devices and give them every right.
+- One token for everybody and everything, in all spaces. Whoever can change the page on its way can take it when it is typed.
+- A refusal is not signed: whoever controls the proxy can switch managed devices off. They gain no access.
+- `control.db` holds the server's key in clear. The log is protected against our mistakes, not against whoever can write the file.
+- Strangers can take all 900 places for up to 15 s at a time, again and again; one member a quarter of them. The relay's 1,000 places for 5 s. There is no limit per address.
+- An old backup is not noticed by the server, because our agent does not name the version it has. The agents notice and refuse it until `restored` was run.
+
+**Devices**
+- Keys and `spaces.json` lie in clear on the disk, readable by administrators only. `meshnet-agent connect` on Windows leaves them with the folder's rights.
+- The agent runs as root or LocalSystem all the time.
+- When the card goes (pause, leave, end of the program), packets for the virtual network leave unencrypted by the ordinary way.
+- If another program changes the address or route of the card, `run` repairs it within about 5 s, **the service does not**. `status` and `diagnose` do not show it. A wall for it: `ip route add unreachable <network> metric 4278198272`.
+- An ordinary device believes a neighbour in its own LAN that writes a virtual source address on a packet (one packet, no conversation). Gateways drop that. Cure: `rp_filter=1`.
+- On Windows and macOS any program of the person logged in can move the computer into another space.
+- `meshnet join <key>` shows the key in the list of processes for up to 20 s, and in the shell's history.
+- UDP: whoever was asked can keep the flow open and come back on the same two ports. TCP is safe from that.
+- One permitted device could fill the flow table for everybody.
+
+**What others see**
+- Direct probes carry the sender's path id in clear. The relay sees who talks to whom, and the address lists. Cloudflare in front sees names, addresses, public keys and rules.
+- Members of a space know the relay's address.
+
+**Gateway**
+- A rule for a whole published network includes the gateway's own address in it. Name single machines.
+- On a bridge, machines of the published network can use the gateway as a router to places on the same bridge.
+- Machines at the site see only the gateway, and can reach its programs at its virtual address.
+
+## Does not work
+
+**Network**
+- IPv4 only. No names, only addresses. ICMP errors such as "packet too big" are dropped; the card has MTU 1280 everywhere.
+- On an IPv6 path with a link below 1360 bytes, full packets can be lost while the path counts as good.
+- Only one local address is offered, that of the card towards STUN or relay. The first address that answers wins, not the best one.
+- If the clocks of *both* devices were set back, somebody with recordings can keep them apart.
+- A dead relay connection is noticed after up to 30 s; after an outage it can take about 25 s until it is tried again.
+- Probing costs about 40 MB a day for each direct peer. Too much for phones.
+
+**Managed devices**
+- **Networks behind gateways are left out.** They work only with config files, and only Linux can be a gateway. What is missing stands in the [contract](../../contracts/device-sync/README.md#networks-behind-a-gateway).
+- One space at a time. Nothing is stored: a start needs the server.
+- The server does not know whether devices reach each other, or whether they use their snapshot. "Online" means "asks the server".
+- Leaving does not tell the server.
+- With default rights the relay's list grows with the square: 200 devices, 19,900 lines.
+
+**Server**
+- Relay and control server must be on one computer: the list of pairs is a file.
+- No renaming of a space, no change of its addresses; the first one cannot be deleted. No separate persons, no page for published networks. `meshnet-admin` cannot rename or reject devices; the page can.
+- The relay prints traffic every 2 s, about 100 MB a day for 40 pairs (sent to nowhere by our service file). No limit on bandwidth.
+- Two devices that keep breaking a connection can fill the agent's log with `path is` / `no path`.
+
+**Gateway**
+- UDP answers over 1252 bytes are lost (fragments carry no ports). This matters for cameras; use TCP.
+- Containers on a gateway are reachable at its virtual address only, and begin nothing in the mesh.
+- A firewall that refuses by a rule instead of by default, or through `iptables-legacy`, is not recognised. `nft` must be 0.9.1 or newer.
+- `via inet6` routes count as directly connected, `throw` routes as networks of our own, and an `unreachable` route in the table `default` keeps the way closed.
+- If another program overwrites our `tag` and the agent is killed within 5 s, forwarding stays on until a reboot.
+
+**Programs**
+- No known publisher signs the installers. No update by itself, no icon beside the clock, no Windows on ARM, no Intel Macs.
+- The Linux package needs glibc 2.39 (Ubuntu 24.04, Debian 13) and systemd.
+- If the Windows service crashed within the minute before an upgrade, Windows may start it again while files are replaced. Only read, never seen.
+- Explanations from the service are in English, also in the Chinese window.
+- Counters of `status` begin at the start of the agent, and do not say who was refused.
+- 32 silent local clients can keep others from asking or commanding for seconds. Traffic is not affected.

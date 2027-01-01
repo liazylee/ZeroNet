@@ -7,7 +7,7 @@ Two places. At the first one everybody may read [how the agent is](#the-conversa
 How a program on this computer asks the running agent how it is. Version 1.
 
 The Rust side of this is `crates/telemetry`; a test there reads the example below, so the two cannot drift apart.
-Background: [feature 09](../../docs/features/09-status-and-diagnose.md).
+Background: [decision 0009](../../docs/dev/decisions.md#0009-local-status-one-document-then-close).
 
 ## The conversation
 
@@ -135,7 +135,7 @@ New fields may appear; ignore those you do not know. Everything else gets a new 
 
 # Commands
 
-How a program tells the service to join, leave or pause, and asks for its state. The types are in `crates/telemetry/src/command.rs`. Background: [decision 0015](../../records/decisions/0015-service-and-app.md).
+How a program tells the service to join, leave or pause, and asks for its state. The types are in `crates/telemetry/src/command.rs`. Background: [decision 0015](../../docs/dev/decisions.md#0015-a-service-that-is-always-there-and-an-app-that-only-looks).
 
 1. Connect.
 2. Write one line of JSON in UTF-8, at most 4096 bytes with the line feed at its end, within two seconds.
