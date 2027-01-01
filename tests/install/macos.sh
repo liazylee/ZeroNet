@@ -63,7 +63,8 @@ while True: s.accept()[0].close()' "$control" >"$logs/other.txt" 2>&1 &
     that 'somebody else has the place for commands' 10 grep -q ready "$logs/other.txt"
 }
 give_place_back() {
-    sudo pkill -f '[A]F_UNIX' # not this command itself
+    # Not this command itself. And not politely: sudo passes that on, and may go on waiting.
+    sudo pkill -KILL -f '[A]F_UNIX'
     wait "$other" 2>/dev/null
     sudo rm -f "$control"
 }
