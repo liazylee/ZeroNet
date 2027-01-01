@@ -490,6 +490,20 @@ async fn while_it_is_connected_the_space_is_named_too() {
     let (code, text, _) = service.meshnet(&["status", "--json"]);
     assert_eq!((code, Status::from_json(&text).unwrap()), (0, healthy()));
 
+    // The way out of a joining must never be the way out of the space in use. They can be the
+    // same one, at a new address and at the old one.
+    let mut moved = joining(Phase::Connecting, None);
+    moved.joining.as_mut().unwrap().space.id = HOME.into();
+    let service = Service::start(vec![moved]);
+    let (_, text, _) = service.meshnet(&["diagnose"]);
+    assert!(text.contains(&format!("use {HOME}")), "{text}");
+    assert!(!text.contains("leave"), "{text}");
+    let (_, text, _) = service.meshnet(&["spaces"]);
+    assert!(
+        text.contains("in use, connected, joining again at mesh.example.org:443"),
+        "{text}"
+    );
+
     let mut lonely = state(Phase::Connected);
     lonely.status.as_mut().unwrap().peers.clear();
     let (_, text, _) = Service::start(vec![lonely]).meshnet(&["diagnose"]);

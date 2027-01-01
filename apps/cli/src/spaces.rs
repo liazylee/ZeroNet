@@ -375,7 +375,9 @@ fn list(state: &State, places: &Places) -> String {
         .map(|space| {
             let joining = state.joining.as_ref().filter(|j| is(space, Some(&j.space)));
             let how = if is(space, state.space.as_ref()) {
-                format!("in use, {}", phase::word(state.phase))
+                let moving = joining.map(|j| format!(", joining again at {}", j.space.server));
+                let phase = phase::word(state.phase);
+                format!("in use, {phase}{}", moving.unwrap_or_default())
             } else if let Some(joining) = joining {
                 format!("joining, {}", phase::word(joining.phase))
             } else {

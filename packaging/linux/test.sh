@@ -12,6 +12,7 @@ aside=$base/aside
 bin=$fake/usr/local/bin
 state=$fake/var/lib/meshnet-agent
 unit=$fake/etc/systemd/system/meshnet-agent.service
+before=$bin/.meshnet-before
 
 played() {
     printf '#!/bin/sh\n%s\n' "$2" | sed "s#FAKE#$fake#g" >"$fake/bin/$1"
@@ -76,7 +77,7 @@ END
 #!/bin/sh
 version=$2
 $counted
-[ '$3' != silent ] || exit 3
+[ '$3' != silent ] && [ -e $fake/runs ] || exit 3
 [ "\$1" != join ] || echo "joined \$2"
 strike after
 END
@@ -172,6 +173,7 @@ for from in nothing old service; do
     echo "ok: from $from, a good version and two bad ones"
 
     at=1
+    late=''
     while [ "$at" -le "$steps" ]; do
         for hit in 'INT before' 'INT after' 'TERM after' 'KILL before' 'KILL after'; do
             what="from $from, $hit step $at"
@@ -187,6 +189,17 @@ for from in nothing old service; do
                 ;;
             esac
             /bin/cp -a "$fake" "$aside"
+            # Nobody has noticed, and goes on with the new version.
+            if [ -e "$before" ] && [ "$(cat "$fake/runs" 2>&1)" = new ]; then
+                mkdir -p "$state"
+                echo 'another space' >>"$state/spaces.json"
+                run || wrong "$what, much later again: not installed"
+                grep -q 'another space' "$state/spaces.json" ||
+                    wrong "$what, much later again: a space is lost"
+                late=yes
+                /bin/rm -r "${fake:?}"
+                /bin/cp -a "$aside" "$fake"
+            fi
             # The next version may be a bad one. Then what was there before it all still counts.
             package broken
             ! run || wrong "$what, then a broken version: it is installed"
@@ -198,6 +211,7 @@ for from in nothing old service; do
         done
         at=$((at + 1))
     done
+    [ -n "$late" ] || wrong "$from: no cut was after the start of the new version"
     echo "ok: from $from, cut off at each of $steps steps"
 done
 

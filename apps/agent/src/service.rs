@@ -729,6 +729,9 @@ impl Attempt<'_> {
             // Still the last word of the control server.
             News::Silent | News::Unreachable(_) if view.phase == Phase::Refused => return,
             News::Silent if view.phase == Phase::Waiting => return,
+            // What became of the last question says more. And a log that changes between the two
+            // for days would be full of it.
+            News::Silent if view.phase == Phase::Connecting && view.why.is_some() => return,
             News::Silent => (
                 Phase::Connecting,
                 Some("the control server has not answered yet. It may be off, or unreachable from here".into()),
@@ -801,5 +804,40 @@ impl Owner for Attempt<'_> {
 
     async fn hurry(&self) {
         self.target.hurry.notified().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server that swallows everything can stay away for weeks, and the log of Windows is short.
+    #[test]
+    fn a_server_that_stays_silent_is_two_lines_in_the_log() {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&lines);
+        let say = Box::new(move |line| lock(&log).push(line));
+        let (_, status) = watch::channel(None);
+        let desk = Desk::new(PathBuf::new(), status, say);
+        let keys = Keys {
+            tunnel: meshnet_engine::PrivateKey::generate(),
+            path: meshnet_control_domain::Identity::generate(),
+        };
+        assert!(aim(&desk.in_use, &spaces::tests::entry("a"), None));
+        let target = desk.in_use.borrow().clone().unwrap();
+        let attempt = Attempt {
+            desk: &desk,
+            keys: &keys,
+            target: &target,
+            next: false,
+        };
+        let gone: Error = "took too long".into();
+        for _ in 0..5 {
+            attempt.turn(News::Silent);
+            attempt.turn(News::Unreachable(&gone));
+        }
+        let lines = lock(&lines);
+        assert_eq!(lines.len(), 2, "{lines:#?}");
+        assert!(lines[0].contains("has not answered yet") && lines[1].contains("took too long"));
     }
 }
