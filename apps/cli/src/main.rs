@@ -33,6 +33,10 @@ const USAGE: &str = "usage:
                        forget the space in use, or another one
   meshnet pause        nothing passes until you resume, or restart the computer
   meshnet resume
+  meshnet port-mapping [on|off]
+                       on: ask the router here to pass on one UDP port to this device (PCP,
+                       NAT-PMP), so that more devices can reach it directly. Without a word:
+                       whether it is on, and what came of it. It is off until you say on
 
   meshnet status       what this device is doing
   meshnet peers        each other device: how it is reached, and whether it answers
@@ -45,7 +49,8 @@ options:
   --commands <place>   where the service takes commands, if it was started with the same option
   --version, --help
 
-On Linux only root can change something. Put sudo before join, use, leave, pause and resume.
+On Linux only root can change something. Put sudo before join, use, leave, pause, resume
+and port-mapping on or off.
 
 exit code: 0 good, 1 a problem, 2 wrong usage, 3 nobody answers: MeshNet is not running,
            4 it runs, but is not connected, such as while it waits for the admin";
@@ -66,12 +71,23 @@ enum Command {
     Status,
     Peers,
     Diagnose,
-    Join { key: String, name: Option<String> },
+    Join {
+        key: String,
+        name: Option<String>,
+    },
     Spaces,
-    Use { space: String },
-    Leave { space: Option<String> },
+    Use {
+        space: String,
+    },
+    Leave {
+        space: Option<String>,
+    },
     Pause,
     Resume,
+    /// Without `on`, only how it is.
+    PortMapping {
+        on: Option<bool>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -168,6 +184,14 @@ fn parse(arguments: Vec<OsString>) -> Result<Request, String> {
         },
         "pause" => Command::Pause,
         "resume" => Command::Resume,
+        "port-mapping" => Command::PortMapping {
+            on: match next("").ok().as_deref() {
+                None => None,
+                Some("on") => Some(true),
+                Some("off") => Some(false),
+                Some(word) => return Err(format!("port-mapping is on or off, not {word:?}")),
+            },
+        },
         _ => return Err(format!("{first:?} is not something this program knows")),
     };
     if plain.next().is_some() {
@@ -370,6 +394,13 @@ mod tests {
         for (words, space) in [(&["leave"][..], None), (&["leave", "a"], Some("a".into()))] {
             assert_eq!(parse(words).unwrap().command, Command::Leave { space });
         }
+        for (words, on) in [
+            (&["port-mapping"][..], None),
+            (&["port-mapping", "on"], Some(true)),
+            (&["port-mapping", "off"], Some(false)),
+        ] {
+            assert_eq!(parse(words).unwrap().command, Command::PortMapping { on });
+        }
     }
 
     /// An agent at another place is another agent. What the usual one says is not about it.
@@ -400,6 +431,8 @@ mod tests {
             (&["use"], "needs the name or the id"),
             (&["join", "a", "--name"], "needs a name"),
             (&["pause", "--name", "a"], "with join only"),
+            (&["port-mapping", "yes"], "on or off, not \"yes\""),
+            (&["port-mapping", "on", "off"], "only one"),
             (&["pause", "--socket", PLACE], "needs --commands"),
         ] {
             let error = parse(words).unwrap_err();

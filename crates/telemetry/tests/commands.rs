@@ -113,6 +113,7 @@ fn reply(asked: Asked) -> Reply {
                 name: "desk".into(),
                 fingerprint: None,
             },
+            map_port: false,
             status: None,
         },
     }
@@ -262,6 +263,7 @@ async fn an_ordinary_user_may_look_and_nothing_else() {
         "{\"do\":\"leave\"}\n",
         "{\"do\":\"pause\"}\n",
         "{\"do\":\"resume\"}\n",
+        "{\"do\":\"map_port\",\"on\":true}\n",
     ] {
         let reply = as_nobody(line).await.unwrap();
         let refused = reply.refused.expect(line);

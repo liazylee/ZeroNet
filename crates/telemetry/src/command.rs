@@ -33,6 +33,10 @@ pub enum Command {
     /// Nothing passes until `Resume`, or until the service starts again.
     Pause,
     Resume,
+    /// Whether the service asks the router to pass on a port to this device. It remembers that.
+    MapPort {
+        on: bool,
+    },
 }
 
 /// Never the key: whoever has it can enter.
@@ -45,6 +49,8 @@ impl std::fmt::Debug for Command {
             Self::Leave { .. } => "Leave",
             Self::Pause => "Pause",
             Self::Resume => "Resume",
+            Self::MapPort { on: true } => "MapPort(on)",
+            Self::MapPort { on: false } => "MapPort(off)",
         })
     }
 }
@@ -103,6 +109,10 @@ pub struct State {
     /// All that this device remembers.
     pub spaces: Vec<Space>,
     pub device: ThisDevice,
+    /// Whether the router is asked to pass on a port. What came of it is in `status`. A service
+    /// from before this never asks, and does not say so.
+    #[serde(default)]
+    pub map_port: bool,
     /// Only while the phase is `connected`, and shortly after its beginning still `None`.
     pub status: Option<Status>,
 }
@@ -171,8 +181,13 @@ mod tests {
         let reply: Reply = serde_json::from_str(example).unwrap();
         assert_eq!(reply.state.phase, Phase::Waiting);
         let again = serde_json::to_value(&reply).unwrap();
-        let example: serde_json::Value = serde_json::from_str(example).unwrap();
+        let mut example: serde_json::Value = serde_json::from_str(example).unwrap();
         assert_eq!(again, example);
+
+        // A service from before there was `map_port`.
+        let state = example["state"].as_object_mut().unwrap();
+        state.remove("map_port").unwrap();
+        assert_eq!(serde_json::from_value::<Reply>(example).unwrap(), reply);
     }
 
     #[test]
@@ -195,6 +210,10 @@ mod tests {
             ),
             (r#"{"do":"leave"}"#, Command::Leave { space: None }),
             (r#"{"do":"pause"}"#, Command::Pause),
+            (
+                r#"{"do":"map_port","on":true}"#,
+                Command::MapPort { on: true },
+            ),
         ] {
             assert_eq!(serde_json::to_string(&command).unwrap(), line);
             assert_eq!(serde_json::from_str::<Command>(line).unwrap(), command);
@@ -202,6 +221,7 @@ mod tests {
         for bad in [
             r#"{"do":"format"}"#,
             r#"{"do":"join"}"#,
+            r#"{"do":"map_port"}"#,
             r#"{"do":"join","key":"h/AQ","as":"root"}"#,
             "{}",
         ] {

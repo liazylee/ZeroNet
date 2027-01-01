@@ -92,6 +92,40 @@ pub struct Device {
     pub stun_server: Option<SocketAddr>,
     /// Where the internet sees us, according to the STUN server.
     pub public_address: Option<SocketAddr>,
+    /// `None` if nobody has asked for it.
+    pub port_mapping: Option<PortMapping>,
+}
+
+/// What came of asking the router to pass on our UDP port to us.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum PortMapping {
+    /// For a few seconds, at first and on each new network.
+    Asking,
+    /// What arrives at `address` comes to us.
+    Open {
+        address: SocketAddr,
+        protocol: MappingProtocol,
+    },
+    /// In words that may change. It is tried again by itself.
+    Failed { why: Text },
+}
+
+/// How the router was asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MappingProtocol {
+    Pcp,
+    NatPmp,
+}
+
+impl fmt::Display for MappingProtocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Pcp => "PCP",
+            Self::NatPmp => "NAT-PMP",
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

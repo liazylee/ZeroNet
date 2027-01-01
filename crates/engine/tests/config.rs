@@ -30,6 +30,18 @@ fn the_annotated_example_is_valid() {
 }
 
 #[test]
+fn the_router_is_asked_only_if_the_file_says_so() {
+    let example = include_str!("../examples/laptop.toml");
+    let asks = |text: &str| text.parse::<Config>().unwrap().connection().map_port;
+    assert!(!asks(example));
+    assert!(asks(
+        &example.replace("# map_port = true", "map_port = true")
+    ));
+    let (without, _) = example.split_once("[connection]").unwrap();
+    assert!(!asks(without));
+}
+
+#[test]
 fn errors_name_the_entry() {
     let (me, a, b) = (
         Device::new("me", 1),

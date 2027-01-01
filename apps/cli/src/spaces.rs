@@ -1,14 +1,16 @@
-//! Join, leave, pause: what the service does, and how it goes.
+//! Join, leave, pause and the port at the router: what the service does, and how it goes.
 
 use std::{io, time::Duration};
 
 use meshnet_telemetry::{
-    Command as Order, FetchError, Phase, Refused, RefusedKind, Reply, Space, State, Text, command,
-    printable_json,
+    Command as Order, FetchError, Phase, PortMapping, Refused, RefusedKind, Reply, Space, State,
+    Text, command, printable_json,
 };
 use tokio::time::{Instant, sleep};
 
-use crate::{Command, Places, Request, complain, complain_nobody, exit, phase, print, shell};
+use crate::{
+    Command, Places, Request, complain, complain_nobody, diagnose, exit, phase, print, shell,
+};
 
 /// How long somebody looks at a terminal in which nothing happens.
 const PATIENCE: Duration = Duration::from_secs(20);
@@ -37,13 +39,18 @@ async fn carry_out(request: &Request) -> Result<u8, u8> {
         Command::Leave { space: None } => Order::Leave { space: None },
         Command::Pause => Order::Pause,
         Command::Resume => Order::Resume,
-        Command::Spaces | Command::Status | Command::Peers | Command::Diagnose => Order::Look,
+        Command::PortMapping { on: Some(on) } => Order::MapPort { on: *on },
+        Command::PortMapping { on: None }
+        | Command::Spaces
+        | Command::Status
+        | Command::Peers
+        | Command::Diagnose => Order::Look,
     };
     let before = match &order {
         Order::Leave { .. } => Some(look(places).await?),
         _ => None,
     };
-    let Reply { refused, state } = tell(places, &order).await?;
+    let Reply { refused, mut state } = tell(places, &order).await?;
     if let Some(refused) = refused {
         complain(&format!("error: {}", advise(&refused, &order, places)));
         return Err(exit::PROBLEM);
@@ -58,6 +65,7 @@ async fn carry_out(request: &Request) -> Result<u8, u8> {
         }
         // Another space may be joining all the while. It was not asked for.
         Order::Resume => return settle(request, state, None).await,
+        Order::MapPort { on: true } => state = until_the_router_answers(places, state).await?,
         _ => {}
     }
     let code = match unreadable(&state) {
@@ -78,6 +86,7 @@ async fn carry_out(request: &Request) -> Result<u8, u8> {
                 false => "",
             }
         ),
+        _ if matches!(request.command, Command::PortMapping { .. }) => port_mapping(&state, places),
         _ => list(&state, places),
     };
     Ok(print(&text, code))
@@ -124,6 +133,8 @@ fn advise(refused: &Refused, order: &Order, places: &Places) -> String {
         Order::Leave { .. } => "leave",
         Order::Pause => "pause",
         Order::Resume => "resume",
+        Order::MapPort { on: true } => "port-mapping on",
+        Order::MapPort { on: false } => "port-mapping off",
         Order::Look => "spaces",
     };
     let advice = match refused.kind {
@@ -143,11 +154,12 @@ fn advise(refused: &Refused, order: &Order, places: &Places) -> String {
         RefusedKind::UnknownSpace => {
             format!(". This shows them: {}", shell::meshnet("spaces", places))
         }
-        RefusedKind::BadKey
-        | RefusedKind::BadName
-        | RefusedKind::NotUnderstood
-        | RefusedKind::Failed
-        | RefusedKind::Unknown => String::new(),
+        RefusedKind::NotUnderstood => {
+            ". It is older than this program. Install the same release of both".into()
+        }
+        RefusedKind::BadKey | RefusedKind::BadName | RefusedKind::Failed | RefusedKind::Unknown => {
+            String::new()
+        }
     };
     format!("{}{advice}", refused.text)
 }
@@ -339,6 +351,57 @@ impl<'a> Outcome<'a> {
         }
         text
     }
+}
+
+/// A router that knows nothing of this needs a few seconds to be given up.
+async fn until_the_router_answers(places: &Places, mut state: State) -> Result<State, u8> {
+    let start = Instant::now();
+    let is_open = |state: &State| {
+        // Nobody is asked while nothing passes, and the document comes a moment later.
+        let asks = state.phase == Phase::Connected && state.map_port;
+        asks && matches!(found(state), None | Some(PortMapping::Asking))
+    };
+    while is_open(&state) && start.elapsed() < PATIENCE {
+        sleep(LOOK_EVERY).await;
+        state = look(places).await?;
+    }
+    Ok(state)
+}
+
+fn found(state: &State) -> Option<&PortMapping> {
+    state.status.as_ref()?.device.port_mapping.as_ref()
+}
+
+fn port_mapping(state: &State, places: &Places) -> String {
+    if unreadable(state).is_some() {
+        return phase::view(state, places);
+    }
+    let switch = |word: &str| {
+        let command = format!("port-mapping {word}");
+        shell::meshnet_as_admin(&command, places, state.may_change)
+    };
+    if !state.map_port {
+        return format!(
+            "Port mapping is off: no router is asked for anything. Switch it on with: {}",
+            switch("on")
+        );
+    }
+    let what_came_of_it = match found(state) {
+        None if state.phase != Phase::Connected => {
+            "The router is asked as soon as this device is connected.".into()
+        }
+        None | Some(PortMapping::Asking) => "The router has not answered yet.".into(),
+        Some(PortMapping::Open { address, protocol }) => format!(
+            "The router passes on {address} to this device ({protocol}), and peers are told so."
+        ),
+        Some(PortMapping::Failed { why }) => {
+            format!("It does not work here: {why}.\n{}", diagnose::PORT_MAPPING)
+        }
+    };
+    format!(
+        "Port mapping is on. {what_came_of_it}\nSwitch it off with: {}",
+        switch("off")
+    )
 }
 
 fn left(id: Option<String>, before: Option<&State>, now: &State) -> String {

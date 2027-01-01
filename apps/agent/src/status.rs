@@ -10,8 +10,8 @@ use std::{
 use meshnet_connectivity::{ConnectError, PathStatus, Reason, RelayProblem, Route};
 use meshnet_engine::{Config, Peer, PeerId, PeerStats};
 use meshnet_telemetry::{
-    self as telemetry, Document, RelayProblemKind as Kind, RelayState, Session, Status, Traffic,
-    Version,
+    self as telemetry, Document, PortMapping, RelayProblemKind as Kind, RelayState, Session,
+    Status, Traffic, Version,
 };
 use tokio::sync::watch;
 
@@ -30,6 +30,7 @@ pub struct Sources {
     pub started: Instant,
     pub listening: SocketAddr,
     pub public_address: watch::Receiver<Option<SocketAddr>>,
+    pub port_mapping: watch::Receiver<Option<PortMapping>>,
     pub networks: watch::Receiver<Found>,
 }
 
@@ -111,6 +112,7 @@ impl Publisher {
                 listen: sources.listening,
                 stun_server: connection.stun_server,
                 public_address,
+                port_mapping: sources.port_mapping.borrow().clone(),
             },
             relay: connection.relay.as_ref().map(|relay| telemetry::Relay {
                 address: relay.address.clone().into(),

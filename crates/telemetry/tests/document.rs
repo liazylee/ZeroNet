@@ -1,7 +1,8 @@
 //! The document as others see it.
 
 use meshnet_telemetry::{
-    Clash, LanState, Overlap, Path, RelayProblem, RelayProblemKind, RelayState, Session, Status,
+    Clash, LanState, MappingProtocol, Overlap, Path, PortMapping, RelayProblem, RelayProblemKind,
+    RelayState, Session, Status,
 };
 use serde_json::{Value, json};
 
@@ -79,6 +80,40 @@ fn every_value_that_the_contract_names_is_understood() {
     assert_eq!(status.relay.unwrap().state, RelayState::Unknown);
     assert_eq!(status.clashes, None::<Vec<Clash>>);
     assert!(!status.peers[0].is_answering());
+}
+
+#[test]
+fn every_state_of_the_port_at_the_router_is_understood() {
+    let mut document = example();
+    let open = |protocol| PortMapping::Open {
+        address: "203.0.113.2:41000".parse().unwrap(),
+        protocol,
+    };
+    for (written, meant) in [
+        (json!({"state": "asking"}), PortMapping::Asking),
+        (
+            json!({"state": "open", "address": "203.0.113.2:41000", "protocol": "pcp"}),
+            open(MappingProtocol::Pcp),
+        ),
+        (
+            json!({"state": "open", "address": "203.0.113.2:41000", "protocol": "nat_pmp"}),
+            open(MappingProtocol::NatPmp),
+        ),
+        (
+            json!({"state": "failed", "why": "why"}),
+            PortMapping::Failed { why: "why".into() },
+        ),
+    ] {
+        document["device"]["port_mapping"] = written.clone();
+        assert_eq!(read(&document).unwrap().device.port_mapping, Some(meant));
+        let again = read(&document).unwrap().to_json();
+        let again: Value = serde_json::from_str(&again).unwrap();
+        assert_eq!(again["device"]["port_mapping"], written);
+    }
+    // An agent from before it has no such field.
+    let device = document["device"].as_object_mut().unwrap();
+    device.remove("port_mapping").unwrap();
+    assert_eq!(read(&document), read(&example()));
 }
 
 #[test]

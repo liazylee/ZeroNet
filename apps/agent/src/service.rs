@@ -169,6 +169,8 @@ struct Desk {
     /// `state` is locked, and so does what is known about them.
     in_use: watch::Sender<Option<Arc<Target>>>,
     joining: watch::Sender<Option<Arc<Target>>>,
+    /// Whether the router should be asked to pass on a port, in whatever space.
+    map_port: watch::Sender<bool>,
     /// Somebody has asked the service to stop.
     over: watch::Sender<bool>,
     status: watch::Receiver<Option<Document>>,
@@ -253,6 +255,7 @@ impl Desk {
             }),
             in_use: watch::Sender::new(None),
             joining: watch::Sender::new(None),
+            map_port: watch::Sender::new(false),
             over: watch::Sender::new(false),
             status,
             say,
@@ -386,6 +389,10 @@ impl Desk {
                 }
                 self.pause(inside, command == Command::Pause);
             }
+            Command::MapPort { on } => self.change(inside, |spaces| {
+                spaces.set_map_port(on);
+                Ok(())
+            })?,
         }
         Ok(())
     }
@@ -457,6 +464,7 @@ impl Desk {
         let Some(spaces) = &inside.spaces else {
             return;
         };
+        self.map_port.send_replace(spaces.map_port());
         let in_use = spaces.in_use().filter(|_| !inside.paused);
         match in_use {
             Some(entry) => {
@@ -520,6 +528,7 @@ impl Desk {
                     .into(),
                 fingerprint: inside.fingerprint.map(|f| f.to_string().into()),
             },
+            map_port: spaces.is_some_and(Spaces::map_port),
             status,
         }
     }
@@ -685,6 +694,7 @@ impl<S: Fn(String) + Clone + Send + Sync + 'static> Work<'_, S> {
             say: self.say.clone(),
             held,
             our_address: &self.our_address,
+            map_port: self.desk.map_port.subscribe(),
         }
     }
 }

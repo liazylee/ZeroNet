@@ -223,6 +223,7 @@ pub(crate) mod tests {
                 name: "desk".into(),
                 fingerprint: Some("0bfc-3b74-63db-366b-49de".into()),
             },
+            map_port: false,
             status: None,
         }
     }

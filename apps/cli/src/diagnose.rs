@@ -1,13 +1,13 @@
 //! What the facts in the document mean: what was looked at, what was seen, what to do.
 
 use meshnet_telemetry::{
-    Lan, LanState, Path, Peer, Relay, RelayProblemKind, RelayState, Session, State, Status,
-    printable,
+    Lan, LanState, Path, Peer, PortMapping, Relay, RelayProblemKind, RelayState, Session, State,
+    Status, printable,
 };
 
 use crate::{
     Places, phase, shell,
-    view::{duration, width},
+    view::{self, duration, width},
 };
 
 /// How long things may take after a start before their absence means something.
@@ -15,6 +15,10 @@ const STARTING: u64 = 15;
 /// An idle session ends by itself after three minutes, and the agent makes a new one within
 /// one more.
 const SESSION_GAP: u64 = 75;
+/// What to do if the router does not pass on a port.
+pub const PORT_MAPPING: &str = "switch on PCP or NAT-PMP in the settings of the router, where it \
+     often stands beside UPnP. It is asked again every ten minutes. Behind a second router or the \
+     NAT of a provider it cannot work. MeshNet works without it";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
@@ -97,6 +101,7 @@ pub fn findings(status: &Status, state: Option<&State>, places: &Places) -> Vec<
     all.extend(addresses(status, is_managed));
     all.push(relay(status.relay.as_ref(), is_managed));
     all.extend(stun(status));
+    all.extend(port_mapping(status));
     if status.peers.is_empty() {
         all.push(if is_managed {
             note(
@@ -276,6 +281,16 @@ fn stun(status: &Status) -> Option<Finding> {
             "check the server, and that UDP may leave this network. Until then peers may be \
              reached only over the relay",
         ),
+    })
+}
+
+fn port_mapping(status: &Status) -> Option<Finding> {
+    let mapping = status.device.port_mapping.as_ref()?;
+    let (about, seen) = ("port", view::port_mapping(mapping));
+    Some(match mapping {
+        PortMapping::Open { .. } => good(about, seen),
+        PortMapping::Asking => note(about, seen, "wait a few seconds and ask again"),
+        PortMapping::Failed { .. } => note(about, seen, PORT_MAPPING),
     })
 }
 
@@ -517,7 +532,7 @@ pub fn report(findings: &[Finding]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use meshnet_telemetry::{Clash, Overlap, RelayProblem};
+    use meshnet_telemetry::{Clash, MappingProtocol, Overlap, RelayProblem};
 
     use super::*;
 
@@ -619,6 +634,30 @@ mod tests {
         assert!(peer.starts_with("Problem server: has never answered"));
         assert!(peer.contains("`static_addresses`"), "{peer}");
         assert!(!peer.contains("relay allows"), "{peer}");
+    }
+
+    /// It only helps some peers, and works without.
+    #[test]
+    fn a_router_that_does_not_help_is_no_problem() {
+        let mapped = |mapping: PortMapping| {
+            move |status: &mut Status| status.device.port_mapping = Some(mapping)
+        };
+        let open = PortMapping::Open {
+            address: "203.0.113.2:41000".parse().unwrap(),
+            protocol: MappingProtocol::NatPmp,
+        };
+        assert_eq!(after(mapped(open)), [""; 0]);
+        expect(
+            &after(mapped(PortMapping::Asking)),
+            "Note port: the",
+            "wait",
+        );
+        let why = "the words of the agent".into();
+        expect(
+            &after(mapped(PortMapping::Failed { why })),
+            "Note port: not passed on: the words of the agent, switch on PCP or NAT-PMP",
+            "the NAT of a provider",
+        );
     }
 
     #[test]
