@@ -696,6 +696,33 @@ fn another_address_that_answers_takes_over_without_the_relay() {
     }
 }
 
+/// The second one was asked only now and then until it was needed. From then on it is watched as
+/// closely as the first one was.
+#[test]
+fn if_the_other_address_dies_too_the_relay_takes_over_just_as_fast() {
+    let [first, second] = all([PRIVATE, PUBLIC]);
+    for later in (2_000..32_000).step_by(1_900) {
+        let (broken, also_broken) = (ms(100_000), ms(100_000 + later));
+        let mut ways = Ways::new(&[first, second], move |address, time, _| {
+            let end = if address == first {
+                broken
+            } else {
+                also_broken
+            };
+            (time < end).then_some(ms(10))
+        });
+        ways.run_until(also_broken + ms(2_100));
+        let expected = [Route::Direct(first), Route::Direct(second), Route::Relay];
+        assert_eq!(ways.routes(), expected, "{later} ms later");
+        // And the peer does not seem to be gone meanwhile.
+        for step in 1..300 {
+            ways.run_until(also_broken + ms(2_100 + step * 100));
+            let answer = ways.alice.status().last_answer.unwrap();
+            assert!(ways.now - answer < ms(6_000));
+        }
+    }
+}
+
 /// Small packets get through everywhere. A full one may be lost without a word.
 #[test]
 fn an_ipv6_address_must_carry_full_packets_before_it_is_used() {
@@ -720,6 +747,43 @@ fn an_ipv6_address_must_carry_full_packets_before_it_is_used() {
     assert_eq!(ways.routes(), [Route::Direct(narrow)]);
 }
 
+/// Not even for want of anything better, or nobody would notice that only small packets arrive.
+#[test]
+fn a_narrow_ipv6_address_is_no_way_out_either() {
+    let [wide, narrow] = all([PUBLIC, IPV6]);
+    let away = ms(100_000)..ms(103_000);
+    for has_relay in [true, false] {
+        let away = away.clone();
+        let mut ways = Ways::new(&[wide, narrow], move |address, time, len| {
+            let arrives = match address == wide {
+                true => time > ms(3_000) && !away.contains(&time),
+                false => len <= 1_280,
+            };
+            arrives.then_some(ms(10))
+        });
+        ways.alice.set_relay_connected(has_relay, ways.now);
+        ways.run_until(ms(400_000));
+        let (relay, wide) = (Route::Relay, Route::Direct(wide));
+        assert_eq!(ways.routes(), [wide, relay, wide], "relay: {has_relay}");
+    }
+}
+
+/// Another router on the way may let less through than the one before.
+#[test]
+fn an_ipv6_address_that_becomes_narrow_is_left() {
+    let [ipv6] = all([IPV6]);
+    let narrow_from = ms(100_000);
+    let mut ways = Ways::new(&[ipv6], move |_, time, len| {
+        (time < narrow_from || len <= 1_280).then_some(ms(10))
+    });
+    ways.run_until(narrow_from);
+    assert_eq!(ways.routes(), [Route::Direct(ipv6)]);
+    ways.run_until(narrow_from + ms(32_000));
+    assert_eq!(ways.alice.route(), Route::Relay);
+    ways.run_until(narrow_from + ms(600_000));
+    assert_eq!(ways.switches.len(), 2, "{:?}", ways.switches);
+}
+
 /// The computer came into another network: what did not work may work now, and the other way
 /// round. Nobody waits for the next routine question.
 #[test]
@@ -739,6 +803,34 @@ fn after_a_change_of_network_every_way_is_tried_at_once() {
     assert_eq!(asked, everywhere.into());
     ways.run_until(changes + ms(1_600));
     assert_eq!(ways.alice.route(), Route::Direct(new));
+}
+
+/// How long a path is not used that works again after four seconds.
+fn caution_after_a_break(used_for: Duration, in_a_new_network: bool) -> Duration {
+    let [address] = all([PUBLIC]);
+    let (broken, works) = (used_for + ms(400), used_for + ms(4_400));
+    let mut ways = Ways::new(&[address], move |_, time, _| {
+        (time < broken || time >= works).then_some(ms(10))
+    });
+    ways.run_until(used_for);
+    if in_a_new_network {
+        ways.alice.network_changed(ways.now);
+    }
+    ways.run_until(works + ms(30_000));
+    let [_, (_, Route::Relay), (back, Route::Direct(_))] = ways.switches[..] else {
+        panic!("{:?}", ways.switches)
+    };
+    back - works
+}
+
+#[test]
+fn only_a_path_that_did_not_last_has_to_prove_itself_for_long() {
+    let [short, long] = [20_000, 90_000].map(|time| caution_after_a_break(ms(time), false));
+    assert!(short > ms(4_000), "{short:?}");
+    assert!(long < ms(1_500), "{long:?}");
+    // What breaks because the computer has moved is not to blame.
+    let moved = caution_after_a_break(ms(20_000), true);
+    assert!(moved < ms(1_500), "{moved:?}");
 }
 
 /// Alice alone, connected to the relay, with the test playing Bob and the attacker.
@@ -779,6 +871,8 @@ impl Bench {
     /// Where Alice sends pings when every candidate is due.
     fn pinged(&mut self) -> Vec<SocketAddr> {
         while self.alice.poll_transmit().is_some() {}
+        // While somebody talks, nobody waits longer than this.
+        self.alice.note_payload(self.now);
         self.now += PathConfig::default().slow_interval;
         self.alice.handle_timeout(self.now);
         let mut pinged: Vec<_> = std::iter::from_fn(|| self.alice.poll_transmit())

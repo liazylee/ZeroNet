@@ -44,7 +44,7 @@ const LIST_REPLY_GAP: Duration = Duration::from_millis(250);
 /// A peer that is heard again after this long may have become reachable.
 const LONG_SILENCE: Duration = Duration::from_secs(30);
 /// What makes a round trip "about the same", besides a quarter of it: Wi-Fi alone varies so.
-const ABOUT_THE_SAME: Duration = Duration::from_millis(5);
+const ABOUT_THE_SAME: Duration = Duration::from_millis(10);
 /// An address that only a ping or an answer taught us is dropped when neither has come from
 /// there for this long. The one that answered last stays: without the relay, nothing may bring
 /// it back. A false sending address never answers.
@@ -172,19 +172,33 @@ enum Source {
     Given,
 }
 
+#[derive(Debug)]
+struct Question {
+    transaction: TransactionId,
+    sent: Instant,
+    /// As large as a full packet.
+    is_full: bool,
+}
+
 /// One way that might work, with its probe history.
 #[derive(Debug)]
 struct Candidate {
     route: Route,
-    in_flight: Vec<(TransactionId, Instant)>,
+    in_flight: Vec<Question>,
     /// Good probes since the last lost one.
     streak: u32,
     last_pong: Option<Instant>,
+    /// The last one that showed that full packets get through. See [`Self::needs_full_pings`].
+    last_proof: Option<Instant>,
+    /// A full ping was lost, and none has been answered since.
+    seems_narrow: bool,
     /// The first ping since the last pong.
     unanswered_since: Option<Instant>,
     rtt: Option<Duration>,
     last_ping: Option<Instant>,
     next_ping: Instant,
+    /// Nothing that happens brings the next ping forward to before this.
+    rests_until: Instant,
     fast_until: Instant,
     /// Doublings of `promote_after`, earned by not lasting.
     penalty: u32,
@@ -204,10 +218,13 @@ impl Candidate {
             in_flight: Vec::new(),
             streak: 0,
             last_pong: None,
+            last_proof: None,
+            seems_narrow: false,
             unanswered_since: None,
             rtt: None,
             last_ping: None,
             next_ping: now,
+            rests_until: now,
             fast_until: now + config.fast_window,
             penalty: 0,
             proven: false,
@@ -222,15 +239,31 @@ impl Candidate {
         self.streak = 0;
         self.in_flight.clear();
         self.next_ping = now;
+        self.rests_until = now;
         self.fast_until = now + config.fast_window;
     }
 
+    /// Asks at this time, if nothing else makes us ask sooner.
+    fn hasten(&mut self, time: Instant) {
+        self.next_ping = min(self.next_ping, max(time, self.rests_until));
+    }
+
     /// Nobody splits IPv6 packets on the way, and the message that one was too large may get
-    /// lost. So an address that answers must prove that full packets fit, before it is used.
-    /// Only if it answers, or we could be made to send large packets to others.
-    fn pings_are_full(&self, current: Route) -> bool {
-        let is_ipv6 = matches!(self.route, Route::Direct(address) if address.is_ipv6());
-        is_ipv6 && self.streak > 0 && self.route != current
+    /// lost. Small pings would call a way good on which every full packet disappears.
+    fn needs_full_pings(&self) -> bool {
+        matches!(self.route, Route::Direct(address) if address.is_ipv6())
+    }
+
+    /// Whether the next ping has to be a full one. Who has not answered gets none, or we could be
+    /// made to send large packets to others. The one in use is asked again from time to time
+    /// while there is payload, as its way may have become another one.
+    fn is_due_for_proof(&self, is_current: bool, is_idle: bool, config: &PathConfig) -> bool {
+        let is_old = |proof| self.next_ping >= proof + config.spare_interval;
+        self.needs_full_pings()
+            && match is_current {
+                true => !is_idle && self.last_proof.is_none_or(is_old),
+                false => self.streak > 0,
+            }
     }
 
     /// Good probes in a row that it needs.
@@ -241,16 +274,16 @@ impl Candidate {
     /// An address that did not last must work for some time, and not only often. Nor does one
     /// that answers now and then deserve a burst each time.
     fn confirm_interval(&self, now: Instant, config: &PathConfig) -> Duration {
-        match self.penalty == 0 && now < self.fast_until {
+        match self.penalty == 0 && !self.seems_narrow && now < self.fast_until {
             true => config.confirm_interval,
             false => config.fast_interval,
         }
     }
 
-    /// Whether it still answered a moment ago.
-    fn answers(&self, now: Instant, config: &PathConfig) -> bool {
-        let is_recent = |pong| now < pong + config.direct_timeout;
-        self.streak > 0 && self.last_pong.is_some_and(is_recent)
+    /// Whether it was good enough for payload a moment ago.
+    fn works(&self, now: Instant, config: &PathConfig) -> bool {
+        let is_recent = |proof| now < proof + config.direct_timeout;
+        self.streak > 0 && self.last_proof.is_some_and(is_recent)
     }
 
     /// Whether moving here from a working `other` is worth it. The two limits are apart, so
@@ -410,15 +443,21 @@ impl PathMachine {
         let was_idle = self.is_idle(now);
         self.last_payload = now;
         if was_idle {
-            for index in 0..self.candidates.len() {
-                let wait = self.interval(&self.candidates[index], now);
-                let candidate = &mut self.candidates[index];
-                let due = candidate.last_ping.map_or(now, |last| last + wait);
-                candidate.next_ping = min(candidate.next_ping, max(due, now));
-            }
+            self.reschedule(now);
             if self.current == Route::Relay {
                 self.hurry_list(now);
             }
+        }
+    }
+
+    /// Who was asked seldom may now have to be asked often. To be called whenever something
+    /// changes on which [`Self::interval`] depends.
+    fn reschedule(&mut self, now: Instant) {
+        for index in 0..self.candidates.len() {
+            let wait = self.interval(&self.candidates[index], now);
+            let candidate = &mut self.candidates[index];
+            let due = candidate.last_ping.map_or(now, |last| last + wait);
+            candidate.hasten(max(due, now));
         }
     }
 
@@ -428,6 +467,7 @@ impl PathMachine {
         self.no_blame_until = now + self.config.fast_window;
         for candidate in &mut self.candidates {
             candidate.penalty = 0;
+            candidate.seems_narrow = false;
             candidate.search_again(now, &self.config);
             if candidate.route != Route::Relay {
                 candidate.rtt = None;
@@ -449,8 +489,9 @@ impl PathMachine {
         let direct = self.current_candidate();
         match (candidate.route, direct) {
             (Route::Relay, _) if searching && candidate.rtt.is_none() => config.fast_interval,
-            // However quiet it is: what we use and what does not answer is asked again soon.
-            (Route::Relay, None) if waits && !self.relay_is_mute(now) => config.slow_interval,
+            // However quiet it is: what does not answer is asked again soon. But not for ever, the
+            // peer may be gone.
+            (Route::Relay, _) if waits && !self.relay_is_mute(now) => config.probe_timeout,
             (Route::Relay, None) => quiet,
             (Route::Relay, Some(_)) => config.spare_interval,
             (route, Some(_)) if route == self.current => match is_idle && !waits {
@@ -506,10 +547,7 @@ impl PathMachine {
         self.candidates.retain(|candidate| keep(candidate.route));
         self.outgoing.retain(|(route, _)| keep(*route));
         if !keep(self.current) {
-            self.current = Route::Relay;
-            self.reason = Reason::DirectExcluded;
-            self.current_since = now;
-            self.look_around(now);
+            self.move_to(Route::Relay, Reason::DirectExcluded, now);
         }
     }
 
@@ -574,7 +612,7 @@ impl PathMachine {
                 let expiry = c
                     .in_flight
                     .first()
-                    .map(|(_, sent)| *sent + self.config.probe_timeout);
+                    .map(|question| question.sent + self.config.probe_timeout);
                 [Some(c.next_ping), expiry]
             })
             .flatten()
@@ -585,18 +623,23 @@ impl PathMachine {
     }
 
     pub fn handle_timeout(&mut self, now: Instant) {
+        let timeout = self.config.probe_timeout;
         for candidate in &mut self.candidates {
-            let before = candidate.in_flight.len();
-            candidate
-                .in_flight
-                .retain(|(_, sent)| now < *sent + self.config.probe_timeout);
-            if candidate.in_flight.len() < before {
-                let was_full = candidate.pings_are_full(self.current);
-                if was_full && now >= candidate.fast_until {
-                    // Probably too narrow, and that may stay so for days.
-                    candidate.next_ping = max(candidate.next_ping, now + self.config.slow_interval);
-                }
+            let is_late = |question: &mut Question| now >= question.sent + timeout;
+            let late = candidate.in_flight.extract_if(.., is_late);
+            let (mut any, mut too_large) = (false, false);
+            for question in late {
+                any = true;
+                too_large |= question.is_full;
+            }
+            if any {
                 candidate.streak = 0;
+            }
+            candidate.seems_narrow |= too_large;
+            if too_large && candidate.route != self.current && now >= candidate.fast_until {
+                // That may stay so for days.
+                candidate.rests_until = now + self.config.spare_interval;
+                candidate.next_ping = max(candidate.next_ping, candidate.rests_until);
             }
         }
         if self
@@ -618,18 +661,25 @@ impl PathMachine {
                 sequence: self.next_sequence,
             };
             self.next_sequence += 1;
+            let is_idle = self.is_idle(now);
             let candidate = &self.candidates[index];
-            if candidate.route == self.current && candidate.unanswered_since.is_some() {
+            let is_current = candidate.route == self.current;
+            if is_current && candidate.unanswered_since.is_some() {
                 self.look_around(now);
             }
             let candidate = &mut self.candidates[index];
+            let is_full = candidate.is_due_for_proof(is_current, is_idle, &self.config);
             candidate.unanswered_since.get_or_insert(now);
             candidate.last_ping = Some(now);
-            candidate.in_flight.push((ping.transaction, now));
+            candidate.in_flight.push(Question {
+                transaction: ping.transaction,
+                sent: now,
+                is_full,
+            });
             let wait = self.interval(&self.candidates[index], now);
             let candidate = &mut self.candidates[index];
             candidate.next_ping = now + wait;
-            let packet = match candidate.pings_are_full(self.current) {
+            let packet = match is_full {
                 true => ping.seal_full_ping(&self.key, &self.peer),
                 false => ping.seal(&self.key, &self.peer),
             };
@@ -658,7 +708,7 @@ impl PathMachine {
         let current = self.current;
         for other in self.candidates.iter_mut().filter(|c| c.route != current) {
             let soon = other.last_ping.map(|last| last + self.config.fast_interval);
-            other.next_ping = min(other.next_ping, soon.map_or(now, |soon| max(soon, now)));
+            other.hasten(soon.map_or(now, |soon| max(soon, now)));
         }
     }
 
@@ -706,7 +756,7 @@ impl PathMachine {
                 && !list.addresses.contains(&address)
                 && let Some(current) = self.candidates.iter_mut().find(|c| c.route == self.current)
             {
-                current.next_ping = now;
+                current.hasten(now);
             }
             self.peer_addresses = list.addresses;
         }
@@ -772,19 +822,20 @@ impl PathMachine {
         for candidate in &mut self.candidates {
             if candidate.route == self.current && !on_relay && is_new {
                 // Perhaps the peer has moved there, and is no longer where we send to.
-                candidate.next_ping = now;
+                candidate.hasten(now);
             }
             if candidate.route != from {
                 continue;
             }
             if on_relay && from != Route::Relay {
-                // It reached us, so our pings may get through now too.
-                if !candidate.proven || now >= candidate.last_useful + LONG_SILENCE {
+                // It reached us, so our pings may get through now too. The silence before it may
+                // have been only the rest that both take from a narrow way.
+                let was_away = now >= candidate.last_useful + LONG_SILENCE;
+                if !candidate.proven || (was_away && !candidate.seems_narrow) {
                     candidate.fast_until = now + self.config.fast_window;
                 }
                 let gap = candidate.confirm_interval(now, &self.config);
-                let soon = candidate.last_ping.map_or(now, |last| max(last + gap, now));
-                candidate.next_ping = min(candidate.next_ping, soon);
+                candidate.hasten(candidate.last_ping.map_or(now, |last| max(last + gap, now)));
             }
             candidate.proven = true;
             candidate.last_useful = now;
@@ -815,11 +866,12 @@ impl PathMachine {
         let index = candidate
             .in_flight
             .iter()
-            .position(|(id, sent)| {
-                *id == pong.transaction && now < *sent + self.config.probe_timeout
+            .position(|question| {
+                question.transaction == pong.transaction
+                    && now < question.sent + self.config.probe_timeout
             })
             .ok_or(Rejected::UnknownTransaction)?;
-        let (_, sent) = candidate.in_flight.remove(index);
+        let Question { sent, is_full, .. } = candidate.in_flight.remove(index);
         catch_up(
             &mut self.replay,
             &mut self.peer_list_sequence,
@@ -836,11 +888,15 @@ impl PathMachine {
         });
         candidate.streak += 1;
         candidate.last_pong = Some(now);
+        if is_full || !candidate.needs_full_pings() {
+            candidate.last_proof = Some(now);
+            candidate.seems_narrow = false;
+        }
         candidate.last_useful = now;
         candidate.proven = true;
-        let waited = candidate.unanswered_since.take().map(|since| now - since);
+        let waiting_since = candidate.unanswered_since.take();
         self.last_answer = Some(now);
-        if from == Route::Relay && waited >= Some(self.config.fast_interval) {
+        if from == Route::Relay && waiting_since.is_some_and(|since| since < sent) {
             // It did not hear our first question, so it may have missed our last list too.
             self.hurry_list(now);
         }
@@ -868,7 +924,7 @@ impl PathMachine {
         let is_proven = streak >= candidate.enough(&self.config);
         let moves = match self.current_candidate() {
             // If nothing arrives over the relay, nothing is lost by moving.
-            None => is_proven || !relay_works,
+            None => is_proven || (!relay_works && candidate.last_proof == Some(now)),
             // A shorter time alone can have many reasons, also our own traffic. So that is
             // worth a move only now and then.
             Some(current) => {
@@ -882,14 +938,15 @@ impl PathMachine {
             }
         };
         if moves {
-            self.move_to(route, streak, now);
+            self.move_to(route, Reason::DirectProven { probes: streak }, now);
         }
     }
 
-    fn move_to(&mut self, route: Route, streak: u32, now: Instant) {
+    fn move_to(&mut self, route: Route, reason: Reason, now: Instant) {
         self.current = route;
-        self.reason = Reason::DirectProven { probes: streak };
+        self.reason = reason;
         self.current_since = now;
+        self.reschedule(now);
     }
 
     fn direct_deadline(&self) -> Option<Instant> {
@@ -914,19 +971,16 @@ impl PathMachine {
             candidate.unanswered_since = None;
         }
         let others = self.candidates[1..].iter();
-        let alive = others.filter(|c| c.route != silent && c.answers(now, &config));
+        let alive = others.filter(|c| c.route != silent && c.works(now, &config));
         if let Some(best) = alive.min_by_key(|c| c.rtt) {
-            let (route, streak) = (best.route, best.streak);
-            self.move_to(route, streak, now);
+            let probes = best.streak;
+            self.move_to(best.route, Reason::DirectProven { probes }, now);
             return;
         }
-        self.current = Route::Relay;
-        self.current_since = now;
-        self.reason = Reason::DirectSilent { for_: silent_for };
         for candidate in &mut self.candidates[1..] {
             candidate.search_again(now, &config);
         }
-        self.look_around(now);
+        self.move_to(Route::Relay, Reason::DirectSilent { for_: silent_for }, now);
         self.hurry_list(now);
     }
 }

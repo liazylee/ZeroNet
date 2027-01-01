@@ -45,6 +45,7 @@ use crate::{
     relay_client::{self, Event, RelayProblem},
     relay_protocol::{MAX_PAYLOAD, encode_datagram},
     stun,
+    surroundings::{LOOK_EVERY, Surroundings},
 };
 
 /// Packets waiting in any one queue. When full, new ones are dropped, as any
@@ -56,12 +57,10 @@ const STUN_RETRY: Duration = Duration::from_millis(500);
 const STUN_REFRESH: Duration = Duration::from_secs(20);
 /// After asking in vain for this long, the last answer is no longer believed.
 const STUN_PATIENCE: Duration = Duration::from_secs(60);
-/// How often to look whether the computer is on another network. Costs microseconds.
-const NETWORK_CHECK: Duration = Duration::from_secs(1);
 /// How often to ask for the addresses of all cards, which takes longer.
 const CARDS_CHECK: Duration = Duration::from_secs(30);
-/// If the clock on the wall is this far ahead of ours, or we are this late, the computer slept.
-const SLEPT: Duration = Duration::from_secs(10);
+/// If the STUN server has not answered for this long, there was no network.
+const OUTAGE: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone)]
 pub struct RelayConfig {
@@ -252,12 +251,11 @@ impl Endpoint {
                 exclude: config.exclude,
             },
             offered_addresses: offered_sender,
-            outward: None,
+            surroundings: Surroundings::new(now(), SystemTime::now()),
             cards: Vec::new(),
             card_sender,
             next_network_check: now(),
             next_cards_check: now(),
-            last_check: (now(), SystemTime::now()),
             deliver,
             relay_queue,
             relay_doubts,
@@ -503,15 +501,12 @@ struct Driver {
     forwarded: Option<SocketAddr>,
     rules: AddressRules,
     offered_addresses: watch::Sender<Vec<SocketAddr>>,
-    /// Our addresses on the cards that lead to the internet. `None` before the first look.
-    outward: Option<Vec<IpAddr>>,
-    /// Those on all cards.
+    surroundings: Surroundings,
+    /// Our addresses on all cards.
     cards: Vec<IpAddr>,
     card_sender: mpsc::Sender<Vec<IpAddr>>,
     next_network_check: Instant,
     next_cards_check: Instant,
-    /// The last check by our clock and by the one on the wall.
-    last_check: (Instant, SystemTime),
     deliver: mpsc::Sender<(Weak<()>, Received)>,
     relay_queue: mpsc::Sender<Bytes>,
     /// Tells the relay client to look whether its connection still works.
@@ -571,7 +566,7 @@ impl Driver {
     fn do_timed_work(&mut self) -> Instant {
         let now = now();
         if now >= self.next_network_check {
-            self.next_network_check = now + NETWORK_CHECK;
+            self.next_network_check = now + LOOK_EVERY;
             self.look_at_network(now);
         }
         let mut deadline = self.next_network_check;
@@ -582,7 +577,9 @@ impl Driver {
                 let request = stun::Message::BindingRequest {
                     transaction: client.transaction,
                 };
-                let _ = self.sockets.send(&request.encode(), client.server);
+                if !self.rules.excludes(client.server.ip()) {
+                    let _ = self.sockets.send(&request.encode(), client.server);
+                }
                 let since = *client.unanswered_since.get_or_insert(now);
                 forgotten = now >= since + STUN_PATIENCE
                     && self
@@ -617,53 +614,45 @@ impl Driver {
         deadline
     }
 
-    /// Notices another network, and that the computer has slept. In both cases connections are
-    /// dead without anybody saying so, and waiting for that to show would take half a minute.
+    /// What [`surroundings`](crate::surroundings) notices, and what follows from it.
     fn look_at_network(&mut self, now: Instant) {
-        let (by_our_clock, on_the_wall) = self.last_check;
-        self.last_check = (now, SystemTime::now());
-        let passed = now - by_our_clock;
-        // Somebody may have set it back.
-        let on_the_wall = on_the_wall.elapsed().unwrap_or_default();
-        // Our clock stands still during sleep on some systems and goes on on others.
-        let slept = on_the_wall > passed + SLEPT || passed > NETWORK_CHECK + SLEPT;
-
-        let mut moved = false;
-        if self.rules.is_open() {
-            let servers = [self.stun.as_ref().map(|c| c.server), self.relay_address];
-            let outward = servers.into_iter().flatten();
-            let outward = outward.filter_map(addresses::local_ip_towards);
-            let outward: Vec<_> = outward
+        let servers = [self.stun.as_ref().map(|c| c.server), self.relay_address];
+        let outward: Vec<_> = match self.rules.is_open() {
+            true => servers
+                .into_iter()
+                .flatten()
+                .filter_map(addresses::local_ip_towards)
                 .chain(addresses::ipv6_towards_the_internet())
-                .collect();
-            let changed = self.outward.as_ref() != Some(&outward);
-            // Another way in addition is good news, and no reason to doubt the others.
-            moved = self.outward.as_ref().is_some_and(|old| {
-                let is_gone = |ip| !outward.contains(ip);
-                old.iter().any(is_gone) || (old.is_empty() && !outward.is_empty())
+                .collect(),
+            false => Vec::new(),
+        };
+        let changed = self.surroundings.outward() != outward;
+        let wall = SystemTime::now();
+        let news = self
+            .surroundings
+            .look(outward, addresses::is_ours, now, wall);
+        if self.rules.is_open() && (changed || now >= self.next_cards_check) {
+            self.next_cards_check = now + CARDS_CHECK;
+            let tell = self.card_sender.clone();
+            spawn_blocking(move || {
+                let _ = tell.try_send(addresses::ipv4_of_cards());
             });
-            self.outward = Some(outward);
-            if changed || now >= self.next_cards_check {
-                self.next_cards_check = now + CARDS_CHECK;
-                let tell = self.card_sender.clone();
-                spawn_blocking(move || {
-                    let _ = tell.try_send(addresses::ipv4_of_cards());
-                });
-            }
         }
-        if moved {
+        if news.moved {
             // That was our address in the other network.
             self.public_address
                 .send_if_modified(|old| old.take().is_some());
         }
         let has_news = self.update_offer();
-        if moved || slept {
+        if news.moved || news.slept {
             for peer in self.peers.values_mut() {
                 peer.machine.network_changed(now);
             }
+        }
+        if news.moved || news.slept || (news.new_way && !self.relay_connected) {
             self.relay_doubts.notify_one();
         }
-        if moved || slept || has_news {
+        if news.moved || news.slept || has_news {
             self.ask_stun_now();
         }
     }
@@ -673,7 +662,7 @@ impl Driver {
         let offer = self.rules.offer(Known {
             observed: *self.public_address.borrow(),
             forwarded: self.forwarded,
-            outward: self.outward.as_deref().unwrap_or_default(),
+            outward: self.surroundings.outward(),
             cards: &self.cards,
         });
         let changed = *self.offered_addresses.borrow() != offer;
@@ -805,7 +794,12 @@ impl Driver {
             {
                 client.transaction = crate::random();
                 client.next = now() + STUN_REFRESH;
-                client.unanswered_since = None;
+                let since = client.unanswered_since.take();
+                let had_outage = since.is_some_and(|since| now() >= since + OUTAGE);
+                if had_outage && !self.relay_connected {
+                    // So it may be possible to reach the relay again too.
+                    self.relay_doubts.notify_one();
+                }
                 let mapped = stun::plain(mapped);
                 self.public_address
                     .send_if_modified(|old| old.replace(mapped) != Some(mapped));

@@ -12,6 +12,7 @@ use std::{
 
 use meshnet_connectivity::{
     Endpoint, EndpointConfig, Identity, PathConfig, ProbeKey, Route,
+    probe::{Kind, Probe},
     stun::{self, Message},
 };
 use tokio::{
@@ -133,4 +134,76 @@ async fn the_public_address_is_forgotten_when_nobody_confirms_it_any_more() {
         assert!(begin.elapsed() <= Duration::from_secs(90));
         assert_eq!(*offered.borrow(), [own], "peers are told so too");
     }
+}
+
+/// How many pings a peer gets from us in a minute, if it answers each, and payload goes this way.
+async fn pings_in_a_minute(we_send: bool, peer_sends: bool) -> usize {
+    let [alice, bob] = [Identity::generate(), Identity::generate()];
+    let key = ProbeKey::from_bytes([1; 32]);
+    let device = endpoint("127.0.0.1:0", &alice, None).await;
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut status = device.add_peer(bob.id(), key.clone()).await.unwrap();
+    let here = peer.local_addr().unwrap();
+    device.add_candidate(bob.id(), here).await.unwrap();
+
+    let mut buffer = [0; 2000];
+    let mut pings = 0;
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let begin = Instant::now();
+    // The first minute is for finding the path and coming to rest.
+    while begin.elapsed() < Duration::from_secs(120) {
+        tokio::select! {
+            received = peer.recv_from(&mut buffer) => {
+                let (length, from) = received.unwrap();
+                let Ok(ping) = Probe::open(&buffer[..length], &key, &bob.id(), &alice.id()) else {
+                    continue;
+                };
+                pings += usize::from(begin.elapsed() >= Duration::from_secs(60));
+                let pong = Probe { kind: Kind::Pong, sender: bob.id(), ..ping };
+                peer.send_to(&pong.seal(&key, &alice.id()), from).await.unwrap();
+            }
+            _ = tick.tick() => {
+                if we_send {
+                    device.send(bob.id(), vec![4; 100]).unwrap();
+                }
+                if peer_sends {
+                    peer.send_to(&[4; 100], device.local_address()).await.unwrap();
+                }
+            }
+        }
+    }
+    assert_eq!(status.borrow_and_update().route, Route::Direct(here));
+    pings
+}
+
+#[tokio::test(start_paused = true)]
+async fn payload_in_either_direction_keeps_the_path_under_watch() {
+    let quiet = pings_in_a_minute(false, false).await;
+    assert!((3..=6).contains(&quiet), "{quiet}");
+    for (we_send, peer_sends) in [(true, false), (false, true)] {
+        let busy = pings_in_a_minute(we_send, peer_sends).await;
+        assert!((100..=130).contains(&busy), "{busy}");
+    }
+}
+
+/// A route into the tunnel may lead there.
+#[tokio::test(start_paused = true)]
+async fn nothing_goes_to_an_excluded_address_not_even_a_question() {
+    let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = server.local_addr().unwrap();
+    let device = endpoint("127.0.0.1:0", &Identity::generate(), Some(address)).await;
+    let mut buffer = [0; 100];
+    server.recv_from(&mut buffer).await.unwrap();
+
+    let excluder = device.excluder();
+    let exclude = move || excluder.set(vec![address.ip()..=address.ip()]);
+    tokio::task::spawn_blocking(exclude).await.unwrap().unwrap();
+    while server.try_recv_from(&mut buffer).is_ok() {}
+    let later = timeout(Duration::from_secs(60), server.recv_from(&mut buffer)).await;
+    assert!(later.is_err());
+    assert_eq!(
+        *device.offered_addresses().borrow(),
+        [],
+        "nor is it offered"
+    );
 }

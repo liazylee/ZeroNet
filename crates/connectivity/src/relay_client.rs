@@ -3,7 +3,7 @@
 use std::{
     fmt, io,
     mem::discriminant,
-    net::{SocketAddr, ToSocketAddrs},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     sync::Arc,
     thread,
     time::Duration,
@@ -103,14 +103,16 @@ pub(crate) async fn run(
     while !events.is_closed() {
         let login = tokio::select! {
             login = connect(&config, &connector, &identity, &mut failed) => login,
-            () = doubts.notified() => {
+            // It may have begun in another network, and wait for an answer that cannot come.
+            // But if there are many doubts, each would undo what has nearly succeeded.
+            () = async { doubts.notified().await; sleep(DOUBT_TIMEOUT).await } => {
                 retry = FIRST_RETRY;
                 continue;
             }
             () = events.closed() => return,
         };
         match login {
-            Ok((stream, address)) => {
+            Ok((stream, address, own_ip)) => {
                 problem.send_replace(None);
                 retry = FIRST_RETRY;
                 // Packets queued before the break are stale by now.
@@ -118,7 +120,8 @@ pub(crate) async fn run(
                 if events.send(Event::Connected(address)).await.is_err() {
                     return;
                 }
-                let end = exchange(stream, address, &mut outgoing, &events, &doubts).await;
+                let ends = (own_ip, address);
+                let end = exchange(stream, ends, &mut outgoing, &events, &doubts).await;
                 if events.send(Event::Disconnected).await.is_err() {
                     return;
                 }
@@ -142,14 +145,15 @@ pub(crate) async fn run(
     }
 }
 
-/// Returns a logged-in connection, or says why there is none. `failed` is only for
+/// Returns a logged-in connection with the relay's address and ours, or says why there is none.
+/// `failed` is only for
 /// [`log_in_to_any`].
 async fn connect(
     config: &RelayConfig,
     connector: &Connector,
     identity: &Identity,
     failed: &mut Vec<SocketAddr>,
-) -> Result<(WebSocketStream<Stream>, SocketAddr), RelayProblem> {
+) -> Result<(WebSocketStream<Stream>, SocketAddr, IpAddr), RelayProblem> {
     let unreachable = |error: io::Error| RelayProblem::Unreachable(error.to_string());
     let addresses = timeout(LOOKUP_TIMEOUT, look_up(config.address.clone())).await;
     let addresses = addresses.unwrap_or_else(|_| {
@@ -169,21 +173,21 @@ async fn log_in_to_any(
     identity: &Identity,
     mut addresses: Vec<SocketAddr>,
     failed: &mut Vec<SocketAddr>,
-) -> Result<(WebSocketStream<Stream>, SocketAddr), RelayProblem> {
+) -> Result<(WebSocketStream<Stream>, SocketAddr, IpAddr), RelayProblem> {
     failed.retain(|address| addresses.contains(address));
     addresses.sort_by_key(|address| failed.iter().position(|other| other == address));
     let (tcp, address) = connect_to_any(&addresses, failed)
         .await
         .map_err(RelayProblem::Unreachable)?;
-    tcp.set_nodelay(true)
-        .map_err(|error| RelayProblem::Unreachable(error.to_string()))?;
+    let own_address = tcp.set_nodelay(true).and_then(|()| tcp.local_addr());
+    let own_address = own_address.map_err(|error| RelayProblem::Unreachable(error.to_string()))?;
     failed.retain(|other| *other != address);
     // One limit for everything up to the welcome, TLS included.
     let login = log_in(config, connector, identity, tcp);
     let login = timeout(protocol::HANDSHAKE_TIMEOUT, login).await;
     let login = login.unwrap_or(Err(RelayProblem::Silent));
     let stream = login.inspect_err(|_| failed.push(address))?;
-    Ok((stream, address))
+    Ok((stream, address, own_address.ip()))
 }
 
 /// A lookup cannot be interrupted. Tokio would do it in a thread that the program has to wait
@@ -288,15 +292,14 @@ enum End {
     OtherNetwork,
 }
 
-/// `relay` is the address at the other end.
+/// `own_ip` is ours on this connection, `relay` the address at the other end.
 async fn exchange(
     stream: WebSocketStream<Stream>,
-    relay: SocketAddr,
+    (own_ip, relay): (IpAddr, SocketAddr),
     outgoing: &mut mpsc::Receiver<Bytes>,
     events: &mpsc::Sender<Event>,
     doubts: &Notify,
 ) -> Result<End, Error> {
-    let own_ip = local_ip_towards(relay);
     let (mut sink, mut stream) = stream.split();
     let ping_now = Notify::new();
     // Two independent loops: a stalled send must not stop us from reading.
@@ -324,8 +327,9 @@ async fn exchange(
                 () = doubts.notified() => {
                     end = End::OtherNetwork;
                     // The system would take another way there now, so nothing that we send by
-                    // the old one arrives.
-                    if local_ip_towards(relay) != own_ip {
+                    // the old one arrives. With several equal ways it throws dice each time.
+                    let leads_there = |_| local_ip_towards(relay) == Some(own_ip);
+                    if !(0..5).any(leads_there) {
                         return Ok(end);
                     }
                     ping_now.notify_one();
@@ -536,7 +540,7 @@ mod tests {
         let mut attempt = async |addresses: &[SocketAddr]| {
             let addresses = addresses.to_vec();
             let login = log_in_to_any(&config, &connector, &identity, addresses, &mut failed);
-            login.await.map(|(_, address)| address)
+            login.await.map(|(_, address, _)| address)
         };
         let all = [mute, rude, good];
         assert!(matches!(attempt(&all).await, Err(RelayProblem::Silent)));

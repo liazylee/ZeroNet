@@ -16,6 +16,7 @@ pub mod probe;
 mod relay_client;
 pub mod relay_protocol;
 pub mod stun;
+mod surroundings;
 
 pub use endpoint::{
     Dropped, Endpoint, EndpointConfig, Excluder, Forwarded, Received, RelayConfig, SendError,

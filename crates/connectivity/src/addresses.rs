@@ -213,6 +213,11 @@ pub(crate) fn local_ip_towards(target: SocketAddr) -> Option<IpAddr> {
     Some(socket.local_addr().ok()?.ip())
 }
 
+/// Whether this computer has this address at the moment.
+pub(crate) fn is_ours(ip: IpAddr) -> bool {
+    UdpSocket::bind((ip, 0)).is_ok()
+}
+
 /// The IPv6 address that this computer uses towards the internet. Systems have several, and
 /// change the one they send from for privacy. Only that one is of use to a peer: its router
 /// and ours let in only what fits to something that was sent.
@@ -226,18 +231,28 @@ pub(crate) fn ipv6_towards_the_internet() -> Option<IpAddr> {
 /// the internet is elsewhere: cable and Wi-Fi at the same time, or another VPN that takes
 /// everything. Takes milliseconds on Windows.
 pub(crate) fn ipv4_of_cards() -> Vec<IpAddr> {
+    use getifaddrs::InterfaceFlags;
     let Ok(cards) = getifaddrs::getifaddrs() else {
         return Vec::new();
     };
-    let up = cards.filter(|card| card.flags.contains(getifaddrs::InterfaceFlags::UP));
-    let mut found: Vec<_> = up
-        .filter_map(|card| card.address.ip_addr())
-        .filter(|ip| matches!(ip, IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_link_local()))
-        .collect();
-    // The system may list them in another order each time, which is no news.
-    found.sort();
+    let up = cards.filter(|card| card.flags.contains(InterfaceFlags::UP));
+    let found = up.filter_map(|card| match card.address.ip_addr()? {
+        IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_link_local() => {
+            Some((card.flags.contains(InterfaceFlags::RUNNING), ip))
+        }
+        _ => None,
+    });
+    in_order(found.collect())
+}
+
+/// Each with whether anybody is connected to its card. Always in the same order, as the system
+/// may list them in another one each time. The bridges of Docker, WSL and other virtual machines
+/// come last: there can be many, and hardly ever does one lead to a peer.
+fn in_order(mut found: Vec<(bool, Ipv4Addr)>) -> Vec<IpAddr> {
+    let is_bridge = |ip: Ipv4Addr| ip.octets()[0] == 172 && ip.is_private();
+    found.sort_by_key(|&(is_connected, ip)| (!is_connected, is_bridge(ip), ip));
     found.dedup();
-    found
+    found.into_iter().map(|(_, ip)| ip.into()).collect()
 }
 
 #[cfg(test)]
@@ -441,6 +456,27 @@ mod tests {
     }
 
     #[test]
+    fn many_bridges_do_not_push_a_real_card_off_the_list() {
+        let cards = [
+            (true, [172, 17, 0, 1]),
+            (false, [10, 9, 9, 9]),
+            (true, [192, 168, 1, 5]),
+            (false, [172, 18, 0, 1]),
+            (true, [10, 1, 0, 2]),
+            (true, [172, 17, 0, 1]),
+        ];
+        let order = in_order(cards.map(|(up, ip)| (up, ip.into())).into());
+        let expected = [
+            [10, 1, 0, 2],
+            [192, 168, 1, 5],
+            [172, 17, 0, 1],
+            [10, 9, 9, 9],
+            [172, 18, 0, 1],
+        ];
+        assert_eq!(order, expected.map(IpAddr::from));
+    }
+
+    #[test]
     fn the_system_says_what_our_own_addresses_are() {
         let here = "127.0.0.1:9".parse().unwrap();
         assert_eq!(local_ip_towards(here), Some(Ipv4Addr::LOCALHOST.into()));
@@ -449,8 +485,8 @@ mod tests {
             .into_iter()
             .chain(ipv6_towards_the_internet())
         {
-            assert!(!ip.is_loopback());
-            UdpSocket::bind((ip, 0)).unwrap();
+            assert!(!ip.is_loopback() && is_ours(ip), "{ip}");
         }
+        assert!(!is_ours([192, 0, 2, 1].into()), "only for examples");
     }
 }
