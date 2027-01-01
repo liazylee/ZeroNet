@@ -4,6 +4,7 @@ use std::{
     fmt, io,
     mem::discriminant,
     net::{SocketAddr, ToSocketAddrs},
+    sync::Arc,
     thread,
     time::Duration,
 };
@@ -12,8 +13,8 @@ use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use meshnet_tls::{ClientTls, ConnectError, Connector, Stream};
 use tokio::{
     net::TcpStream,
-    sync::{mpsc, oneshot, watch},
-    time::{interval, sleep, timeout},
+    sync::{Notify, mpsc, oneshot, watch},
+    time::{Instant, interval, sleep, sleep_until, timeout},
 };
 use tokio_tungstenite::{
     WebSocketStream, client_async_with_config,
@@ -32,6 +33,8 @@ const LAST_RETRY: Duration = Duration::from_secs(10);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// The next address is tried after this long, while the ones before may still answer.
 const NEXT_ADDRESS: Duration = Duration::from_millis(250);
+/// A connection in doubt must show a sign of life within this time.
+const DOUBT_TIMEOUT: Duration = Duration::from_secs(3);
 /// A name with more addresses than this is a mistake, or worse. The rest are not tried.
 const MAX_ADDRESSES: usize = 8;
 
@@ -83,13 +86,15 @@ impl fmt::Display for RelayProblem {
 }
 
 /// Runs until the endpoint goes away. `outgoing` holds ready-made frames, `problem` why
-/// the last attempt failed.
+/// the last attempt failed. `doubts` says that the computer has slept or is on another
+/// network, so the connection may be dead, and an attempt that failed may now succeed.
 pub(crate) async fn run(
     config: RelayConfig,
     identity: Identity,
     mut outgoing: mpsc::Receiver<Bytes>,
     events: mpsc::Sender<Event>,
     problem: watch::Sender<Option<RelayProblem>>,
+    doubts: Arc<Notify>,
 ) {
     let connector = Connector::new(&config.tls);
     let mut retry = FIRST_RETRY;
@@ -97,6 +102,10 @@ pub(crate) async fn run(
     while !events.is_closed() {
         let login = tokio::select! {
             login = connect(&config, &connector, &identity, &mut failed) => login,
+            () = doubts.notified() => {
+                retry = FIRST_RETRY;
+                continue;
+            }
             () = events.closed() => return,
         };
         match login {
@@ -108,7 +117,7 @@ pub(crate) async fn run(
                 if events.send(Event::Connected(address)).await.is_err() {
                     return;
                 }
-                let _ = exchange(stream, &mut outgoing, &events).await;
+                let _ = exchange(stream, &mut outgoing, &events, &doubts).await;
                 if events.send(Event::Disconnected).await.is_err() {
                     return;
                 }
@@ -119,8 +128,12 @@ pub(crate) async fn run(
         }
         // Random extra wait, so a restarted relay is not hit by everyone at once.
         let [jitter] = crate::random();
-        sleep(retry.mul_f64(1.0 + f64::from(jitter) / 255.0)).await;
+        let wait = retry.mul_f64(1.0 + f64::from(jitter) / 255.0);
         retry = (retry * 2).min(LAST_RETRY);
+        tokio::select! {
+            () = sleep(wait) => {}
+            () = doubts.notified() => retry = FIRST_RETRY,
+        }
     }
 }
 
@@ -267,8 +280,10 @@ async fn exchange(
     stream: WebSocketStream<Stream>,
     outgoing: &mut mpsc::Receiver<Bytes>,
     events: &mpsc::Sender<Event>,
+    doubts: &Notify,
 ) -> Result<(), Error> {
     let (mut sink, mut stream) = stream.split();
+    let ping_now = Notify::new();
     // Two independent loops: a stalled send must not stop us from reading.
     let write = async {
         let mut ping = interval(protocol::PING_INTERVAL);
@@ -279,22 +294,34 @@ async fn exchange(
                     None => return Ok(()),
                 },
                 _ = ping.tick() => Message::Ping(Bytes::new()),
+                () = ping_now.notified() => Message::Ping(Bytes::new()),
             };
             sink.send(message).await?;
         }
     };
     let read = async {
-        while let Ok(Some(message)) = timeout(protocol::IDLE_TIMEOUT, stream.next()).await {
-            let Message::Binary(frame) = message? else {
-                continue;
+        let mut silent_until = Instant::now() + protocol::IDLE_TIMEOUT;
+        loop {
+            let message = tokio::select! {
+                message = stream.next() => message,
+                () = sleep_until(silent_until) => return Ok(()),
+                () = doubts.notified() => {
+                    ping_now.notify_one();
+                    silent_until = silent_until.min(Instant::now() + DOUBT_TIMEOUT);
+                    continue;
+                }
             };
-            if let Some((source, payload)) = protocol::decode_datagram(&frame)
+            let Some(message) = message else {
+                return Ok(());
+            };
+            silent_until = Instant::now() + protocol::IDLE_TIMEOUT;
+            if let Message::Binary(frame) = message?
+                && let Some((source, payload)) = protocol::decode_datagram(&frame)
                 && events.send(Event::Datagram(source, payload)).await.is_err()
             {
-                break;
+                return Ok(());
             }
         }
-        Ok(())
     };
     tokio::select! {
         result = write => result,
@@ -304,10 +331,9 @@ async fn exchange(
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use tokio::{
-        net::{TcpListener, TcpSocket},
-        time::Instant,
-    };
+    use std::future::pending;
+
+    use tokio::net::{TcpListener, TcpSocket};
 
     use super::*;
 
@@ -385,6 +411,84 @@ mod tests {
                 .await
                 .unwrap();
         }
+    }
+
+    /// Lets every device in. Afterwards it listens to each, or never again.
+    async fn relay(listener: TcpListener, listens: bool) {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut client = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                let challenge = protocol::new_challenge().to_vec();
+                client.send(Message::binary(challenge)).await.unwrap();
+                client.next().await.unwrap().unwrap();
+                let welcome = Message::binary(protocol::WELCOME);
+                client.send(welcome).await.unwrap();
+                while listens && client.next().await.is_some() {}
+                pending::<()>().await;
+            });
+        }
+    }
+
+    /// After a change of network nobody says that the old connection is dead. With the real
+    /// clock: a pretend one would run ahead while the system connects.
+    #[tokio::test]
+    async fn a_connection_in_doubt_must_show_a_sign_of_life() {
+        for listens in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = RelayConfig {
+                address: listener.local_addr().unwrap().to_string(),
+                name: "lab".into(),
+                tls: ClientTls::None,
+            };
+            tokio::spawn(relay(listener, listens));
+            let (_queue, outgoing) = mpsc::channel(1);
+            let (tell, mut events) = mpsc::channel(1);
+            let (problem, _) = watch::channel(None);
+            let doubts = Arc::<Notify>::default();
+            let identity = Identity::generate();
+            let client = run(config, identity, outgoing, tell, problem, doubts.clone());
+            tokio::spawn(client);
+            assert!(matches!(events.recv().await, Some(Event::Connected(_))));
+            doubts.notify_one();
+            let begin = Instant::now();
+            if listens {
+                let news = timeout(DOUBT_TIMEOUT * 2, events.recv()).await;
+                assert!(news.is_err(), "it was there all the time");
+                continue;
+            }
+            assert!(matches!(events.recv().await, Some(Event::Disconnected)));
+            assert!(matches!(events.recv().await, Some(Event::Connected(_))));
+            assert!(begin.elapsed() <= DOUBT_TIMEOUT + Duration::from_secs(2));
+        }
+    }
+
+    /// Without a network every attempt fails, and the waits between them grow.
+    #[tokio::test]
+    async fn with_a_network_again_nobody_waits_for_the_next_attempt() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let config = RelayConfig {
+            address: address.to_string(),
+            name: "lab".into(),
+            tls: ClientTls::None,
+        };
+        let (_queue, outgoing) = mpsc::channel(1);
+        let (tell, mut events) = mpsc::channel(1);
+        let (problem, _) = watch::channel(None);
+        let doubts = Arc::<Notify>::default();
+        let identity = Identity::generate();
+        let client = run(config, identity, outgoing, tell, problem, doubts.clone());
+        tokio::spawn(client);
+        // The next wait takes 4 to 8 seconds, or has just begun.
+        sleep(Duration::from_secs(8)).await;
+        let listener = TcpListener::bind(address).await.unwrap();
+        tokio::spawn(relay(listener, true));
+        doubts.notify_one();
+        let begin = Instant::now();
+        assert!(matches!(events.recv().await, Some(Event::Connected(_))));
+        assert!(begin.elapsed() < Duration::from_secs(1));
     }
 
     #[tokio::test(start_paused = true)]

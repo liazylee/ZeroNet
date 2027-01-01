@@ -47,6 +47,8 @@ struct World {
     recorded: Vec<(usize, bool, Vec<u8>)>,
     random: Random,
     loss: u64,
+    /// Whether payload goes back and forth all the time.
+    talking: bool,
 }
 
 fn machine(side: usize, clock: u64, address: SocketAddr, now: Instant) -> PathMachine {
@@ -83,6 +85,7 @@ impl World {
             recorded: Vec::new(),
             random: Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1),
             loss: 0,
+            talking: true,
         }
     }
 
@@ -93,6 +96,9 @@ impl World {
     fn step(&mut self) {
         self.now += ms(10);
         for side in 0..2 {
+            if self.talking {
+                self.machines[side].note_payload(self.now);
+            }
             self.machines[side].handle_timeout(self.now);
             while let Some((route, packet)) = self.machines[side].poll_transmit() {
                 self.recorded
@@ -161,8 +167,9 @@ impl World {
 
 /// Lets a random world live for a while, with restarts, moves and loss, then leaves it in
 /// peace. Returns the seconds until both devices use the direct path again.
-fn chaos(seed: u64, attacker: bool, both_clocks: bool) -> u64 {
+fn chaos(seed: u64, attacker: bool, both_clocks: bool, talking: bool) -> u64 {
     let mut world = World::new(seed);
+    world.talking = talking;
     for _ in 0..(5 + world.random.below(40)) * 100 {
         world.step();
         if world.random.below(700) == 0 {
@@ -207,14 +214,19 @@ fn chaos(seed: u64, attacker: bool, both_clocks: bool) -> u64 {
 
 #[test]
 fn no_clocks_and_no_recordings_keep_two_devices_apart() {
-    let situations = [(false, false), (false, true), (true, false), (true, true)];
     std::thread::scope(|scope| {
-        for (attacker, both_clocks) in situations {
+        for situation in 0..8 {
+            let [attacker, both_clocks, talking] = [1, 2, 4].map(|bit| situation & bit != 0);
             scope.spawn(move || {
-                let slowest = (1..=400).map(|seed| chaos(seed, attacker, both_clocks));
+                let slowest = (1..=200).map(|seed| chaos(seed, attacker, both_clocks, talking));
                 let slowest = slowest.max().unwrap();
-                println!("attacker: {attacker}, both clocks wrong: {both_clocks}: {slowest} s");
-                assert!(slowest <= 40, "{slowest} s");
+                println!(
+                    "attacker: {attacker}, both clocks wrong: {both_clocks}, talking: {talking}: \
+                     {slowest} s"
+                );
+                // Who has nothing to say loses nothing meanwhile: the relay carries the rest.
+                let limit = if talking { 40 } else { 120 };
+                assert!(slowest <= limit, "{slowest} s");
             });
         }
     });

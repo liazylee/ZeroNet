@@ -10,7 +10,10 @@ use std::{
     time::Duration,
 };
 
-use meshnet_connectivity::{Endpoint, EndpointConfig, Identity, PathConfig, stun::Message};
+use meshnet_connectivity::{
+    Endpoint, EndpointConfig, Identity, PathConfig, ProbeKey, Route,
+    stun::{self, Message},
+};
 use tokio::{
     net::UdpSocket,
     time::{Instant, sleep, timeout},
@@ -28,41 +31,54 @@ async fn endpoint(bind: &str, identity: &Identity, stun_server: Option<SocketAdd
     Endpoint::bind(config).await.unwrap()
 }
 
-/// An IPv6 socket on "any address" receives IPv4 packets too, on Linux. Their senders are
-/// then called `::ffff:127.0.0.1`, which only that computer understands.
-#[cfg(target_os = "linux")]
+/// "Any address" means both families, whichever one is written down. The peer has only one.
 #[tokio::test(start_paused = true)]
-async fn an_ipv6_socket_that_serves_ipv4_calls_the_addresses_by_their_plain_names() {
-    use meshnet_connectivity::{ProbeKey, Route, stun};
+async fn on_any_address_a_device_speaks_ipv4_and_ipv6() {
+    for any in ["0.0.0.0:0", "[::]:0"] {
+        for loopback in ["127.0.0.1:0", "[::1]:0"] {
+            let [alice, bob] = [Identity::generate(), Identity::generate()];
+            let server = UdpSocket::bind(loopback).await.unwrap();
+            let server_address = server.local_addr().unwrap();
+            tokio::spawn(stun::serve(server));
+            let a = endpoint(any, &alice, Some(server_address)).await;
+            let b = endpoint(loopback, &bob, Some(server_address)).await;
+            let [a_address, b_address] = [&a, &b].map(|endpoint| endpoint.public_address());
+            let mut addresses = Vec::new();
+            for mut public in [a_address, b_address] {
+                let answer = timeout(Duration::from_secs(5), public.wait_for(Option::is_some));
+                addresses.extend(*answer.await.expect("an answer").unwrap());
+            }
 
-    let [alice, bob] = [Identity::generate(), Identity::generate()];
-    let server = UdpSocket::bind("[::]:0").await.unwrap();
-    let port = server.local_addr().unwrap().port();
-    tokio::spawn(stun::serve(server));
-    let server = SocketAddr::from(([127, 0, 0, 1], port));
-
-    let a = endpoint("[::]:0", &alice, Some(server)).await;
-    let b = endpoint("127.0.0.1:0", &bob, Some(server)).await;
-    let a_address = SocketAddr::from(([127, 0, 0, 1], a.local_address().port()));
-    for (endpoint, address) in [(&a, a_address), (&b, b.local_address())] {
-        let mut public = endpoint.public_address();
-        let answer = timeout(Duration::from_secs(5), public.wait_for(Option::is_some)).await;
-        assert_eq!(*answer.expect("an answer").unwrap(), Some(address));
+            // Only one of them knows where the other is.
+            let key = ProbeKey::from_bytes([1; 32]);
+            let mut a_status = a.add_peer(bob.id(), key.clone()).await.unwrap();
+            let mut b_status = b.add_peer(alice.id(), key).await.unwrap();
+            a.add_candidate(bob.id(), addresses[1]).await.unwrap();
+            for (status, address) in [(&mut a_status, addresses[1]), (&mut b_status, addresses[0])]
+            {
+                let direct = status.wait_for(|status| status.route == Route::Direct(address));
+                let direct = timeout(Duration::from_secs(10), direct).await;
+                direct.expect("a direct path").unwrap();
+            }
+        }
     }
+}
 
-    // Only one of them knows where the other is.
-    let key = ProbeKey::from_bytes([1; 32]);
-    let mut a_status = a.add_peer(bob.id(), key.clone()).await.unwrap();
-    let mut b_status = b.add_peer(alice.id(), key).await.unwrap();
-    a.add_candidate(bob.id(), b.local_address()).await.unwrap();
-    for (status, address) in [
-        (&mut a_status, b.local_address()),
-        (&mut b_status, a_address),
-    ] {
-        let direct = status.wait_for(|status| status.route == Route::Direct(address));
-        let direct = timeout(Duration::from_secs(10), direct).await;
-        direct.expect("a direct path").unwrap();
+#[tokio::test(start_paused = true)]
+async fn a_port_that_the_router_passes_on_is_offered_as_long_as_it_does() {
+    let device = endpoint("127.0.0.1:0", &Identity::generate(), None).await;
+    let (own, forwarded) = (device.local_address(), device.forwarded().unwrap());
+    assert_eq!(forwarded.port(), own.port());
+    let outside = SocketAddr::from(([127, 0, 0, 9], 4000));
+    let mut offered = device.offered_addresses();
+    for (address, expected) in [(Some(outside), vec![outside, own]), (None, vec![own])] {
+        forwarded.set(address).await.unwrap();
+        let told = timeout(Duration::from_secs(5), offered.wait_for(|o| *o == expected));
+        told.await.expect("not offered").unwrap();
     }
+    drop(device);
+    sleep(Duration::from_secs(1)).await;
+    assert!(forwarded.set(None).await.is_err(), "it keeps nothing alive");
 }
 
 #[tokio::test(start_paused = true)]

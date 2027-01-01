@@ -7,16 +7,22 @@
 //!   +-------+ -----------------------------> +--------+
 //!   | relay |                                | direct |
 //!   +-------+ <----------------------------- +--------+
-//!     start        no answer for 2 seconds
+//!     start      no answer for 1.5 seconds
 //! ```
 //!
-//! While nothing comes through the relay, one good probe is enough to go up.
+//! While nothing comes through the relay, one good probe is enough to go up. From one direct
+//! address it moves straight to another that is clearly better, or that still answers when
+//! the first does not.
+//!
+//! How often it asks depends on whether anybody is talking ([`PathMachine::note_payload`]).
+//! A question without an answer is repeated soon in any case, so a quiet path is asked
+//! seldom and still judged fast.
 
 use std::{
-    cmp::min,
+    cmp::{max, min},
     collections::VecDeque,
     fmt,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -35,6 +41,10 @@ const NEW_ADDRESS_BURST: u32 = 16;
 const NEW_ADDRESS_INTERVAL: Duration = Duration::from_secs(5);
 /// However often the peer's list changes, ours is not repeated faster.
 const LIST_REPLY_GAP: Duration = Duration::from_secs(1);
+/// A peer that is heard again after this long may have become reachable.
+const LONG_SILENCE: Duration = Duration::from_secs(30);
+/// What makes a round trip "about the same", besides a quarter of it: Wi-Fi alone varies so.
+const ABOUT_THE_SAME: Duration = Duration::from_millis(5);
 /// An address that only a ping or an answer taught us is dropped when neither has come from
 /// there for this long. The one that answered last stays: without the relay, nothing may bring
 /// it back. A false sending address never answers.
@@ -101,37 +111,52 @@ pub struct PathStatus {
 
 #[derive(Debug, Clone, Copy)]
 pub struct PathConfig {
+    /// Time between probes of an address that has just answered, until it is used.
+    pub confirm_interval: Duration,
     /// Time between probes while they matter: searching, or using direct.
     pub fast_interval: Duration,
-    /// Time between probes otherwise. Must stay well under 30 seconds, or
-    /// routers forget the mapping the probes keep open.
+    /// Time between probes of what did not work so far, while somebody is talking.
     pub slow_interval: Duration,
+    /// Time between probes while nobody is talking. Must stay well under 30 seconds, or
+    /// routers forget the mapping the probes keep open.
+    pub idle_interval: Duration,
+    /// Time between probes of everything else, the relay too, while a direct path works.
+    pub spare_interval: Duration,
+    /// Nobody is talking when there was no payload for this long.
+    pub idle_after: Duration,
     /// How long to search fast before settling into the slow interval.
     pub fast_window: Duration,
     /// A pong later than this counts as lost.
     pub probe_timeout: Duration,
-    /// Give up on direct after this long without a good pong.
+    /// Give up on direct this long after the first ping that got no answer.
     pub direct_timeout: Duration,
-    /// Good probes in a row needed to switch from a working relay to direct. Doubles after
-    /// each short-lived direct period, up to eight times this value.
+    /// Good probes in a row needed to switch from a working relay to direct. Doubles for an
+    /// address after each short time of using it, up to eight times this value.
     pub promote_after: u32,
-    /// A direct period at least this long clears that doubling.
+    /// Using an address for at least this long clears that doubling.
     pub stable_after: Duration,
-    /// Repeat our address list this often, in case one was lost.
+    /// Repeat our address list this often while we search, in case one was lost.
     pub list_interval: Duration,
+    /// While nobody is talking, or a direct path works, that grows up to this.
+    pub quiet_list_interval: Duration,
 }
 
 impl Default for PathConfig {
     fn default() -> Self {
         Self {
+            confirm_interval: Duration::from_millis(100),
             fast_interval: Duration::from_millis(500),
             slow_interval: Duration::from_secs(5),
+            idle_interval: Duration::from_secs(15),
+            spare_interval: Duration::from_secs(30),
+            idle_after: Duration::from_secs(10),
             fast_window: Duration::from_secs(10),
             probe_timeout: Duration::from_secs(1),
-            direct_timeout: Duration::from_secs(2),
+            direct_timeout: Duration::from_millis(1500),
             promote_after: 5,
             stable_after: Duration::from_secs(60),
             list_interval: Duration::from_secs(10),
+            quiet_list_interval: Duration::from_secs(60),
         }
     }
 }
@@ -155,14 +180,18 @@ struct Candidate {
     /// Good probes since the last lost one.
     streak: u32,
     last_pong: Option<Instant>,
+    /// The first ping since the last pong.
+    unanswered_since: Option<Instant>,
     rtt: Option<Duration>,
+    last_ping: Option<Instant>,
     next_ping: Instant,
     fast_until: Instant,
+    /// Doublings of `promote_after`, earned by not lasting.
+    penalty: u32,
     /// The peer proved, by a valid probe, that it uses this address.
     proven: bool,
     source: Source,
-    /// When the peer was last heard here. For the relay also when we connected to it: the
-    /// peer had no chance to be heard before.
+    /// When the peer was last heard here.
     last_useful: Instant,
     /// Until then, pings from here that look recorded get no answer.
     next_doubtful_pong: Instant,
@@ -175,9 +204,12 @@ impl Candidate {
             in_flight: Vec::new(),
             streak: 0,
             last_pong: None,
+            unanswered_since: None,
             rtt: None,
+            last_ping: None,
             next_ping: now,
             fast_until: now + config.fast_window,
+            penalty: 0,
             proven: false,
             source,
             last_useful: now,
@@ -185,18 +217,66 @@ impl Candidate {
         }
     }
 
-    fn interval(&self, current: Route, now: Instant, config: &PathConfig) -> Duration {
-        let searching = now < self.fast_until;
-        let fast = match (self.route, current) {
-            (Route::Relay, _) => searching && self.rtt.is_none(),
-            (candidate, Route::Direct(_)) => candidate == current,
-            (_, Route::Relay) => searching || self.streak > 0,
-        };
-        if fast {
-            config.fast_interval
-        } else {
-            config.slow_interval
+    /// Something has happened that may make this work, or not work any more.
+    fn search_again(&mut self, now: Instant, config: &PathConfig) {
+        self.streak = 0;
+        self.in_flight.clear();
+        self.next_ping = now;
+        self.fast_until = now + config.fast_window;
+    }
+
+    /// Nobody splits IPv6 packets on the way, and the message that one was too large may get
+    /// lost. So an address that answers must prove that full packets fit, before it is used.
+    /// Only if it answers, or we could be made to send large packets to others.
+    fn pings_are_full(&self, current: Route) -> bool {
+        let is_ipv6 = matches!(self.route, Route::Direct(address) if address.is_ipv6());
+        is_ipv6 && self.streak > 0 && self.route != current
+    }
+
+    /// Good probes in a row that it needs.
+    fn enough(&self, config: &PathConfig) -> u32 {
+        config.promote_after << self.penalty
+    }
+
+    /// An address that did not last must work for some time, and not only often. Nor does one
+    /// that answers now and then deserve a burst each time.
+    fn confirm_interval(&self, now: Instant, config: &PathConfig) -> Duration {
+        match self.penalty == 0 && now < self.fast_until {
+            true => config.confirm_interval,
+            false => config.fast_interval,
         }
+    }
+
+    /// Whether it still answered a moment ago.
+    fn answers(&self, now: Instant, config: &PathConfig) -> bool {
+        let is_recent = |pong| now < pong + config.direct_timeout;
+        self.streak > 0 && self.last_pong.is_some_and(is_recent)
+    }
+
+    /// Whether moving here from a working `other` is worth it. The two limits are apart, so
+    /// that two about equal ones do not take turns.
+    fn is_better_than(&self, other: &Self) -> bool {
+        let (Route::Direct(to), Route::Direct(from)) = (self.route, other.route) else {
+            return false;
+        };
+        let (Some(new), Some(old)) = (self.rtt, other.rtt) else {
+            return false;
+        };
+        match kind_of_way(to) < kind_of_way(from) {
+            true => new <= old + old / 4 + ABOUT_THE_SAME,
+            false => new + ABOUT_THE_SAME < old - old / 4,
+        }
+    }
+}
+
+/// Less is better, if the round trip is about the same: in the same building nothing leaves
+/// it, and with IPv6 no router has to remember a mapping.
+fn kind_of_way(address: SocketAddr) -> u8 {
+    match address.ip() {
+        IpAddr::V4(ip) if ip.is_private() || ip.is_loopback() => 0,
+        IpAddr::V6(ip) if ip.is_unique_local() || ip.is_loopback() => 0,
+        IpAddr::V6(_) => 1,
+        IpAddr::V4(_) => 2,
     }
 }
 
@@ -211,9 +291,9 @@ pub struct PathMachine {
     candidates: Vec<Candidate>,
     current: Route,
     reason: Reason,
-    direct_since: Instant,
-    /// Doublings of `promote_after` earned by unstable direct paths.
-    penalty: u32,
+    current_since: Instant,
+    /// When payload last went to or came from the peer.
+    last_payload: Instant,
     relay_connected: bool,
     last_answer: Option<Instant>,
     next_sequence: u64,
@@ -221,6 +301,7 @@ pub struct PathMachine {
     /// Where the peer can try us; `None` until the driver says.
     own_addresses: Option<Vec<SocketAddr>>,
     next_list: Instant,
+    list_interval: Duration,
     last_list_sent: Option<Instant>,
     /// The newest list from the peer, and its sequence number.
     peer_addresses: Vec<SocketAddr>,
@@ -244,14 +325,16 @@ impl PathMachine {
     ) -> Self {
         Self {
             candidates: vec![Candidate::new(Route::Relay, Source::Given, now, &config)],
+            list_interval: config.list_interval,
             config,
             local,
             peer,
             key,
             current: Route::Relay,
             reason: Reason::Start,
-            direct_since: now,
-            penalty: 0,
+            current_since: now,
+            // A tunnel begins with a handshake.
+            last_payload: now,
             relay_connected: false,
             last_answer: None,
             next_sequence: first_sequence,
@@ -302,12 +385,92 @@ impl PathMachine {
         last.last_pong.map(|_| last.route)
     }
 
-    /// Whether what we send to the relay is likely to arrive. Only the peer's probes tell
-    /// whether it is connected as well. It sends one in every slow interval, and one may be
-    /// lost.
+    /// Whether what we send to the relay is likely to arrive. Only the peer's answers tell
+    /// whether it is connected as well. Two may be lost.
     fn relay_works(&self, now: Instant) -> bool {
+        self.relay_connected && !self.relay_is_mute(now)
+    }
+
+    fn relay_is_mute(&self, now: Instant) -> bool {
         let patience = self.config.slow_interval * 2 + self.config.probe_timeout;
-        self.relay_connected && now < self.candidates[0].last_useful + patience
+        let unanswered = self.candidates[0].unanswered_since;
+        unanswered.is_some_and(|since| now >= since + patience)
+    }
+
+    fn is_idle(&self, now: Instant) -> bool {
+        now >= self.last_payload + self.config.idle_after
+    }
+
+    /// Payload was sent to the peer, or came from it. While there is some, everything is
+    /// watched more closely.
+    pub fn note_payload(&mut self, now: Instant) {
+        let was_idle = self.is_idle(now);
+        self.last_payload = now;
+        if was_idle {
+            for index in 0..self.candidates.len() {
+                let wait = self.interval(&self.candidates[index], now);
+                let candidate = &mut self.candidates[index];
+                let due = candidate.last_ping.map_or(now, |last| last + wait);
+                candidate.next_ping = min(candidate.next_ping, max(due, now));
+            }
+            if self.current == Route::Relay {
+                self.hurry_list(now);
+            }
+        }
+    }
+
+    /// This device is on another network, or has slept: nothing that was known about the ways
+    /// to the peer has to be true any more.
+    pub fn network_changed(&mut self, now: Instant) {
+        for candidate in &mut self.candidates {
+            candidate.penalty = 0;
+            candidate.search_again(now, &self.config);
+            if candidate.route != Route::Relay {
+                candidate.rtt = None;
+            }
+        }
+        self.send_list_now(now);
+    }
+
+    /// From one ping to the next.
+    fn interval(&self, candidate: &Candidate, now: Instant) -> Duration {
+        let config = &self.config;
+        let is_idle = self.is_idle(now);
+        let quiet = match is_idle {
+            true => config.idle_interval,
+            false => config.slow_interval,
+        };
+        let searching = now < candidate.fast_until;
+        let waits = candidate.unanswered_since.is_some();
+        let direct = self.current_candidate();
+        match (candidate.route, direct) {
+            (Route::Relay, _) if searching && candidate.rtt.is_none() => config.fast_interval,
+            // However quiet it is: what we use and what does not answer is asked again soon.
+            (Route::Relay, None) if waits && !self.relay_is_mute(now) => config.slow_interval,
+            (Route::Relay, None) => quiet,
+            (Route::Relay, Some(_)) => config.spare_interval,
+            (route, Some(_)) if route == self.current => match is_idle && !waits {
+                true => config.idle_interval,
+                false => config.fast_interval,
+            },
+            (_, None) if candidate.streak > 0 => candidate.confirm_interval(now, config),
+            (_, Some(direct))
+                if (1..candidate.enough(config)).contains(&candidate.streak)
+                    && candidate.is_better_than(direct) =>
+            {
+                candidate.confirm_interval(now, config)
+            }
+            _ if searching => config.fast_interval,
+            (_, None) => quiet,
+            (_, Some(_)) => config.spare_interval,
+        }
+    }
+
+    /// The direct one in use, if any.
+    fn current_candidate(&self) -> Option<&Candidate> {
+        self.candidates[1..]
+            .iter()
+            .find(|c| c.route == self.current)
     }
 
     /// Drops learned addresses that have been useless for long. The peer may still name one
@@ -331,7 +494,7 @@ impl PathMachine {
 
     /// Forgets every address that `usable` refuses. If the path led to one of them, it is
     /// the relay from now on. The peer's next list brings back what became usable again.
-    pub fn retain_addresses(&mut self, usable: impl Fn(SocketAddr) -> bool) {
+    pub fn retain_addresses(&mut self, usable: impl Fn(SocketAddr) -> bool, now: Instant) {
         let keep = |route: Route| match route {
             Route::Relay => true,
             Route::Direct(address) => usable(address),
@@ -341,6 +504,8 @@ impl PathMachine {
         if !keep(self.current) {
             self.current = Route::Relay;
             self.reason = Reason::DirectExcluded;
+            self.current_since = now;
+            self.look_around(now);
         }
     }
 
@@ -349,19 +514,18 @@ impl PathMachine {
     pub fn set_own_addresses(&mut self, addresses: &[SocketAddr], now: Instant) {
         if self.own_addresses.as_deref() != Some(addresses) {
             self.own_addresses = Some(addresses.to_vec());
-            self.next_list = now;
+            self.send_list_now(now);
         }
     }
 
     pub fn set_relay_connected(&mut self, connected: bool, now: Instant) {
         self.relay_connected = connected;
-        self.next_list = now;
+        self.send_list_now(now);
         let relay = &mut self.candidates[0];
         relay.rtt = None;
-        relay.in_flight.clear();
+        relay.unanswered_since = None;
         relay.last_useful = now;
-        relay.next_ping = now;
-        relay.fast_until = now + self.config.fast_window;
+        relay.search_again(now, &self.config);
     }
 
     /// Where payload should go right now.
@@ -423,6 +587,11 @@ impl PathMachine {
                 .in_flight
                 .retain(|(_, sent)| now < *sent + self.config.probe_timeout);
             if candidate.in_flight.len() < before {
+                let was_full = candidate.pings_are_full(self.current);
+                if was_full && now >= candidate.fast_until {
+                    // Probably too narrow, and that may stay so for days.
+                    candidate.next_ping = max(candidate.next_ping, now + self.config.slow_interval);
+                }
                 candidate.streak = 0;
             }
         }
@@ -434,11 +603,10 @@ impl PathMachine {
         }
         // Only now: an address in use that has been silent for so long is no longer in use.
         self.forget_learned(now);
-        for candidate in &mut self.candidates {
-            if now < candidate.next_ping {
+        for index in 0..self.candidates.len() {
+            if now < self.candidates[index].next_ping {
                 continue;
             }
-            candidate.next_ping = now + candidate.interval(self.current, now, &self.config);
             let ping = Probe {
                 kind: Kind::Ping,
                 sender: self.local,
@@ -446,12 +614,28 @@ impl PathMachine {
                 sequence: self.next_sequence,
             };
             self.next_sequence += 1;
+            let candidate = &self.candidates[index];
+            if candidate.route == self.current && candidate.unanswered_since.is_some() {
+                self.look_around(now);
+            }
+            let candidate = &mut self.candidates[index];
+            candidate.unanswered_since.get_or_insert(now);
+            candidate.last_ping = Some(now);
             candidate.in_flight.push((ping.transaction, now));
-            self.outgoing
-                .push_back((candidate.route, ping.seal(&self.key, &self.peer)));
+            let wait = self.interval(&self.candidates[index], now);
+            let candidate = &mut self.candidates[index];
+            candidate.next_ping = now + wait;
+            let packet = match candidate.pings_are_full(self.current) {
+                true => ping.seal_full_ping(&self.key, &self.peer),
+                false => ping.seal(&self.key, &self.peer),
+            };
+            self.outgoing.push_back((candidate.route, packet));
         }
         if self.list_deadline().is_some_and(|deadline| now >= deadline) {
-            self.next_list = now + self.config.list_interval;
+            self.next_list = now + self.list_interval;
+            if self.current != Route::Relay || self.is_idle(now) {
+                self.list_interval = min(self.list_interval * 2, self.config.quiet_list_interval);
+            }
             self.last_list_sent = Some(now);
             let list = AddressList {
                 sender: self.local,
@@ -462,6 +646,28 @@ impl PathMachine {
             self.outgoing
                 .push_back((Route::Relay, list.seal(&self.key, &self.peer)));
         }
+    }
+
+    /// Asks all others at once, so that it is known which of them work when the one in use
+    /// turns out not to.
+    fn look_around(&mut self, now: Instant) {
+        let current = self.current;
+        for other in self.candidates.iter_mut().filter(|c| c.route != current) {
+            let soon = other.last_ping.map(|last| last + self.config.fast_interval);
+            other.next_ping = min(other.next_ping, soon.map_or(now, |soon| max(soon, now)));
+        }
+    }
+
+    fn send_list_now(&mut self, now: Instant) {
+        self.next_list = now;
+        self.list_interval = self.config.list_interval;
+    }
+
+    /// Repeats our list now, unless it was sent a moment ago.
+    fn hurry_list(&mut self, now: Instant) {
+        let soon = self.last_list_sent.map(|sent| sent + LIST_REPLY_GAP);
+        self.next_list = min(self.next_list, soon.map_or(now, |soon| max(soon, now)));
+        self.list_interval = self.config.list_interval;
     }
 
     fn list_deadline(&self) -> Option<Instant> {
@@ -489,8 +695,14 @@ impl PathMachine {
         self.peer_list_sequence = list.sequence;
         if list.addresses != self.peer_addresses {
             // The peer started or moved, and may have missed our last list.
-            if let Some(sent) = self.last_list_sent {
-                self.next_list = min(self.next_list, sent + LIST_REPLY_GAP);
+            self.hurry_list(now);
+            // If it has left the address in use, that one will not answer any more.
+            if let Route::Direct(address) = self.current
+                && self.peer_addresses.contains(&address)
+                && !list.addresses.contains(&address)
+                && let Some(current) = self.candidates.iter_mut().find(|c| c.route == self.current)
+            {
+                current.next_ping = now;
             }
             self.peer_addresses = list.addresses;
         }
@@ -548,18 +760,30 @@ impl PathMachine {
             }
             return Err(Rejected::Replayed);
         }
+        let is_new = !self.candidates.iter().any(|c| c.route == from);
         if let Route::Direct(address) = from {
             self.add(address, Source::Learned, now);
         }
         let on_relay = self.current == Route::Relay;
-        if let Some(candidate) = self.candidates.iter_mut().find(|c| c.route == from) {
-            candidate.proven = true;
-            candidate.last_useful = now;
+        for candidate in &mut self.candidates {
+            if candidate.route == self.current && !on_relay && is_new {
+                // Perhaps the peer has moved there, and is no longer where we send to.
+                candidate.next_ping = now;
+            }
+            if candidate.route != from {
+                continue;
+            }
             if on_relay && from != Route::Relay {
                 // It reached us, so our pings may get through now too.
-                candidate.fast_until = now + self.config.fast_window;
-                candidate.next_ping = min(candidate.next_ping, now + self.config.fast_interval);
+                if !candidate.proven || now >= candidate.last_useful + LONG_SILENCE {
+                    candidate.fast_until = now + self.config.fast_window;
+                }
+                let gap = candidate.confirm_interval(now, &self.config);
+                let soon = candidate.last_ping.map_or(now, |last| max(last + gap, now));
+                candidate.next_ping = min(candidate.next_ping, soon);
             }
+            candidate.proven = true;
+            candidate.last_useful = now;
         }
         self.answer(from, &ping);
         Ok(())
@@ -604,22 +828,20 @@ impl PathMachine {
         candidate.last_pong = Some(now);
         candidate.last_useful = now;
         candidate.proven = true;
+        let waited = candidate.unanswered_since.take().map(|since| now - since);
         self.last_answer = Some(now);
-        let streak = candidate.streak;
-
-        if self.current == Route::Relay && from != Route::Relay {
-            candidate.next_ping = min(candidate.next_ping, now + self.config.fast_interval);
-            // If nothing arrives on this route, nothing is lost by moving.
-            let enough = match relay_works {
-                true => self.config.promote_after << self.penalty,
-                false => 1,
-            };
-            if streak >= enough {
-                self.current = from;
-                self.reason = Reason::DirectProven { probes: streak };
-                self.direct_since = now;
-            }
+        if from == Route::Relay && waited > Some(self.config.probe_timeout) {
+            // The peer was not connected, and may have missed our last list.
+            self.hurry_list(now);
         }
+        if from != Route::Relay && from != self.current {
+            self.consider(from, relay_works, now);
+        }
+        let index = self.candidates.iter().position(|c| c.route == from);
+        let index = index.expect("it has just answered");
+        let wait = self.interval(&self.candidates[index], now);
+        let candidate = &mut self.candidates[index];
+        candidate.next_ping = max(candidate.last_ping.map_or(now, |last| last + wait), now);
         if let Route::Direct(address) = from {
             // It answered, so keep it even if it leaves the peer's list.
             self.add(address, Source::Learned, now);
@@ -627,33 +849,74 @@ impl PathMachine {
         Ok(())
     }
 
-    fn direct_deadline(&self) -> Option<Instant> {
-        let current = self.candidates[1..]
-            .iter()
-            .find(|c| c.route == self.current)?;
-        current.last_pong.map(|at| at + self.config.direct_timeout)
+    /// Moves to an address that has just answered, if that is enough and worth it.
+    fn consider(&mut self, route: Route, relay_works: bool, now: Instant) {
+        let Some(candidate) = self.candidates.iter().find(|c| c.route == route) else {
+            return;
+        };
+        let streak = candidate.streak;
+        let is_proven = streak >= candidate.enough(&self.config);
+        let moves = match self.current_candidate() {
+            // If nothing arrives over the relay, nothing is lost by moving.
+            None => is_proven || !relay_works,
+            // A shorter time alone can have many reasons, also our own traffic. So that is
+            // worth a move only now and then.
+            Some(current) => {
+                let (Route::Direct(new), Route::Direct(old)) = (route, current.route) else {
+                    return;
+                };
+                let settled = now >= self.current_since + self.config.stable_after;
+                is_proven
+                    && candidate.is_better_than(current)
+                    && (settled || kind_of_way(new) < kind_of_way(old))
+            }
+        };
+        if moves {
+            self.move_to(route, streak, now);
+        }
     }
 
+    fn move_to(&mut self, route: Route, streak: u32, now: Instant) {
+        self.current = route;
+        self.reason = Reason::DirectProven { probes: streak };
+        self.current_since = now;
+    }
+
+    fn direct_deadline(&self) -> Option<Instant> {
+        let unanswered = self.current_candidate()?.unanswered_since?;
+        Some(unanswered + self.config.direct_timeout)
+    }
+
+    /// The one in use does not answer. Another address that does is better than the relay.
     fn fall_back(&mut self, now: Instant) {
-        let last_pong = self
-            .direct_deadline()
-            .map_or(now, |d| d - self.config.direct_timeout);
-        let was_stable = now - self.direct_since >= self.config.stable_after;
-        self.penalty = if was_stable {
-            0
-        } else {
-            min(self.penalty + 1, 3)
-        };
-        self.current = Route::Relay;
-        self.reason = Reason::DirectSilent {
-            for_: now - last_pong,
-        };
-        for candidate in &mut self.candidates[1..] {
-            candidate.streak = 0;
-            candidate.in_flight.clear();
-            candidate.next_ping = now;
-            candidate.fast_until = now + self.config.fast_window;
+        let config = self.config;
+        let was_stable = now >= self.current_since + config.stable_after;
+        let silent = self.current;
+        let mut silent_for = Duration::ZERO;
+        for candidate in self.candidates.iter_mut().filter(|c| c.route == silent) {
+            silent_for = candidate.last_pong.map_or(silent_for, |pong| now - pong);
+            candidate.penalty = match was_stable {
+                true => 0,
+                false => min(candidate.penalty + 1, 3),
+            };
+            candidate.search_again(now, &config);
+            candidate.unanswered_since = None;
         }
+        let others = self.candidates[1..].iter();
+        let alive = others.filter(|c| c.route != silent && c.answers(now, &config));
+        if let Some(best) = alive.min_by_key(|c| c.rtt) {
+            let (route, streak) = (best.route, best.streak);
+            self.move_to(route, streak, now);
+            return;
+        }
+        self.current = Route::Relay;
+        self.current_since = now;
+        self.reason = Reason::DirectSilent { for_: silent_for };
+        for candidate in &mut self.candidates[1..] {
+            candidate.search_again(now, &config);
+        }
+        self.look_around(now);
+        self.hurry_list(now);
     }
 }
 

@@ -8,6 +8,9 @@
 //! The tag is HMAC-SHA256 over everything before it plus the receiver's id,
 //! using a key only these two peers hold. Sender id and sequence are readable
 //! by anyone on the wire, but nobody without the key can alter or invent them.
+//!
+//! A ping can also be as large as a full tunnel packet, with zeros before the tag and a kind
+//! of its own. Its answer proves that full packets get through.
 
 use std::{fmt, str::FromStr};
 
@@ -19,7 +22,8 @@ use crate::identity::{InvalidHex, PeerId, parse_hex};
 pub const MAGIC: [u8; 4] = *b"MNP1";
 pub const LEN: usize = 89;
 pub(crate) const TAG_LEN: usize = 32;
-const SIGNED_LEN: usize = LEN - TAG_LEN;
+/// A full packet of the virtual card (1280 bytes) and what the tunnel adds to it.
+pub const FULL_LEN: usize = 1312;
 
 /// Secret shared by exactly two peers. Where it comes from is the caller's
 /// business; see decision 0004.
@@ -68,6 +72,11 @@ impl fmt::Debug for ProbeKey {
     }
 }
 
+// 3 is an address list.
+const PING: u8 = 1;
+const PONG: u8 = 2;
+const FULL_PING: u8 = 4;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Ping,
@@ -112,20 +121,33 @@ pub fn looks_like_probe(packet: &[u8]) -> bool {
 
 /// The claimed sender, before any proof. Only good for picking a key.
 pub fn claimed_sender(packet: &[u8]) -> Option<PeerId> {
-    (packet.len() == LEN).then(|| PeerId(packet[5..37].try_into().expect("32 bytes")))
+    [LEN, FULL_LEN]
+        .contains(&packet.len())
+        .then(|| PeerId(packet[5..37].try_into().expect("32 bytes")))
 }
 
 impl Probe {
     pub fn seal(&self, key: &ProbeKey, receiver: &PeerId) -> Vec<u8> {
-        let mut packet = Vec::with_capacity(LEN);
+        let kind = match self.kind {
+            Kind::Ping => PING,
+            Kind::Pong => PONG,
+        };
+        self.seal_as(kind, LEN, key, receiver)
+    }
+
+    /// A ping as large as a full tunnel packet. Releases before 0.3 drop it without a word.
+    pub fn seal_full_ping(&self, key: &ProbeKey, receiver: &PeerId) -> Vec<u8> {
+        self.seal_as(FULL_PING, FULL_LEN, key, receiver)
+    }
+
+    fn seal_as(&self, kind: u8, len: usize, key: &ProbeKey, receiver: &PeerId) -> Vec<u8> {
+        let mut packet = Vec::with_capacity(len);
         packet.extend(MAGIC);
-        packet.push(match self.kind {
-            Kind::Ping => 1,
-            Kind::Pong => 2,
-        });
+        packet.push(kind);
         packet.extend(self.sender.0);
         packet.extend(self.transaction);
         packet.extend(self.sequence.to_be_bytes());
+        packet.resize(len - TAG_LEN, 0);
         packet.extend(key.tag(&packet, receiver));
         packet
     }
@@ -143,12 +165,12 @@ impl Probe {
         if sender != *peer {
             return Err(Rejected::WrongPeer);
         }
-        let (signed, tag) = packet.split_at(SIGNED_LEN);
+        let (signed, tag) = packet.split_at(packet.len() - TAG_LEN);
         key.check(signed, local, tag)?;
         Ok(Self {
-            kind: match signed[4] {
-                1 => Kind::Ping,
-                2 => Kind::Pong,
+            kind: match (signed[4], packet.len()) {
+                (PING, LEN) | (FULL_PING, FULL_LEN) => Kind::Ping,
+                (PONG, LEN) => Kind::Pong,
                 _ => return Err(Rejected::Malformed),
             },
             sender,
@@ -257,6 +279,26 @@ mod tests {
                 Probe::open(&packet[..len], &key, &BOB, &ALICE),
                 Err(Rejected::Malformed)
             );
+        }
+    }
+
+    #[test]
+    fn a_full_ping_is_a_ping_and_nothing_else_may_be_that_long() {
+        let key = ProbeKey::from_bytes([9; 32]);
+        let packet = ping().seal_full_ping(&key, &BOB);
+        assert_eq!(packet.len(), FULL_LEN);
+        assert_eq!(claimed_sender(&packet), Some(ALICE));
+        assert_eq!(Probe::open(&packet, &key, &BOB, &ALICE), Ok(ping()));
+        for index in 0..FULL_LEN {
+            let mut altered = packet.clone();
+            altered[index] ^= 1;
+            assert!(Probe::open(&altered, &key, &BOB, &ALICE).is_err());
+        }
+        // Signed correctly, but the kind does not fit the length.
+        for (kind, len) in [(PING, FULL_LEN), (PONG, FULL_LEN), (FULL_PING, LEN)] {
+            let odd = ping().seal_as(kind, len, &key, &BOB);
+            let opened = Probe::open(&odd, &key, &BOB, &ALICE);
+            assert_eq!(opened, Err(Rejected::Malformed), "{kind} {len}");
         }
     }
 

@@ -1,7 +1,7 @@
-//! Connects the path logic to the real world: one UDP socket, one relay
-//! connection, any number of peers.
+//! Connects the path logic to the real world: one UDP socket for IPv4 and one for IPv6, one
+//! relay connection, any number of peers.
 //!
-//! Everything that arrives on the socket is sorted like this:
+//! Everything that arrives on a socket is sorted like this:
 //!
 //! | Packet | Goes to |
 //! |---|---|
@@ -10,31 +10,35 @@
 //! | anything else, from an address a peer has proven | the application |
 //! | anything else | dropped |
 //!
-//! It also tells every peer, over the relay, where this device can be reached.
+//! It also tells every peer, over the relay, where this device can be reached, and notices
+//! when the computer comes into another network or wakes up.
 
 use std::{
     collections::HashMap,
-    fmt, io,
-    net::{IpAddr, SocketAddr},
+    fmt,
+    future::pending,
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ops::RangeInclusive,
     sync::{
         Arc, Weak,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use meshnet_tls::ClientTls;
-use socket2::SockRef;
+use socket2::{Domain, Protocol, SockRef, Socket, Type};
 use tokio::{
     net::UdpSocket,
-    sync::{mpsc, oneshot, watch},
+    sync::{Notify, mpsc, oneshot, watch},
+    task::spawn_blocking,
     time::{self, sleep, sleep_until},
 };
 use tokio_tungstenite::tungstenite::Bytes;
 
 use crate::{
-    addresses::{self, AddressRules},
+    addresses::{self, AddressRules, Known},
     identity::{Identity, PeerId},
     path::{PathConfig, PathMachine, PathStatus, Route, first_sequence},
     probe::{self, ProbeKey},
@@ -52,8 +56,12 @@ const STUN_RETRY: Duration = Duration::from_millis(500);
 const STUN_REFRESH: Duration = Duration::from_secs(20);
 /// After asking in vain for this long, the last answer is no longer believed.
 const STUN_PATIENCE: Duration = Duration::from_secs(60);
-/// How often to look whether our own local address changed.
-const LOCAL_ADDRESS_CHECK: Duration = Duration::from_secs(5);
+/// How often to look whether the computer is on another network. Costs microseconds.
+const NETWORK_CHECK: Duration = Duration::from_secs(2);
+/// How often to ask for the addresses of all cards, which takes longer.
+const CARDS_CHECK: Duration = Duration::from_secs(30);
+/// If the clock on the wall is this far ahead of ours, or we are this late, the computer slept.
+const SLEPT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct RelayConfig {
@@ -67,6 +75,8 @@ pub struct RelayConfig {
 
 #[derive(Debug, Clone)]
 pub struct EndpointConfig {
+    /// With "any address", `0.0.0.0` or `::`, both IPv4 and IPv6 are used, if the system has
+    /// both, and if possible with the same port. Otherwise only this one address.
     pub bind: SocketAddr,
     pub identity: Identity,
     pub stun_server: Option<SocketAddr>,
@@ -117,6 +127,7 @@ enum Command {
     AddCandidate(PeerId, SocketAddr),
     RemovePeer(PeerId, oneshot::Sender<()>),
     Exclude(Vec<RangeInclusive<IpAddr>>, oneshot::Sender<()>),
+    SetForwarded(Option<SocketAddr>),
     Send(PeerId, Bytes),
 }
 
@@ -143,6 +154,7 @@ struct DropCounters {
 /// everything.
 pub struct Endpoint {
     local_address: SocketAddr,
+    ipv4_port: Option<u16>,
     commands: mpsc::Sender<Command>,
     received: mpsc::Receiver<(Weak<()>, Received)>,
     public_address: watch::Receiver<Option<SocketAddr>>,
@@ -172,11 +184,36 @@ impl Excluder {
     }
 }
 
+/// For whoever asks the router to pass on a port to us. It does not keep the endpoint alive.
+#[derive(Debug, Clone)]
+pub struct Forwarded {
+    commands: mpsc::WeakSender<Command>,
+    port: u16,
+}
+
+impl Forwarded {
+    /// The one of this computer that packets have to arrive at.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// From now on peers are told to try `address` too, or not any more. Like all addresses,
+    /// it is only tried.
+    pub async fn set(&self, address: Option<SocketAddr>) -> Result<(), SendError> {
+        let commands = self.commands.upgrade().ok_or(SendError::Closed)?;
+        let sent = commands.send(Command::SetForwarded(address)).await;
+        sent.map_err(|_| SendError::Closed)
+    }
+}
+
 impl Endpoint {
     /// Must be called inside a Tokio runtime.
     pub async fn bind(config: EndpointConfig) -> io::Result<Self> {
-        let socket = open_socket(config.bind).await?;
-        let local_address = socket.local_addr()?;
+        let sockets = Sockets::open(config.bind)?;
+        let bound = sockets.addresses()?;
+        let same_family = |address: &&SocketAddr| address.is_ipv4() == config.bind.is_ipv4();
+        let local_address = *bound.iter().find(same_family).expect("it has been opened");
+        let ipv4_port = bound.iter().find(|a| a.is_ipv4()).map(SocketAddr::port);
         let (commands, command_queue) = mpsc::channel(QUEUE);
         let (deliver, received) = mpsc::channel(QUEUE);
         let (public_sender, public_address) = watch::channel(None);
@@ -185,6 +222,8 @@ impl Endpoint {
         let (relay_sender, relay_events) = mpsc::channel(QUEUE);
         let (problem_sender, relay_problem) = watch::channel(None);
         let drops = Arc::<DropCounters>::default();
+        let relay_doubts = Arc::<Notify>::default();
+        let (card_sender, card_news) = mpsc::channel(1);
         if let Some(relay) = config.relay {
             tokio::spawn(relay_client::run(
                 relay,
@@ -192,10 +231,11 @@ impl Endpoint {
                 relay_outgoing,
                 relay_sender.clone(),
                 problem_sender,
+                Arc::clone(&relay_doubts),
             ));
         }
         let driver = Driver {
-            socket,
+            sockets,
             local: config.identity.id(),
             path_config: config.path,
             peers: HashMap::new(),
@@ -206,22 +246,30 @@ impl Endpoint {
                 unanswered_since: None,
             }),
             public_address: public_sender,
+            forwarded: None,
             rules: AddressRules {
-                bound: local_address,
+                bound,
                 exclude: config.exclude,
             },
             offered_addresses: offered_sender,
-            next_address_check: now(),
+            outward: None,
+            cards: Vec::new(),
+            card_sender,
+            next_network_check: now(),
+            next_cards_check: now(),
+            last_check: (now(), SystemTime::now()),
             deliver,
             relay_queue,
+            relay_doubts,
             relay_connected: false,
             relay_address: None,
             _relay_sender: relay_sender,
             drops: Arc::clone(&drops),
         };
-        tokio::spawn(driver.run(command_queue, relay_events));
+        tokio::spawn(driver.run(command_queue, relay_events, card_news));
         Ok(Self {
             local_address,
+            ipv4_port,
             commands,
             received,
             public_address,
@@ -231,8 +279,15 @@ impl Endpoint {
         })
     }
 
+    /// Of the socket for the family of [`EndpointConfig::bind`].
     pub fn local_address(&self) -> SocketAddr {
         self.local_address
+    }
+
+    /// `None` without IPv4. Routers pass on only its ports.
+    pub fn forwarded(&self) -> Option<Forwarded> {
+        let commands = self.commands.downgrade();
+        self.ipv4_port.map(|port| Forwarded { commands, port })
     }
 
     pub fn excluder(&self) -> Excluder {
@@ -340,29 +395,80 @@ impl Endpoint {
     }
 }
 
-async fn open_socket(address: SocketAddr) -> io::Result<UdpSocket> {
-    let socket = UdpSocket::bind(address).await?;
+/// One socket for each family, or only one. An IPv6 socket could carry IPv4 as well, but each
+/// system does that in another way, and some not at all.
+struct Sockets {
+    ipv4: Option<UdpSocket>,
+    ipv6: Option<UdpSocket>,
+}
+
+impl Sockets {
+    fn open(bind: SocketAddr) -> io::Result<Self> {
+        let asked_for = open_socket(bind)?;
+        let port = asked_for.local_addr()?.port();
+        let any: IpAddr = match bind {
+            SocketAddr::V4(_) => Ipv6Addr::UNSPECIFIED.into(),
+            SocketAddr::V6(_) => Ipv4Addr::UNSPECIFIED.into(),
+        };
+        // The system may have only one family, or another program may have the port there.
+        let other = bind.ip().is_unspecified().then(|| {
+            let same_port = open_socket((any, port).into());
+            same_port.or_else(|_| open_socket((any, 0).into())).ok()
+        });
+        let other = other.flatten();
+        Ok(match bind {
+            SocketAddr::V4(_) => Self {
+                ipv4: Some(asked_for),
+                ipv6: other,
+            },
+            SocketAddr::V6(_) => Self {
+                ipv4: other,
+                ipv6: Some(asked_for),
+            },
+        })
+    }
+
+    fn addresses(&self) -> io::Result<Vec<SocketAddr>> {
+        let all = [&self.ipv4, &self.ipv6].into_iter().flatten();
+        all.map(UdpSocket::local_addr).collect()
+    }
+
+    fn send(&self, packet: &[u8], to: SocketAddr) -> io::Result<usize> {
+        let socket = match to {
+            SocketAddr::V4(_) => &self.ipv4,
+            SocketAddr::V6(_) => &self.ipv6,
+        };
+        let socket = socket.as_ref().ok_or(io::ErrorKind::AddrNotAvailable)?;
+        send_udp(socket, packet, to)
+    }
+}
+
+/// Waits for ever without a socket.
+async fn receive(socket: &Option<UdpSocket>, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+    match socket {
+        Some(socket) => socket.recv_from(buffer).await,
+        None => pending().await,
+    }
+}
+
+fn open_socket(address: SocketAddr) -> io::Result<UdpSocket> {
+    let domain = Domain::for_address(address);
+    let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+    if address.is_ipv6() {
+        socket.set_only_v6(true)?;
+    }
     // Linux marks every packet "do not split", and counts on being told when one was too
     // large. Many firewalls drop that message. Then the small probes prove a path on which
     // every full packet is lost. Other systems, and WireGuard in Linux, let routers split.
-    // An IPv6 socket may carry IPv4 too. Packets of IPv6 itself are never split on the way.
+    // Packets of IPv6 are never split on the way; there, larger probes must arrive.
     #[cfg(target_os = "linux")]
-    {
+    if address.is_ipv4() {
         use rustix::net::sockopt::{Ipv4PathMtuDiscovery, set_ip_mtu_discover};
         set_ip_mtu_discover(&socket, Ipv4PathMtuDiscovery::DONT)?;
     }
-    Ok(socket)
-}
-
-/// The opposite of [`stun::plain`]: the form in which an IPv6 socket takes the address of an
-/// IPv4 receiver. Linux takes the plain one too.
-fn as_sent(to: SocketAddr, socket: SocketAddr) -> SocketAddr {
-    match to.ip() {
-        IpAddr::V4(ip) if socket.is_ipv6() && cfg!(not(target_os = "linux")) => {
-            (ip.to_ipv6_mapped(), to.port()).into()
-        }
-        _ => to,
-    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&address.into())?;
+    UdpSocket::from_std(socket.into())
 }
 
 /// By the runtime's clock, which a test can turn forward.
@@ -387,17 +493,29 @@ struct Peer {
 }
 
 struct Driver {
-    socket: UdpSocket,
+    sockets: Sockets,
     local: PeerId,
     path_config: PathConfig,
     peers: HashMap<PeerId, Peer>,
     stun: Option<StunClient>,
     public_address: watch::Sender<Option<SocketAddr>>,
+    /// See [`Forwarded`].
+    forwarded: Option<SocketAddr>,
     rules: AddressRules,
     offered_addresses: watch::Sender<Vec<SocketAddr>>,
-    next_address_check: Instant,
+    /// Our addresses on the cards that lead to the internet. `None` before the first look.
+    outward: Option<Vec<IpAddr>>,
+    /// Those on all cards.
+    cards: Vec<IpAddr>,
+    card_sender: mpsc::Sender<Vec<IpAddr>>,
+    next_network_check: Instant,
+    next_cards_check: Instant,
+    /// The last check by our clock and by the one on the wall.
+    last_check: (Instant, SystemTime),
     deliver: mpsc::Sender<(Weak<()>, Received)>,
     relay_queue: mpsc::Sender<Bytes>,
+    /// Tells the relay client to look whether its connection still works.
+    relay_doubts: Arc<Notify>,
     relay_connected: bool,
     /// Known after the first login.
     relay_address: Option<SocketAddr>,
@@ -411,8 +529,9 @@ impl Driver {
         mut self,
         mut commands: mpsc::Receiver<Command>,
         mut relay_events: mpsc::Receiver<Event>,
+        mut card_news: mpsc::Receiver<Vec<IpAddr>>,
     ) {
-        let mut buffer = vec![0; 65_536];
+        let [mut ipv4, mut ipv6] = [0, 1].map(|_| vec![0; 65_536]);
         loop {
             let deadline = self.do_timed_work();
             tokio::select! {
@@ -421,16 +540,29 @@ impl Driver {
                     None => return,
                 },
                 Some(event) = relay_events.recv() => self.handle_relay(event),
-                result = self.socket.recv_from(&mut buffer) => match result {
-                    Ok((len, from)) => self.handle_udp(from, &buffer[..len]),
-                    // Windows reports "connection reset" here when an earlier
-                    // send reached a closed port. It says nothing about the
-                    // socket. The pause stops a lasting error from spinning.
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
-                    Err(_) => sleep(Duration::from_millis(10)).await,
-                },
+                Some(cards) = card_news.recv() => {
+                    self.cards = cards;
+                    self.update_offer();
+                }
+                result = receive(&self.sockets.ipv4, &mut ipv4) => {
+                    self.received(result, &ipv4).await;
+                }
+                result = receive(&self.sockets.ipv6, &mut ipv6) => {
+                    self.received(result, &ipv6).await;
+                }
                 _ = sleep_until(deadline.into()) => {}
             }
+        }
+    }
+
+    async fn received(&mut self, result: io::Result<(usize, SocketAddr)>, buffer: &[u8]) {
+        match result {
+            Ok((len, from)) => self.handle_udp(from, &buffer[..len]),
+            // Windows reports "connection reset" here when an earlier
+            // send reached a closed port. It says nothing about the
+            // socket. The pause stops a lasting error from spinning.
+            Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
+            Err(_) => sleep(Duration::from_millis(10)).await,
         }
     }
 
@@ -438,14 +570,11 @@ impl Driver {
     /// changes, and returns when it must run again.
     fn do_timed_work(&mut self) -> Instant {
         let now = now();
-        if now >= self.next_address_check {
-            self.next_address_check = now + LOCAL_ADDRESS_CHECK;
-            if self.update_offer() {
-                // On another network, the public address differs too.
-                self.ask_stun_now();
-            }
+        if now >= self.next_network_check {
+            self.next_network_check = now + NETWORK_CHECK;
+            self.look_at_network(now);
         }
-        let mut deadline = self.next_address_check;
+        let mut deadline = self.next_network_check;
         let mut forgotten = false;
         if let Some(client) = &mut self.stun {
             if now >= client.next {
@@ -453,8 +582,7 @@ impl Driver {
                 let request = stun::Message::BindingRequest {
                     transaction: client.transaction,
                 };
-                let server = as_sent(client.server, self.rules.bound);
-                let _ = send_udp(&self.socket, &request.encode(), server);
+                let _ = self.sockets.send(&request.encode(), client.server);
                 let since = *client.unanswered_since.get_or_insert(now);
                 forgotten = now >= since + STUN_PATIENCE
                     && self
@@ -489,11 +617,65 @@ impl Driver {
         deadline
     }
 
+    /// Notices another network, and that the computer has slept. In both cases connections are
+    /// dead without anybody saying so, and waiting for that to show would take half a minute.
+    fn look_at_network(&mut self, now: Instant) {
+        let (by_our_clock, on_the_wall) = self.last_check;
+        self.last_check = (now, SystemTime::now());
+        let passed = now - by_our_clock;
+        // Somebody may have set it back.
+        let on_the_wall = on_the_wall.elapsed().unwrap_or_default();
+        // Our clock stands still during sleep on some systems and goes on on others.
+        let slept = on_the_wall > passed + SLEPT || passed > NETWORK_CHECK + SLEPT;
+
+        let mut moved = false;
+        if self.rules.is_open() {
+            let servers = [self.stun.as_ref().map(|c| c.server), self.relay_address];
+            let outward = servers.into_iter().flatten();
+            let outward = outward.filter_map(addresses::local_ip_towards);
+            let outward: Vec<_> = outward
+                .chain(addresses::ipv6_towards_the_internet())
+                .collect();
+            let changed = self.outward.as_ref() != Some(&outward);
+            // Another way in addition is good news, and no reason to doubt the others.
+            moved = self.outward.as_ref().is_some_and(|old| {
+                let is_gone = |ip| !outward.contains(ip);
+                old.iter().any(is_gone) || (old.is_empty() && !outward.is_empty())
+            });
+            self.outward = Some(outward);
+            if changed || now >= self.next_cards_check {
+                self.next_cards_check = now + CARDS_CHECK;
+                let tell = self.card_sender.clone();
+                spawn_blocking(move || {
+                    let _ = tell.try_send(addresses::ipv4_of_cards());
+                });
+            }
+        }
+        if moved {
+            // That was our address in the other network.
+            self.public_address
+                .send_if_modified(|old| old.take().is_some());
+        }
+        let has_news = self.update_offer();
+        if moved || slept {
+            for peer in self.peers.values_mut() {
+                peer.machine.network_changed(now);
+            }
+            self.relay_doubts.notify_one();
+        }
+        if moved || slept || has_news {
+            self.ask_stun_now();
+        }
+    }
+
     /// Works out where peers can try us, and tells them if that changed.
     fn update_offer(&mut self) -> bool {
-        let servers = [self.stun.as_ref().map(|c| c.server), self.relay_address];
-        let observed = *self.public_address.borrow();
-        let offer = self.rules.offer(observed, servers.into_iter().flatten());
+        let offer = self.rules.offer(Known {
+            observed: *self.public_address.borrow(),
+            forwarded: self.forwarded,
+            outward: self.outward.as_deref().unwrap_or_default(),
+            cards: &self.cards,
+        });
         let changed = *self.offered_addresses.borrow() != offer;
         if changed {
             for peer in self.peers.values_mut() {
@@ -507,6 +689,8 @@ impl Driver {
     fn ask_stun_now(&mut self) {
         if let Some(client) = &mut self.stun {
             client.next = now();
+            // What is still on its way may tell of another network.
+            client.transaction = crate::random();
         }
     }
 
@@ -543,7 +727,7 @@ impl Driver {
                 self.rules.exclude = exclude;
                 let usable = |address: SocketAddr| !self.rules.excludes(address.ip());
                 for peer in self.peers.values_mut() {
-                    peer.machine.retain_addresses(usable);
+                    peer.machine.retain_addresses(usable, now);
                     for &address in peer.fixed.iter().filter(|&&address| usable(address)) {
                         peer.machine.add_candidate(address, now);
                     }
@@ -551,10 +735,17 @@ impl Driver {
                 self.update_offer();
                 let _ = done.send(());
             }
+            Command::SetForwarded(address) => {
+                self.forwarded = address;
+                self.update_offer();
+            }
             Command::Send(id, payload) => {
-                if let Some(route) = self.peers.get(&id).map(|peer| peer.machine.route())
-                    && !self.transmit(&id, route, &payload)
-                {
+                let Some(peer) = self.peers.get_mut(&id) else {
+                    return;
+                };
+                peer.machine.note_payload(now);
+                let route = peer.machine.route();
+                if !self.transmit(&id, route, &payload) {
                     self.drops.outgoing.fetch_add(1, Relaxed);
                 }
             }
@@ -565,10 +756,7 @@ impl Driver {
     /// packet is normal here, and lost probes are what moves the path.
     fn transmit(&self, peer: &PeerId, route: Route, packet: &[u8]) -> bool {
         match route {
-            Route::Direct(address) => {
-                let address = as_sent(address, self.rules.bound);
-                send_udp(&self.socket, packet, address).is_ok()
-            }
+            Route::Direct(address) => self.sockets.send(packet, address).is_ok(),
             Route::Relay => {
                 self.relay_connected
                     && self
@@ -584,7 +772,8 @@ impl Driver {
             Event::Datagram(source, packet) => self.handle_packet(source, Route::Relay, packet),
             Event::Connected(address) => {
                 self.relay_address = Some(address);
-                self.update_offer();
+                // Perhaps another card leads there.
+                self.next_network_check = now();
                 self.ask_stun_now();
                 self.set_relay_connected(true);
             }
@@ -600,7 +789,6 @@ impl Driver {
     }
 
     fn handle_udp(&mut self, from: SocketAddr, packet: &[u8]) {
-        let from = stun::plain(from);
         if self.rules.excludes(from.ip()) {
             return;
         }
@@ -651,6 +839,7 @@ impl Driver {
         } else if probe::looks_like_probe(&packet) {
             let _ = peer.machine.handle_probe(via, &packet, now);
         } else {
+            peer.machine.note_payload(now);
             let received = Received {
                 peer: sender,
                 payload: packet,
@@ -676,8 +865,8 @@ fn send_udp(socket: &UdpSocket, packet: &[u8], address: SocketAddr) -> io::Resul
 #[tokio::test]
 async fn sending_needs_no_writable_notification() {
     let bind = "127.0.0.1:0".parse().unwrap();
-    let receiver = open_socket(bind).await.unwrap();
-    let sender = open_socket(bind).await.unwrap();
+    let receiver = open_socket(bind).unwrap();
+    let sender = open_socket(bind).unwrap();
     // On this single-thread runtime no reactor turn has taken place since bind.
     send_udp(&sender, b"probe", receiver.local_addr().unwrap()).unwrap();
     let mut buffer = [0; 5];
@@ -697,9 +886,9 @@ mod tests {
 
     #[tokio::test]
     async fn packets_may_be_split_on_the_way() {
-        for bind in ["127.0.0.1:0", "[::1]:0", "[::]:0"] {
-            let socket = open_socket(bind.parse().unwrap()).await.unwrap();
-            let setting = ip_mtu_discover(&socket).unwrap();
+        for bind in ["127.0.0.1:0", "0.0.0.0:0", "[::]:0"] {
+            let sockets = Sockets::open(bind.parse().unwrap()).unwrap();
+            let setting = ip_mtu_discover(sockets.ipv4.as_ref().unwrap()).unwrap();
             assert_eq!(setting, Ipv4PathMtuDiscovery::DONT, "{bind}");
         }
     }

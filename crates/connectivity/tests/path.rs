@@ -54,6 +54,10 @@ struct Network {
     switches: Vec<(Duration, Route)>,
     /// Alice was replaced, so Bob may take her first lists for old ones.
     restarted: bool,
+    /// Whether payload goes back and forth.
+    talking: Box<dyn Fn(Duration) -> bool>,
+    /// What the machines have sent: (when, by whom, where to, bytes).
+    sent: Vec<(Duration, usize, Route, usize)>,
 }
 
 impl Network {
@@ -100,6 +104,8 @@ impl Network {
             random: 0x9e37_79b9_7f4a_7c15,
             switches: Vec::new(),
             restarted: false,
+            talking: Box::new(|_| true),
+            sent: Vec::new(),
         }
     }
 
@@ -116,6 +122,7 @@ impl Network {
             for side in 0..2 {
                 while let Some((route, packet)) = self.machines[side].poll_transmit() {
                     let time = self.now - self.start;
+                    self.sent.push((time, side, route, packet.len()));
                     if let Route::Direct(to) = route {
                         self.sent_to.insert((side, to));
                     }
@@ -158,6 +165,9 @@ impl Network {
                 }
             }
             for machine in &mut self.machines {
+                if (self.talking)(self.now - self.start) {
+                    machine.note_payload(self.now);
+                }
                 machine.handle_timeout(self.now);
             }
             let after = self.machines[0].route();
@@ -175,7 +185,7 @@ impl Network {
 #[test]
 fn starts_on_relay_and_moves_to_direct_after_five_good_probes() {
     let mut network = Network::new(|_| true);
-    network.run_until(ms(1900));
+    network.run_until(ms(400));
     assert_eq!(
         network.alice(),
         Route::Relay,
@@ -183,7 +193,7 @@ fn starts_on_relay_and_moves_to_direct_after_five_good_probes() {
     );
     assert_eq!(network.machines[0].status().rtt, Some(ms(80)));
 
-    network.run_until(ms(2100));
+    network.run_until(ms(450));
     let status = network.machines[0].status();
     assert_eq!(status.route, Route::Direct(address(1)));
     assert_eq!(status.reason, Reason::DirectProven { probes: 5 });
@@ -421,10 +431,11 @@ fn addresses_learned_over_the_relay_lead_to_a_direct_path() {
 
 #[test]
 fn a_lost_address_list_is_made_good_by_the_next_one() {
-    let mut network = Network::introduced_by_relay(|t| t > ms(5_000));
-    network.run_until(ms(10_000));
+    let mut network = Network::introduced_by_relay(|t| t > ms(25_000));
+    network.run_until(ms(25_000));
     assert_eq!(network.switches, [], "nobody knows where to aim yet");
-    network.run_until(ms(13_500));
+    // An answer over the relay says that the peer is there now.
+    network.run_until(ms(32_000));
     assert_eq!(network.alice(), Route::Direct(address(1)));
 }
 
@@ -439,14 +450,10 @@ fn a_changed_address_is_passed_on_and_replaces_the_old_one() {
     let moved = SocketAddr::from(([192, 0, 2, 7], 3000));
     network.addresses[1] = moved;
     network.machines[1].set_own_addresses(&[moved], network.now);
-    network.run_until(ms(18_000));
-    assert_eq!(
-        network.switches[1..]
-            .iter()
-            .map(|s| s.1)
-            .collect::<Vec<_>>(),
-        [Route::Relay, Route::Direct(moved)]
-    );
+    network.run_until(ms(12_500));
+    // The new one answers already when the old one has been silent for long enough.
+    assert_eq!(network.switches.len(), 2, "{:?}", network.switches);
+    assert_eq!(network.alice(), Route::Direct(moved));
 }
 
 /// A route into the tunnel appears that covers Bob's address, and goes away again.
@@ -459,7 +466,7 @@ fn an_address_that_may_not_be_used_any_more_is_left_at_once() {
     let now = network.now;
     let alice = &mut network.machines[0];
     alice.handle_timeout(now + ms(500)); // A probe is waiting to be sent.
-    alice.retain_addresses(|other| other != address(1));
+    alice.retain_addresses(|other| other != address(1), now + ms(500));
     assert_eq!(alice.status().route, Route::Relay);
     assert_eq!(alice.status().reason, Reason::DirectExcluded);
     let now = now + ms(6_000);
@@ -472,6 +479,266 @@ fn an_address_that_may_not_be_used_any_more_is_left_at_once() {
     network.now = now;
     network.run_until(ms(35_000));
     assert_eq!(network.alice(), Route::Direct(address(1)));
+}
+
+/// What one device sends in an hour to a peer it reaches directly. Both of them cost the same.
+fn cost_of_an_hour(talking: bool) -> (usize, usize, usize) {
+    let mut network = Network::introduced_by_relay(|_| true);
+    network.run_until(ms(60_000));
+    assert_eq!(network.alice(), Route::Direct(address(1)));
+    network.talking = Box::new(move |_| talking);
+    network.run_until(ms(120_000));
+    network.sent.clear();
+    network.run_until(ms(120_000) + Duration::from_secs(3600));
+    assert_eq!(network.switches.len(), 1, "{:?}", network.switches);
+    let mine = network.sent.iter().filter(|(_, side, ..)| *side == 0);
+    let (relay, direct): (Vec<_>, Vec<_>) = mine.partition(|(_, _, to, _)| *to == Route::Relay);
+    let bytes = |sent: &[&(Duration, usize, Route, usize)]| sent.iter().map(|one| one.3).sum();
+    (relay.len(), bytes(&relay), direct.len())
+}
+
+#[test]
+fn a_direct_path_costs_little_while_nobody_talks_and_the_relay_hardly_anything() {
+    let [quiet, busy] = [false, true].map(cost_of_an_hour);
+    println!("in an hour (to the relay, its bytes, direct): quiet {quiet:?}, busy {busy:?}");
+    // A question and an answer: each 30 seconds over the relay, each 15 seconds directly. And
+    // the list of addresses once a minute.
+    assert!(quiet.0 <= 2 * 120 + 62 && quiet.2 <= 2 * 242, "{quiet:?}");
+    // Talking changes nothing for the relay, and asks the direct path twice a second.
+    assert!(busy.0 <= 2 * 120 + 62, "{busy:?}");
+    assert!((14_000..15_000).contains(&busy.2), "{busy:?}");
+}
+
+/// The status says that a peer is gone after 20 seconds without an answer.
+#[test]
+fn a_quiet_peer_is_still_asked_often_enough_to_count_as_there() {
+    for direct_works in [true, false] {
+        let mut network = Network::introduced_by_relay(|_| true);
+        network.direct_works = Box::new(move |_| direct_works);
+        network.talking = Box::new(|_| false);
+        network.run_until(ms(20_000));
+        for step in 0..6_000 {
+            network.run_until(ms(20_000 + step * 100));
+            let answer = network.machines[0].status().last_answer.unwrap();
+            assert!(network.now - answer < ms(17_000), "{direct_works} {step}");
+        }
+    }
+}
+
+/// Nobody noticed, because nobody was talking. Whoever begins to talk may not wait for long.
+#[test]
+fn a_path_that_broke_in_silence_is_left_soon_after_the_first_word() {
+    for broken_at in (100_000..115_000).step_by(1_000).map(ms) {
+        let word = broken_at + ms(400);
+        let mut network = Network::new(move |t| t < broken_at);
+        network.talking = Box::new(move |t| t < ms(1_000) || t >= word);
+        network.run_until(broken_at);
+        assert_eq!(network.alice(), Route::Direct(address(1)));
+        network.run_until(word);
+        network.machines[0].note_payload(network.now);
+        network.run_until(word + ms(1_600));
+        assert_eq!(network.alice(), Route::Relay, "broken at {broken_at:?}");
+    }
+}
+
+/// Alice and several ways to Bob. He only answers.
+struct Ways {
+    start: Instant,
+    now: Instant,
+    alice: PathMachine,
+    /// How long an answer takes by this way, if there is one at this time to a ping of so many
+    /// bytes.
+    round_trip: Box<dyn FnMut(Route, Duration, usize) -> Option<Duration>>,
+    answers: Vec<(Instant, Route, Vec<u8>)>,
+    switches: Vec<(Duration, Route)>,
+    pings: Vec<(Duration, Route, usize)>,
+}
+
+impl Ways {
+    fn new(
+        addresses: &[SocketAddr],
+        mut direct: impl FnMut(SocketAddr, Duration, usize) -> Option<Duration> + 'static,
+    ) -> Self {
+        let start = Instant::now();
+        let mut alice = PathMachine::new(PathConfig::default(), ALICE, BOB, key(), 1, start);
+        alice.set_relay_connected(true, start);
+        for &address in addresses {
+            alice.add_candidate(address, start);
+        }
+        Self {
+            start,
+            now: start,
+            alice,
+            round_trip: Box::new(move |route, time, len| match route {
+                Route::Relay => Some(ms(80)),
+                Route::Direct(address) => direct(address, time, len),
+            }),
+            answers: Vec::new(),
+            switches: Vec::new(),
+            pings: Vec::new(),
+        }
+    }
+
+    fn run_until(&mut self, end: Duration) {
+        let end = self.start + end;
+        loop {
+            let time = self.now - self.start;
+            while let Some((route, packet)) = self.alice.poll_transmit() {
+                let Ok(ping) = Probe::open(&packet, &key(), &BOB, &ALICE) else {
+                    continue;
+                };
+                self.pings.push((time, route, packet.len()));
+                if let Some(wait) = (self.round_trip)(route, time, packet.len()) {
+                    let pong = pong_to(&ping).seal(&key(), &ALICE);
+                    self.answers.push((self.now + wait, route, pong));
+                }
+            }
+            let arrival = self.answers.iter().map(|answer| answer.0);
+            let next = arrival.chain([self.alice.poll_timeout()]).min().unwrap();
+            if next > end {
+                self.now = end;
+                return;
+            }
+            self.now = self.now.max(next);
+            let before = self.alice.route();
+            let now = self.now;
+            self.alice.note_payload(now);
+            for (_, route, pong) in self.answers.extract_if(.., |answer| answer.0 <= now) {
+                let _ = self.alice.handle_probe(route, &pong, now);
+            }
+            self.alice.handle_timeout(now);
+            let after = self.alice.route();
+            if after != before {
+                self.switches.push((now - self.start, after));
+            }
+        }
+    }
+
+    fn routes(&self) -> Vec<Route> {
+        self.switches.iter().map(|switch| switch.1).collect()
+    }
+}
+
+const PUBLIC: &str = "203.0.113.1:1000";
+const ALSO_PUBLIC: &str = "198.51.100.1:2000";
+const PRIVATE: &str = "192.168.1.5:3000";
+const IPV6: &str = "[2001:db8::5]:4000";
+
+fn all<const N: usize>(addresses: [&str; N]) -> [SocketAddr; N] {
+    addresses.map(|address| address.parse().unwrap())
+}
+
+#[test]
+fn of_two_about_equal_ways_the_one_inside_the_building_is_used() {
+    for (near, far, near_ms, far_ms, used) in [
+        // Around the router and back takes hardly longer.
+        (PRIVATE, PUBLIC, 4, 3, PRIVATE),
+        (IPV6, PUBLIC, 22, 20, IPV6),
+        (PRIVATE, IPV6, 3, 3, PRIVATE),
+        // The private address belongs to another VPN, which goes around the world.
+        (PRIVATE, PUBLIC, 90, 10, PUBLIC),
+        (IPV6, PUBLIC, 200, 30, PUBLIC),
+    ] {
+        let [near, far, used] = all([near, far, used]);
+        let mut ways = Ways::new(&[far, near], move |address, _, _| {
+            Some(ms(if address == near { near_ms } else { far_ms }))
+        });
+        ways.run_until(ms(3_000));
+        assert_eq!(ways.alice.route(), Route::Direct(used), "{near} {far}");
+        ways.run_until(Duration::from_secs(600));
+        assert_eq!(ways.alice.route(), Route::Direct(used), "{near} {far}");
+        assert!(ways.switches.len() <= 2, "{:?}", ways.switches);
+    }
+}
+
+#[test]
+fn a_much_faster_way_is_taken_but_not_in_a_hurry() {
+    let [slow, fast] = all([PUBLIC, ALSO_PUBLIC]);
+    let mut ways = Ways::new(&[slow, fast], move |address, time, _| {
+        let there = address == slow || time > ms(5_000);
+        there.then(|| ms(if address == slow { 100 } else { 20 }))
+    });
+    ways.run_until(ms(59_000));
+    assert_eq!(ways.routes(), [Route::Direct(slow)]);
+    ways.run_until(ms(130_000));
+    assert_eq!(ways.routes(), [slow, fast].map(Route::Direct));
+}
+
+#[test]
+fn ways_that_are_about_equal_do_not_take_turns() {
+    for (one, other) in [(PUBLIC, ALSO_PUBLIC), (PUBLIC, PRIVATE), (IPV6, PRIVATE)] {
+        let mut random: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut ways = Ways::new(&all([one, other]), move |_, _, _| {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            Some(ms(5 + random % 30))
+        });
+        ways.run_until(Duration::from_secs(3600));
+        println!(
+            "switches in an hour, {one} and {other}: {:?}",
+            ways.switches
+        );
+        assert!(ways.switches.len() <= 4, "{:?}", ways.switches);
+    }
+}
+
+#[test]
+fn another_address_that_answers_takes_over_without_the_relay() {
+    let [first, second] = all([PRIVATE, PUBLIC]);
+    for broken in (100_000..130_000).step_by(1_700).map(ms) {
+        let mut ways = Ways::new(&[first, second], move |address, time, _| {
+            (address == second || time < broken).then_some(ms(10))
+        });
+        ways.run_until(broken + ms(2_100));
+        let all = [first, second].map(Route::Direct);
+        assert_eq!(ways.routes(), all, "broken at {broken:?}");
+    }
+}
+
+/// Small packets get through everywhere. A full one may be lost without a word.
+#[test]
+fn an_ipv6_address_must_carry_full_packets_before_it_is_used() {
+    let [narrow, silent] = all([IPV6, "[2001:db8::6]:4000"]);
+    let limit = |limit: usize| {
+        move |address: SocketAddr, _, len: usize| {
+            (address != silent && len <= limit).then_some(ms(10))
+        }
+    };
+    let mut ways = Ways::new(&[narrow, silent], limit(1_280));
+    ways.run_until(Duration::from_secs(600));
+    assert_eq!(ways.routes(), []);
+    let bytes: usize = ways.pings.iter().map(|ping| ping.2).sum();
+    println!("a narrow way costs {} bytes per second", bytes / 600);
+    assert!(bytes / 600 < 1_000);
+    // Who has never answered gets no large ones: it may be somebody else.
+    let to_silent = |ping: &&(Duration, Route, usize)| ping.1 == Route::Direct(silent);
+    assert!(ways.pings.iter().filter(to_silent).all(|ping| ping.2 < 100));
+
+    let mut ways = Ways::new(&[narrow, silent], limit(1_312));
+    ways.run_until(ms(1_000));
+    assert_eq!(ways.routes(), [Route::Direct(narrow)]);
+}
+
+/// The computer came into another network: what did not work may work now, and the other way
+/// round. Nobody waits for the next routine question.
+#[test]
+fn after_a_change_of_network_every_way_is_tried_at_once() {
+    let [old, new] = all([PRIVATE, PUBLIC]);
+    let changes = ms(300_000);
+    let mut ways = Ways::new(&[old, new], move |address, time, _| {
+        (time < changes || address == new).then_some(ms(10))
+    });
+    ways.run_until(changes);
+    assert_eq!(ways.routes(), [Route::Direct(old)]);
+    ways.pings.clear();
+    ways.alice.network_changed(ways.now);
+    ways.run_until(changes + ms(1));
+    let asked: HashSet<_> = ways.pings.iter().map(|ping| ping.1).collect();
+    let everywhere = [Route::Relay, Route::Direct(old), Route::Direct(new)];
+    assert_eq!(asked, everywhere.into());
+    ways.run_until(changes + ms(1_600));
+    assert_eq!(ways.alice.route(), Route::Direct(new));
 }
 
 /// Alice alone, connected to the relay, with the test playing Bob and the attacker.

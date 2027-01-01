@@ -118,9 +118,22 @@ fn take<const N: usize>(rest: &mut &[u8]) -> Option<[u8; N]> {
 
 /// Which addresses may be offered to peers, or accepted from them.
 pub(crate) struct AddressRules {
-    /// What our socket is bound to.
-    pub bound: SocketAddr,
+    /// What our sockets are bound to, at most one for each family.
+    pub bound: Vec<SocketAddr>,
     pub exclude: Vec<RangeInclusive<IpAddr>>,
+}
+
+/// What is known about this device's own addresses.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Known<'a> {
+    /// Ours as the STUN server sees it.
+    pub observed: Option<SocketAddr>,
+    /// Where the router passes everything on to us.
+    pub forwarded: Option<SocketAddr>,
+    /// On the cards that lead to the internet.
+    pub outward: &'a [IpAddr],
+    /// On all cards.
+    pub cards: &'a [IpAddr],
 }
 
 impl AddressRules {
@@ -129,17 +142,30 @@ impl AddressRules {
         self.exclude.iter().any(|range| range.contains(&ip))
     }
 
+    fn bound_for(&self, ip: IpAddr) -> Option<SocketAddr> {
+        let same_family = |bound: &&SocketAddr| bound.is_ipv4() == ip.is_ipv4();
+        self.bound.iter().find(same_family).copied()
+    }
+
+    /// Whether we are bound to all addresses of this computer, and not to a certain one.
+    pub fn is_open(&self) -> bool {
+        self.bound.iter().any(|bound| bound.ip().is_unspecified())
+    }
+
     /// Whether one device on a network could be at this address, and our socket
     /// could send there.
     pub fn allow(&self, address: SocketAddr) -> bool {
         let ip = address.ip();
-        if address.port() == 0 || ip.is_ipv4() != self.bound.is_ipv4() || self.excludes(ip) {
+        let Some(bound) = self.bound_for(ip) else {
+            return false;
+        };
+        if address.port() == 0 || self.excludes(ip) {
             return false;
         }
         // "This same computer" is only meant when we ourselves are bound to it,
         // as in tests. Otherwise a peer could aim us at our own local services.
-        if self.bound.ip().is_loopback() || ip.is_loopback() {
-            return self.bound.ip().is_loopback() && ip.is_loopback();
+        if bound.ip().is_loopback() || ip.is_loopback() {
+            return bound.ip().is_loopback() && ip.is_loopback();
         }
         match ip {
             // 0.x is "this network"; from 224 up is multicast, reserved, broadcast.
@@ -153,24 +179,21 @@ impl AddressRules {
         }
     }
 
-    /// The addresses to offer: what the outside sees first, then our own.
-    /// `servers` are only used to find out which network card leads to them.
-    pub fn offer(
-        &self,
-        observed: Option<SocketAddr>,
-        servers: impl IntoIterator<Item = SocketAddr>,
-    ) -> Vec<SocketAddr> {
-        let local: Vec<_> = if self.bound.ip().is_unspecified() {
-            servers.into_iter().filter_map(local_ip_towards).collect()
-        } else {
-            vec![self.bound.ip()]
+    /// The addresses to offer, the most useful first, because only [`MAX_ADDRESSES`] fit in a
+    /// list: what the outside sees, then our own.
+    pub fn offer(&self, known: Known) -> Vec<SocketAddr> {
+        let own: Vec<IpAddr> = match self.is_open() {
+            true => [known.outward, known.cards].concat(),
+            false => self.bound.iter().map(SocketAddr::ip).collect(),
         };
-        let local = local
-            .into_iter()
-            .map(|ip| SocketAddr::new(ip, self.bound.port()));
+        let own = own.into_iter().filter_map(|ip| {
+            let port = self.bound_for(ip)?.port();
+            Some(SocketAddr::new(ip, port))
+        });
         let mut offer = Vec::new();
-        for address in observed.into_iter().chain(local) {
-            if self.allow(address) && !offer.contains(&address) {
+        let outside = known.observed.into_iter().chain(known.forwarded);
+        for address in outside.chain(own) {
+            if self.allow(address) && !offer.contains(&address) && offer.len() < MAX_ADDRESSES {
                 offer.push(address);
             }
         }
@@ -180,7 +203,7 @@ impl AddressRules {
 
 /// Our own address on the network card that leads to `target`. Connecting a UDP
 /// socket sends nothing: the system only looks up the way and picks the source.
-fn local_ip_towards(target: SocketAddr) -> Option<IpAddr> {
+pub(crate) fn local_ip_towards(target: SocketAddr) -> Option<IpAddr> {
     let any: IpAddr = match target {
         SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
         SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
@@ -188,6 +211,33 @@ fn local_ip_towards(target: SocketAddr) -> Option<IpAddr> {
     let socket = UdpSocket::bind((any, 0)).ok()?;
     socket.connect(target).ok()?;
     Some(socket.local_addr().ok()?.ip())
+}
+
+/// The IPv6 address that this computer uses towards the internet. Systems have several, and
+/// change the one they send from for privacy. Only that one is of use to a peer: its router
+/// and ours let in only what fits to something that was sent.
+pub(crate) fn ipv6_towards_the_internet() -> Option<IpAddr> {
+    // Some address of the internet. Nothing is sent there.
+    let anywhere = Ipv6Addr::new(0x2000, 0, 0, 0, 0, 0, 0, 1);
+    local_ip_towards((anywhere, 9).into())
+}
+
+/// The IPv4 addresses of all cards, without those of no use. One may lead to the peer although
+/// the internet is elsewhere: cable and Wi-Fi at the same time, or another VPN that takes
+/// everything. Takes milliseconds on Windows.
+pub(crate) fn ipv4_of_cards() -> Vec<IpAddr> {
+    let Ok(cards) = getifaddrs::getifaddrs() else {
+        return Vec::new();
+    };
+    let up = cards.filter(|card| card.flags.contains(getifaddrs::InterfaceFlags::UP));
+    let mut found: Vec<_> = up
+        .filter_map(|card| card.address.ip_addr())
+        .filter(|ip| matches!(ip, IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_link_local()))
+        .collect();
+    // The system may list them in another order each time, which is no news.
+    found.sort();
+    found.dedup();
+    found
 }
 
 #[cfg(test)]
@@ -299,7 +349,7 @@ mod tests {
 
     fn rules(bound: &str) -> AddressRules {
         AddressRules {
-            bound: bound.parse().unwrap(),
+            bound: bound.split(' ').map(|one| one.parse().unwrap()).collect(),
             exclude: vec!["100.64.0.0".parse().unwrap()..="100.127.255.255".parse().unwrap()],
         }
     }
@@ -338,29 +388,69 @@ mod tests {
         ] {
             assert!(!allowed("[::]:7", bad), "{bad}");
         }
+        for good in ["203.0.113.2:4000", "[2001:db8::1]:4000"] {
+            assert!(allowed("0.0.0.0:7 [::]:7", good), "{good}");
+        }
         assert!(allowed("127.0.0.1:7", "127.0.0.1:4000"));
         assert!(rules("[::]:7").excludes("::ffff:100.64.0.1".parse().unwrap()));
     }
 
     #[test]
-    fn offers_the_public_address_then_the_local_one() {
-        let offer = |bound: &str, observed: Option<&str>| -> Vec<String> {
-            let server = "127.0.0.1:9".parse().unwrap();
-            rules(bound)
-                .offer(observed.map(|text| text.parse().unwrap()), [server])
-                .iter()
-                .map(SocketAddr::to_string)
-                .collect()
+    fn offers_what_the_outside_sees_then_its_own_addresses() {
+        let ips = |text: &str| -> Vec<IpAddr> {
+            let words = text.split_whitespace();
+            words.map(|one| one.parse().unwrap()).collect()
         };
-        let public = Some("203.0.113.2:9");
-        assert_eq!(offer("10.1.0.2:7", public), ["203.0.113.2:9", "10.1.0.2:7"]);
-        assert_eq!(offer("10.1.0.2:7", Some("10.1.0.2:7")), ["10.1.0.2:7"]);
-        // The only card found leads to this same computer, so it is no use.
-        assert_eq!(offer("0.0.0.0:7", public), ["203.0.113.2:9"]);
-        assert_eq!(offer("100.64.0.1:7", None), [""; 0], "our virtual card");
+        let offer = |bound: &str, observed: &str, outward: &str, cards: &str| -> String {
+            let known = Known {
+                observed: observed.parse().ok(),
+                forwarded: None,
+                outward: &ips(outward),
+                cards: &ips(cards),
+            };
+            let offer = rules(bound).offer(known);
+            let offer: Vec<_> = offer.iter().map(SocketAddr::to_string).collect();
+            offer.join(" ")
+        };
+        let public = "203.0.113.2:9";
+        // Bound to one address, it has no other.
+        let cards = "10.1.0.2 192.168.1.5";
         assert_eq!(
-            local_ip_towards("127.0.0.1:9".parse().unwrap()),
-            Some(Ipv4Addr::LOCALHOST.into())
+            offer("10.1.0.2:7", public, "10.1.0.2", cards),
+            "203.0.113.2:9 10.1.0.2:7"
         );
+        assert_eq!(offer("10.1.0.2:7", "10.1.0.2:7", "", ""), "10.1.0.2:7");
+
+        let both = "0.0.0.0:7 [::]:8";
+        assert_eq!(
+            offer(both, public, "2001:db8::5 10.1.0.2", cards),
+            "203.0.113.2:9 [2001:db8::5]:8 10.1.0.2:7 192.168.1.5:7"
+        );
+        // Our virtual card, this same computer, and a card without a network.
+        let useless = "100.64.0.1 127.0.0.1 169.254.7.7";
+        assert_eq!(offer(both, "", useless, useless), "");
+        assert_eq!(
+            offer("0.0.0.0:7", "", "2001:db8::5", "10.1.0.2"),
+            "10.1.0.2:7"
+        );
+
+        let many: Vec<_> = (1..20).map(|n| format!("192.168.{n}.1")).collect();
+        let offer = offer(both, public, "10.1.0.2", &many.join(" "));
+        assert_eq!(offer.split(' ').count(), MAX_ADDRESSES);
+        assert!(offer.starts_with("203.0.113.2:9 10.1.0.2:7 192.168.1.1:7 "));
+    }
+
+    #[test]
+    fn the_system_says_what_our_own_addresses_are() {
+        let here = "127.0.0.1:9".parse().unwrap();
+        assert_eq!(local_ip_towards(here), Some(Ipv4Addr::LOCALHOST.into()));
+        // Whatever it finds, it is ours: a socket can be bound to it.
+        for ip in ipv4_of_cards()
+            .into_iter()
+            .chain(ipv6_towards_the_internet())
+        {
+            assert!(!ip.is_loopback());
+            UdpSocket::bind((ip, 0)).unwrap();
+        }
     }
 }
