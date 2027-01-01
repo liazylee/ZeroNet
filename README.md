@@ -18,11 +18,14 @@ MeshNet aims to let remote computers reach each other as if they shared one priv
 | [Control server](docs/features/06-control-server.md) | One place that knows who is in each network: approval, addresses, rules, signed snapshots, audit log | Works on Linux, also on a real server behind nginx; on Windows only its automatic tests have run, and one of them fails |
 | [TLS for the relay](docs/features/08-relay-tls.md) | Protects the connection to the relay; devices recognise their relay by its certificate's fingerprint | Works in tests on Windows and Linux, and in the Linux lab |
 | [Subnet gateway](docs/features/07-subnet-gateway.md) | Reaches one service on a machine that cannot run MeshNet, through a Linux computer beside it | Works in the Linux lab; on Windows only in-memory tests have run |
-| [Status and diagnosis](docs/features/09-status-and-diagnose.md) | `meshnet status`, `peers` and `diagnose` ask the running agent; it warns when another network uses the same addresses | Works in the Linux lab; `status` and `peers` also on Windows, without administrator rights |
-| [Joining a managed network](docs/features/10-managed-connections.md) | One command joins a device; the admin approves it and decides what it may reach, also while it runs | Tried with three devices through a public domain, installed as services. Not yet: a restart of the computers, and devices in different places |
-| [Admin page](docs/features/11-admin-page.md) | Create networks, approve devices and set their rights in a browser | Works on a real server, through an SSH tunnel |
+| [Status and diagnosis](docs/features/09-status-and-diagnose.md) | `meshnet status`, `peers` and `diagnose` ask the running agent; it warns when another network uses the same addresses | Works on Linux, macOS and Windows, without administrator rights |
+| [Joining a managed network](docs/features/10-managed-connections.md) | One command joins a device; the admin approves it and decides what it may reach, also while it runs | Tried with three devices through a public domain, installed as services. Not yet: devices in different places |
+| [Admin page](docs/features/11-admin-page.md) | Create spaces, approve devices and set their rights in a browser | Works on a real server at a public domain |
+| [Spaces with a key](docs/features/12-spaces.md) | A space is a network of its own. Whoever has its key enters at once | Works on a real server |
+| [Service and commands](docs/features/13-service-and-commands.md) | Connects when the computer starts, without a window or a login. `meshnet join <key>` enters a space, and several can be remembered | Installed, upgraded and removed on throw-away computers with Windows Server, macOS and Ubuntu |
+| [App and installers](docs/features/14-desktop-app.md) | A window for Windows and macOS that needs no commands, and installers to double-click | Tried on the same computers. Not signed by a known publisher, so both systems warn |
 
-Next: restarting the computers, and devices behind different home routers. Planned: networks behind gateways for managed devices.
+Next: devices behind different home routers. Planned: networks behind gateways for managed devices.
 
 ## How it fits together
 
@@ -88,8 +91,9 @@ None of these changes a setting of your system. The live demos, including three 
 | `crates/storage` | The control server's database |
 | `apps/relay` | Relay and STUN server |
 | `apps/agent` | The program that runs on each device |
-| `apps/cli` | The command `meshnet`, which asks the agent how things are |
+| `apps/cli` | The command `meshnet`, which asks the agent how things are, and tells it which space to be in |
 | `apps/control` | Control server |
+| `apps/desktop` | The window for Windows and macOS: shows how this computer is, joins, leaves and pauses |
 | `apps/web-admin` | The admin's web page, which is a part of the control server |
 | `contracts/` | The control server's interfaces and the agent's status, for other programs |
 | `db/migrations/` | The form of the control server's database, and the rules that always hold |

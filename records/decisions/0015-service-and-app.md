@@ -32,7 +32,7 @@ The options in bold.
 - **One space at a time, and the old one stays until the new one lets us in.** Whoever pastes a key over remote desktop must not lose the connection because the new admin is asleep. Spaces from before stay in the list, one click away.
 - **Two doors.** The status document stays where it was, for reading only. Commands have a place of their own, described in [the contract](../../contracts/local-ipc/README.md#commands).
 - **The service checks who asks**, not the app. Windows: the pipe itself admits administrators, the system, and people logged in at the computer. Unix: the system says which user is at the other end.
-- **A pause lasts until somebody resumes, or the service starts again.** After a restart of the computer it always connects. A computer that is silently offline for weeks is worse.
+- **A pause lasts until somebody resumes, or the service starts again.** After a restart of the computer it always connects. A computer that is silently offline for weeks is worse. On Windows, "Shut down" only puts services to sleep, so a pause may survive that. The texts say so.
 - **The card goes only with a pause, with leaving, and at the end.** While the device is refused or cut off, the card stays and swallows what programs send, or that would leave unencrypted by the ordinary way.
 - **A new version changes the engine in place** if only peers and rules differ, with `Engine::apply`, as the config file's watcher does. So a new member interrupts nobody. If that fails, the session ends as before, and no old right survives.
 - **A refusal does not end the service.** Every minute it registers again, because the admin may change their mind. A new address then means a new card, not the end of the program.

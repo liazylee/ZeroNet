@@ -23,16 +23,19 @@ MeshNet is a learning project: build a mesh VPN to understand the technology and
 | 6 | [The control server](features/06-control-server.md) | Knows who is in the network, also behind gateways, and is protected by TLS; runs on Linux, also on a real server (on Windows only its tests have run) |
 | 7 | [The subnet gateway](features/07-subnet-gateway.md) | Reaches machines that cannot run MeshNet, through a Linux gateway; works in the Linux lab |
 | 8 | [TLS for the relay](features/08-relay-tls.md) | TLS 1.3 with a self-made certificate that every device knows; tested on Windows and Linux, attacked in the Linux lab |
-| 9 | [Asking the running agent](features/09-status-and-diagnose.md) | `meshnet status`, `peers`, `diagnose`, and a warning about networks with the same addresses; works in the Linux lab, `status` and `peers` also on Windows |
+| 9 | [Asking the running agent](features/09-status-and-diagnose.md) | `meshnet status`, `peers`, `diagnose`, and a warning about networks with the same addresses; on Linux, macOS and Windows |
 | 10 | [Joining a managed network](features/10-managed-connections.md) | One command, an approval, and rights that change while the device runs; tried with three devices through a public domain |
-| 11 | [The admin's web page](features/11-admin-page.md) | Create networks, approve devices and set their rights in a browser; several networks on one server; used on a real server |
+| 11 | [The admin's web page](features/11-admin-page.md) | Create networks, approve devices and set their rights in a browser; several networks on one server; used on a real server, at a public domain |
+| 12 | [Spaces with a key](features/12-spaces.md) | A network that a device enters with one key, without waiting for the admin; used on a real server |
+| 13 | [The service and its commands](features/13-service-and-commands.md) | A service that starts with the computer, and `meshnet join`, `use`, `leave`, `pause`; installed and tried on throw-away computers with Windows Server, macOS and Ubuntu |
+| 14 | [The app and the installers](features/14-desktop-app.md) | A window for Windows and macOS that shows how this computer is and does what the commands do, and installers to double-click; tried on the same computers |
 
 ## What is open
 
-Three devices, installed as services and with real network cards, reach each other in a [network](features/10-managed-connections.md) that an admin runs on [a web page](features/11-admin-page.md). What is missing, in this order:
+Three devices, installed as services and with real network cards, reach each other in a [space](features/12-spaces.md) that an admin runs on [a web page](features/11-admin-page.md). What is missing, in this order:
 
-1. **A restart of each computer**, and **devices in different places**. All three were in one home network. The owner has [some questions](TODO/17-三端组网待确认.md) to answer.
-2. **A new rule that interrupts nothing.** Today a change that concerns a device builds its engine anew, so all its sessions start again and open conversations are forgotten.
+1. **The new installers on the owner's Windows and Mac**, **a restart of Windows**, and **devices in different places**. All three were in one home network. The owner has [some questions](TODO/17-三端组网待确认.md) to answer.
+2. **Installers with a publisher that Windows and macOS know.** They warn before they open ours. Signing needs a paid certificate and an account with Apple.
 3. **Networks behind gateways for managed devices.** The [contract](../contracts/device-sync/README.md#networks-behind-a-gateway) asks for things that the agent does not do yet: a permission on the gateway itself, leaving out single networks instead of refusing everything, and adding new routes before it takes old ones away. Until then such networks need [config files](features/07-subnet-gateway.md).
 4. **A relay on another computer than the control server.** It reads its list of pairs from a file, so today both must be on one.
 
@@ -51,9 +54,10 @@ Smaller things, each explained on its page:
 | If the clocks of two devices were both set back, an attacker with recordings can keep them apart | [04](features/04-engine.md) |
 | A refusal of the control server is not signed. Whoever controls the proxy in front of it can end managed agents | [10](features/10-managed-connections.md) |
 | An old backup of the control server is not noticed by the server, because our agent does not name the version it has. The agents notice and refuse it | [11](features/11-admin-page.md) |
-| `meshnet status` says "not running" while a managed agent waits for its approval, or after its lease has ended | [10](features/10-managed-connections.md) |
-| The automatic tests ran on Windows again on 2026-12-31, with two failures (below) | |
-| The admin's page cannot delete a network, and there is one token for everybody and everything | [11](features/11-admin-page.md) |
+| There is one token for everybody and everything on the admin's page. Whoever could change the page on its way, such as a proxy that ends TLS, could steal it | [11](features/11-admin-page.md) |
+| The Linux package needs glibc 2.39, as in Ubuntu 24.04 or Debian 13 | [13](features/13-service-and-commands.md) |
+| If the service on Windows has crashed within the minute before an upgrade, Windows may start it again while its files are being replaced. Only read, never seen | [14](features/14-desktop-app.md) |
+| `meshnet-agent connect` in a terminal writes two lines every 35 seconds while the server is silent. The service does not | [10](features/10-managed-connections.md) |
 
 **On Windows two tests always fail**, seen when everything ran there again on 2026-12-31. Both pass on Linux. Both are about somebody who does not read, and expect the system to hold back whoever writes. Windows probably takes more into its own memory than they assume; we have not looked closer.
 
