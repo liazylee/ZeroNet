@@ -89,6 +89,6 @@ Long record: `git show docs-archive-2027-01-01:records/acceptance/managed-trio.m
 | 2027-01-01, simulation | 6,000 random worlds of two devices, by a tester who had not built it | found three serious mistakes; after the repair the longest wait for payload is 3.9 s (before it 30 s). A part of it is now `crates/connectivity/tests/worlds.rs` |
 | Lab | a third device joins during a download of 4.3 GB | longest silence 9 ms |
 | Lab | 18,683 packets captured in the middle | the known text 0 times |
-| Full test run, `db4fd1c` | `cargo test --workspace --no-fail-fast` | Linux 545 passed; Windows 538 passed, the 2 above failed |
+| Full test run, `d9676db` | `cargo test --workspace --no-fail-fast` | Linux 603 passed; Windows 595 passed, the 2 above failed. For macOS only a type check of connectivity, agent and CLI (`cargo clippy --target aarch64-apple-darwin`), no run |
 
 Each larger feature was also tried by a tester who had not built it. Serious findings that changed the design are in [decisions.md](decisions.md).
