@@ -26,6 +26,12 @@ that() {
     done
     complain "$what" "$why"
 }
+# The same, and nothing after it makes sense without it. Each later check would wait in vain.
+must() {
+    local before=$wrong
+    that "$@"
+    [ "$wrong" = "$before" ] || finish
+}
 same() {
     [ "$2" = "$3" ] && echo "ok     $1" || complain "$1" "it is '$2' in place of '$3'"
 }
@@ -43,7 +49,7 @@ state() { meshnet spaces --json | jq -r "$1"; }
 phase() { local is; is=$(state .phase); echo "$is"; [ "$is" = "$1" ]; }
 in_place() { meshnet status --json | tee /dev/stderr | jq -e --arg a "$1" '.device.address == $a' >/dev/null; }
 ask() { # <method> <page> [body]
-    curl -sS --fail-with-body -X "$1" ${3:+-d "$3"} "http://127.0.0.1:19072$2"
+    curl -sS --max-time 60 --fail-with-body -X "$1" ${3:+-d "$3"} "http://127.0.0.1:19072$2"
 }
 device() { ask GET "/$1/devices" | jq -c --arg n "$2" '.devices[] | select(.name == $n) | {id, address, fingerprint, path_id, tunnel_key, state}'; }
 visit() { # <ping> <words>
@@ -58,7 +64,7 @@ visit() { # <ping> <words>
 start_server() {
     node "$here/server.mjs" "$programs" "$(mktemp -d)/around" "$logs" >"$logs/around.txt" 2>&1 &
     server=$!
-    that 'a server, a relay and other devices run' 60 grep -q ready "$logs/around.txt"
+    must 'a server, a relay and other devices run' 60 grep -q ready "$logs/around.txt"
     home=$(ask GET /spaces | jq -r .home) lab=$(ask GET /spaces | jq -r .lab)
     laptop_home=$(device home laptop | jq -r .address) laptop_lab=$(device lab laptop | jq -r .address)
 }

@@ -29,7 +29,7 @@ has_card() { ip -4 addr show meshnet0 && ip -4 addr show meshnet0 | grep -q "ine
 no_card() { ! ip link show meshnet0 2>&1; }
 reaches() { ping -c 1 -W 2 "$1"; }
 connected() { # <what> <address> [seconds]
-    that "$1: connected" "${3-60}" in_place "$2"
+    must "$1: connected" "${3-60}" in_place "$2"
     that "$1: the card is there with $2" 10 has_card "$2"
     same "$1: one agent, and it is the service" "$(agents)" "$(agent)"
 }
@@ -38,6 +38,7 @@ refused() { local said; said=$("$@" 2>&1) && { echo "it works: $said"; return 1;
 
 clean_up() {
     kill "$server" 2>/dev/null
+    pkill -f 'hello from desk'
     sudo journalctl -u meshnet-agent.service --no-pager >"$logs/agent.txt" 2>&1
 }
 trap clean_up EXIT
@@ -51,7 +52,7 @@ installer=$work/meshnet/install.sh
 same 'the archive' "$(ls "$work/meshnet" | tr '\n' ' ')" 'install.sh license.txt meshnet meshnet-agent third-party-licenses.txt '
 
 part 'a new installation with one key'
-that 'install.sh with a key' 0 sudo "$installer" "$lab" desk
+must 'install.sh with a key' 0 sudo "$installer" "$lab" desk
 desk=$(device lab desk | jq -r .address)
 connected 'after it' "$desk"
 that 'it reaches another device' 30 reaches "$laptop_lab"

@@ -37,7 +37,7 @@ reaches() { ping -c 1 -t 2 "$1"; }
 has_card() { ifconfig utun90 && ifconfig utun90 | grep -q "inet $1 "; }
 no_card() { ! ifconfig utun90 2>&1 || return 1; }
 connected() { # <what> <address> [seconds]
-    that "$1: connected" "${3-60}" in_place "$2"
+    must "$1: connected" "${3-60}" in_place "$2"
     that "$1: the card is there with $2" 10 has_card "$2"
 }
 runs() {
@@ -84,7 +84,6 @@ clean_up() {
     pkill -f 'hello from desk'
     pkill -f '^/Applications/MeshNet.app'
     grep MeshNet /var/log/install.log | tail -n 200 >"$logs/install.log"
-    sudo log show --last 30m --style compact --predicate 'process == "launchd" AND eventMessage CONTAINS "meshnet"' 2>/dev/null | tail -n 200 >"$logs/launchd.txt"
 }
 trap clean_up EXIT
 
