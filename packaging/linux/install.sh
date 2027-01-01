@@ -168,7 +168,11 @@ clean_up() {
 
 after_an_interruption() {
     clean_up
-    if [ -d "$before" ]; then
+    # Only the last steps are missing if the new version answers. By now somebody may have joined
+    # other spaces with it.
+    if [ -d "$before" ] && answers 2>/dev/null; then
+        forget_old
+    elif [ -d "$before" ]; then
         echo "The last installation was cut off. First everything goes back as it was."
         restore
     fi

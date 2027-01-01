@@ -131,14 +131,19 @@ pub fn findings(state: &State, places: &Places) -> Vec<Finding> {
 /// A space that wants to take the place of the one in use. That is no problem of the latter.
 pub fn joining(state: &State, places: &Places) -> Option<Finding> {
     let joining = state.joining.as_ref()?;
-    let leave = format!("leave {}", joining.space.id);
-    let leave = shell::meshnet_as_admin(&leave, places, state.may_change);
+    // Never "leave" while another one is in use. Both can be the same space, at a new address and
+    // at the old one, and then that would end both.
+    let (way_out, command) = match &state.space {
+        Some(current) => ("stay as it is", format!("use {}", current.id)),
+        None => ("give up", format!("leave {}", joining.space.id)),
+    };
+    let command = shell::meshnet_as_admin(&command, places, state.may_change);
     let advice = match joining.phase {
         Phase::Waiting => format!(
-            "give the admin this fingerprint to compare: {}. Or give up: {leave}",
+            "give the admin this fingerprint to compare: {}. Or {way_out}: {command}",
             fingerprint(state)
         ),
-        _ => format!("it goes on trying by itself. Or give up: {leave}"),
+        _ => format!("it goes on trying by itself. Or {way_out}: {command}"),
     };
     Some(note("joining", describe_joining(joining), &advice))
 }

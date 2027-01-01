@@ -258,12 +258,12 @@ pub(crate) fn adopt(folder: &Path, entry: Entry) -> Result<PathBuf, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use meshnet_control_domain::{ClientTls, Identity, Join, JoinSecret};
 
     use super::*;
 
-    fn entry(host: &str) -> Entry {
+    pub(crate) fn entry(host: &str) -> Entry {
         let join = Join {
             address: format!("{host}:443"),
             server: Identity::generate().id(),
