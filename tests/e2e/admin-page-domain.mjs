@@ -100,6 +100,9 @@ join = { address = "mesh.example.org:${PROXY}", tls = "public-ca" }
   const problem = (page, text) => page.waitForSelector(`#trouble:has-text('${text}')`);
   const signIn = async (stay) => {
     await isOut(page);
+    // After a reload the page asks for an account first.
+    const other = page.locator("text=Sign in with the admin token");
+    if (await other.count()) await other.click();
     await page.fill("input[type=password]", token);
     if (stay !== undefined) await page.locator("input[type=checkbox]").setChecked(stay);
     await page.click("button[type=submit]");
@@ -123,11 +126,11 @@ join = { address = "mesh.example.org:${PROXY}", tls = "public-ca" }
     const request = opening.result.transaction("keys").objectStore("keys").get("admin");
     await new Promise((r) => (request.onsuccess = r));
     opening.result.close();
-    const key = request.result;
+    const { key, name } = request.result;
     const out = await Promise.any(["raw", "jwk"].map((form) => crypto.subtle.exportKey(form, key))).catch(() => null);
-    return { extractable: key.extractable, out, others: Object.keys({ ...localStorage, ...sessionStorage }) };
+    return { name, extractable: key.extractable, out, others: Object.keys({ ...localStorage, ...sessionStorage }) };
   });
-  assert.deepEqual(stored, { extractable: false, out: null, others: [] });
+  assert.deepEqual(stored, { name: null, extractable: false, out: null, others: [] });
   console.log("ok: with it, a reload and another tab are signed in, and no script can read the key");
 
   // The key of the space goes through the proxy too.
@@ -172,7 +175,7 @@ join = { address = "mesh.example.org:${PROXY}", tls = "public-ca" }
   // The server starts anew, the proxy has another opinion, or Cloudflare looks for robots.
   for (const status of [502, 503, 403, 429, 200]) {
     decide = (request) => (request.url.startsWith("/v1/") ? status : null);
-    await problem(page, "No answer").catch((error) => {
+    await problem(page, status === 429 ? "Too many requests" : "No answer").catch((error) => {
       throw new Error(`${status}: ${error}`);
     });
     decide = () => null;

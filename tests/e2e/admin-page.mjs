@@ -65,6 +65,7 @@ relay = { address = "127.0.0.1:18080", name = "r", ${tls} }
   await page.goto("http://localhost:18071/");
   await page.waitForSelector("input[type=password]");
   assert.equal(await page.locator("input[type=checkbox]").count(), 0, "staying signed in is not offered at localhost");
+  await page.click("text=用管理令牌登录");
   await page.fill("input[type=password]", "meshnet-admin-wrong");
   await page.click("button[type=submit]");
   await page.waitForSelector("text=令牌没有发出");
@@ -107,7 +108,7 @@ relay = { address = "127.0.0.1:18080", name = "r", ${tls} }
   await page.click("button:has-text('创建')");
   await page.waitForSelector("h1:has-text('lab')");
   assert.equal(await page.isHidden("#message"), true, "the old problem should be gone");
-  assert.deepEqual(await page.locator("nav a").allTextContents(), ["home", "lab", "+ 新建空间"]);
+  assert.deepEqual(await page.locator("nav a").allTextContents(), ["home", "lab", "+ 新建空间", "账号管理"]);
   // The key is there at once, without another click.
   const shownKey = () => page.locator(".copyable code").first().textContent();
   await page.waitForSelector(".copyable code");
@@ -209,7 +210,7 @@ relay = { address = "127.0.0.1:18080", name = "r", ${tls} }
   await tap(deleting);
   await tap(page.locator("dialog button", { hasText: "删除空间" }));
   await page.waitForSelector("h1:has-text('home')");
-  assert.deepEqual(await page.locator("nav a").allTextContents(), ["home", "+ 新建空间"]);
+  assert.deepEqual(await page.locator("nav a").allTextContents(), ["home", "+ 新建空间", "账号管理"]);
   await page.click("summary:has-text('空间设置')");
   assert.ok(await page.locator("button", { hasText: "删除空间" }).isDisabled(), "the first one stays");
 

@@ -48,6 +48,7 @@ try {
   page.on("request", async (r) => sent.push(JSON.stringify([r.url(), await r.allHeaders(), r.postData()])));
   await page.goto("http://localhost:19071/#%");
   const wrong = "meshnet-admin-" + "0".repeat(64);
+  await page.click("text=Sign in with the admin token");
   await page.fill("input[type=password]", wrong);
   await page.click("button[type=submit]");
   await page.waitForSelector("text=was not sent");

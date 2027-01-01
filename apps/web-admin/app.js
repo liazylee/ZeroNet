@@ -18,8 +18,11 @@ const trouble = document.getElementById("trouble");
 const message = document.getElementById("message");
 const leaveButton = document.getElementById("leave");
 
-// Made from the admin token, which is forgotten after that. See also `kept`.
-let key = null;
+// Who is signed in: the name of an account, or null for whoever has the admin token, and a key made
+// from the password or the token, which are forgotten after that. See also `kept`.
+let me = null;
+// What the sign-in form asks for.
+let wantsToken = false;
 // Whether the browser shall keep the key, for somebody who has just signed in, or `null`. It
 // counts once the server has shown that this is the right one.
 let toKeep = null;
@@ -28,6 +31,8 @@ let isKept = false;
 // What the server's clock shows more than ours, in milliseconds.
 let clockDifference = 0;
 let refresh = async () => {};
+// Draws the page again, for example in another language.
+let redraw = () => {};
 // Counts the refreshes, so that a slow one does not overwrite a later one.
 let latest = 0;
 
@@ -38,8 +43,11 @@ class Refused extends Error {}
 /// Nobody answered, or somebody who does not know the token: a proxy while the server starts
 /// anew, or a program that has its address.
 class NoAnswer extends Error {}
-/// The server knows another token than the one that was typed here, or this is not the server.
-class WrongToken extends Error {}
+/// Too many requests, or too many wrong passwords for this name, from wherever.
+class Busy extends NoAnswer {}
+/// The server knows another token or password than the one that was typed here, or no such account,
+/// or this is not the server.
+class WrongKey extends Error {}
 /// Somebody signed out, or in again, while this was on its way.
 class Outdated extends Error {}
 
@@ -51,30 +59,51 @@ const fromHex = (text) => Uint8Array.from(text.match(/../g) ?? [], (pair) => par
 const sha256 = (data) => crypto.subtle.digest("SHA-256", data);
 
 /// Not even this page can get it out again, only use it.
-const makeKey = async (token) =>
-  crypto.subtle.importKey("raw", await sha256(bytes(token)), { name: "HMAC", hash: "SHA-256" },
-    false, ["sign", "verify"]);
+const signingKey = (data) =>
+  crypto.subtle.importKey("raw", data, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+const withToken = async (token) => ({ name: null, key: await signingKey(await sha256(bytes(token))) });
+
+/// What an account signs with. Slow on purpose, because people invent passwords: whoever has seen a
+/// signed request can try others. The same password gives another key on each server.
+async function passwordKey(name, password) {
+  const answer = await fetch("/v1/admin/salt", { cache: "no-store", redirect: "error" }).catch(() => null);
+  if (!answer?.ok) throw new NoAnswer();
+  const { salt } = await answer.json().catch(() => { throw new NoAnswer(); });
+  const typed = bytes(password.normalize("NFKC"));
+  const material = await crypto.subtle.importKey("raw", typed, "PBKDF2", false, ["deriveBits"]);
+  const about = bytes(["MeshNet account v1", salt, name].join("\n"));
+  const how = { name: "PBKDF2", hash: "SHA-256", salt: about, iterations: 600_000 };
+  return new Uint8Array(await crypto.subtle.deriveBits(how, material, 256));
+}
 
 /// Whoever is patient waits when a proxy says that we ask too often, and asks again.
 async function ask(method, page, body, isPatient = true) {
-  const used = key;
+  const used = me;
   try {
-    const text = body ? JSON.stringify(body) : "";
-    return await askWith(used, method, `/v1/admin/${page}`, text, isPatient ? WAITS : []);
+    return await askAs(used, method, page, body, isPatient ? WAITS : []);
   } finally {
     // In place of whatever came out of it.
-    if (used !== key) throw new Outdated();
+    if (used !== me) throw new Outdated();
   }
 }
 
+/// How the request says whose key it is signed with.
+const scheme = ({ name, invitation }) =>
+  invitation ? `MeshNetInvitation ${invitation}.` : name ? `MeshNetAccount ${name}.` : "MeshNetPage ";
+
 /// Somebody can be in between: a proxy, or another program that has this address, now or in a
-/// moment. So the token is never sent. The request has a code that only somebody who knows the
-/// token can calculate, and so must the answer.
-async function askWith(key, method, target, body, waits) {
+/// moment. So neither token nor password is ever sent. The request has a code that only somebody
+/// with the key can calculate, and so must the answer. `content` can be a function of the nonce, for
+/// what is covered with it.
+async function askAs(who, method, page, content, waits = WAITS) {
+  const { key } = who;
+  const target = `/v1/admin/${page}`;
   let [attempts, waited] = [0, 0];
   while (attempts < 3) {
     const time = Date.now() + clockDifference;
     const nonce = hex(crypto.getRandomValues(new Uint8Array(16)));
+    const toSay = typeof content === "function" ? await content(nonce) : content;
+    const body = toSay ? JSON.stringify(toSay) : "";
     const request = ["MeshNet admin request v1", time, nonce, method, target,
       hex(await sha256(bytes(body)))].join("\n");
     const code = hex(await crypto.subtle.sign("HMAC", key, bytes(request)));
@@ -82,7 +111,7 @@ async function askWith(key, method, target, body, waits) {
     try {
       answer = await fetch(target, {
         method,
-        headers: { authorization: `MeshNetPage ${time}.${nonce}.${code}` },
+        headers: { authorization: `${scheme(who)}${time}.${nonce}.${code}` },
         body: body || undefined,
         cache: "no-store",
         redirect: "error",
@@ -94,8 +123,9 @@ async function askWith(key, method, target, body, waits) {
     const said = ["MeshNet admin answer v1", nonce, answer.status, hex(await sha256(data))].join("\n");
     const proof = fromHex(answer.headers.get("meshnet-proof") ?? "");
     if (!(await crypto.subtle.verify("HMAC", key, proof, bytes(said)))) {
-      if (answer.status === 401) throw new WrongToken();
-      if (answer.status !== 429 || waited === waits.length) throw new NoAnswer();
+      if (answer.status === 401) throw new WrongKey();
+      if (answer.status !== 429) throw new NoAnswer();
+      if (waited === waits.length) throw new Busy();
       // The server has not seen this request, so nothing is done twice.
       await sleep(waits[waited]);
       waited += 1;
@@ -114,26 +144,53 @@ async function askWith(key, method, target, body, waits) {
   throw new NoAnswer();
 }
 
-/// The key of a space comes covered, because a proxy may read along. Only somebody who knows the
-/// token can make the stream that it was combined with.
-async function uncover(key, nonce, { hidden }) {
-  const text = fromHex(hidden);
-  for (let block = 0; block * 32 < text.length; block += 1) {
-    const about = bytes(["MeshNet hidden answer v1", nonce, block].join("\n"));
+/// Secrets travel covered, because a proxy may read along: each byte is combined with one of a
+/// stream that only somebody with the key can make. Doing it twice uncovers them.
+async function cover(key, place, nonce, data) {
+  const covered = new Uint8Array(data);
+  for (let block = 0; block * 32 < covered.length; block += 1) {
+    const about = bytes([`MeshNet hidden ${place} v1`, nonce, block].join("\n"));
     const stream = new Uint8Array(await crypto.subtle.sign("HMAC", key, about));
-    stream.forEach((byte, place) => (text[block * 32 + place] ^= byte));
+    stream.forEach((byte, at) => (covered[block * 32 + at] ^= byte));
   }
-  return { key: new TextDecoder().decode(text) };
+  return covered;
+}
+/// The key of a space, or an invitation.
+const uncover = async (key, nonce, { hidden, ...rest }) => ({
+  ...rest,
+  secret: new TextDecoder().decode(await cover(key, "answer", nonce, fromHex(hidden))),
+});
+
+/// Gives the server a key made from a new password. `who` may do that. If the answer gets
+/// lost, or the request was done and comes again, the new key shows whether it worked.
+async function sendKey(who, page, name, password) {
+  const fresh = await passwordKey(name, password);
+  const next = { name, key: await signingKey(fresh) };
+  const body = async (nonce) => ({
+    ...(who.invitation ? { name } : {}),
+    hidden_key: hex(await cover(who.key, "request", nonce, fresh)),
+  });
+  try {
+    await askAs(who, "POST", page, body);
+  } catch (error) {
+    if (!(error instanceof NoAnswer || error instanceof WrongKey)) throw error;
+    await askAs(next, "GET", "networks", undefined, []).catch(() => { throw error; });
+  }
+  return next;
 }
 
 // ---------------------------------------------------------------- staying signed in
+
+/// Whether this name means the computer itself, whichever that is.
+function isLocal(host) {
+  return /^(localhost|.+\.localhost|127\..+|\[::1\])$/.test(host);
+}
 
 /// The browser's own store. It keeps the key as one that no script can read out, only use, also
 /// not one that somebody else puts at this address one day. Without TLS, the next program with
 /// this port could use it, so there it is not even offered.
 const kept = {
-  isPossible:
-    isSecureContext && !/^(localhost|.+\.localhost|127\..+|\[::1\])$/.test(location.hostname),
+  isPossible: isSecureContext && !isLocal(location.hostname),
 
   async use(mode, work) {
     const opening = indexedDB.open("meshnet", 1);
@@ -150,8 +207,12 @@ const kept = {
       database.close();
     }
   },
-  load: () => (kept.isPossible ? kept.use("readonly", (keys) => keys.get("admin")) : null),
-  save: (key) => kept.use("readwrite", (keys) => keys.put(key, "admin")),
+  /// From before there were accounts, it can be the key alone.
+  async load() {
+    const found = kept.isPossible ? await kept.use("readonly", (keys) => keys.get("admin")) : null;
+    return found instanceof CryptoKey ? { name: null, key: found } : found;
+  },
+  save: (who) => kept.use("readwrite", (keys) => keys.put(who, "admin")),
   /// Only for whoever signs out. That the server does not answer, or does not know the key, may
   /// pass.
   forget: async () => kept.isPossible && kept.use("readwrite", (keys) => keys.delete("admin")),
@@ -185,7 +246,7 @@ async function act(button, work) {
     await work();
   } catch (error) {
     if (error instanceof Outdated) return;
-    if (error instanceof WrongToken) return signIn(say("token_wrong"));
+    if (error instanceof WrongKey) return signIn(wrongKey());
     message.textContent = error instanceof Refused ? error.message : say("unclear");
     message.hidden = false;
   }
@@ -241,14 +302,14 @@ const form = (work, ...children) => {
 
 /// For a name. The browser would only say that it does not match the format, and in its own
 /// words. This says beside the field what is allowed, as soon as something else is there.
-function nameField(input) {
+function nameField(input, label = say("name"), hint = say("name_help")) {
   Object.assign(input, {
     required: true, maxLength: 63, pattern: "[a-z0-9]([a-z0-9\\-]*[a-z0-9])?", autocapitalize: "off",
   });
-  const help = h("small", {}, say("name_help"));
+  const help = h("small", {}, hint ?? "");
   const explain = () => {
     const isWrong = input.value !== "" && !input.validity.valid;
-    help.textContent = isWrong ? say("name_wrong", input.value) : say("name_help");
+    help.textContent = isWrong ? say("name_wrong", input.value) : (hint ?? "");
     help.className = isWrong ? "bad" : "";
   };
   input.oninput = explain;
@@ -258,7 +319,7 @@ function nameField(input) {
     help.className = "bad";
     input.focus();
   };
-  return h("label", {}, h("span", {}, say("name")), input, help);
+  return h("label", {}, h("span", {}, label), input, help);
 }
 
 /// On a phone each row becomes a block, so each cell knows what it is about.
@@ -351,50 +412,189 @@ function copyable(text) {
 
 // ---------------------------------------------------------------- signing in
 
-function signIn(problem) {
-  key = null;
+/// What to say when the server does not know the key of whoever is signed in.
+const wrongKey = () => say(me?.name ? "account_wrong" : "token_wrong");
+
+/// Nobody is signed in from now on.
+function signedOut() {
+  if (me) wantsToken = me.name === null;
+  me = null;
   refresh = async () => {};
   leaveButton.hidden = true;
   message.hidden = true;
   trouble.textContent = "";
   toKeep = null;
-  const input = h("input", { type: "password", required: true, autocomplete: "off" });
-  const stay = h("input", { type: "checkbox", checked: isKept });
-  const box = h(
-    "form",
-    { className: "card narrow" },
-    h("h1", {}, say("token_title")),
-    field(say("token_title"), input, say("token_help")),
-    problem ? h("p", { className: "bad" }, problem) : null,
-    kept.isPossible
-      ? h("label", { className: "check" }, stay,
-          h("span", {}, say("stay"), h("small", {}, say("stay_help"))))
-      : null,
-    h("button", { type: "submit" }, say("sign_in")),
-  );
+}
+
+/// Whether to stay signed in, and what was chosen.
+function staying() {
+  const box = h("input", { type: "checkbox", checked: isKept });
+  const element = kept.isPossible
+    ? h("label", { className: "check" }, box,
+        h("span", {}, say("stay"), h("small", {}, say("stay_help"))))
+    : null;
+  return [element, () => box.checked];
+}
+
+/// A form for whoever is not signed in yet. `work` gives who it is then, or throws.
+function entrance(label, work, describe, ...children) {
+  const [stay, isStaying] = staying();
+  const problem = h("p", { className: "bad", role: "alert", hidden: true });
+  const show = (text) => {
+    problem.textContent = text ?? "";
+    problem.hidden = !text;
+  };
+  const submit = h("button", { type: "submit" }, label);
+  const box = h("form", { className: "card narrow" }, children, problem, stay, submit);
   box.onsubmit = async (event) => {
     event.preventDefault();
-    // Without the spaces that are often copied with it.
-    key = await makeKey(input.value.trim());
-    toKeep = stay.checked;
-    start();
+    submit.disabled = true;
+    try {
+      const who = await work();
+      // Meanwhile somebody may have opened something else.
+      if (!box.isConnected) return;
+      me = who;
+      toKeep = isStaying();
+      start();
+    } catch (error) {
+      show(describe(error));
+    }
+    submit.disabled = false;
   };
+  return [box, show];
+}
+const anyProblem = (error) =>
+  error instanceof Refused ? error.message : say(error instanceof Busy ? "busy" : "offline");
+
+function signIn(problem) {
+  signedOut();
+  redraw = signIn;
+  const name = h("input", { required: true, autocomplete: "username", autocapitalize: "off", spellcheck: false });
+  const input = h("input", {
+    type: "password", required: true, autocomplete: wantsToken ? "off" : "current-password",
+  });
+  const work = async () => {
+    // Without the spaces that are often copied with it.
+    if (wantsToken) return withToken(input.value.trim());
+    const who = name.value.trim().toLowerCase();
+    return { name: who, key: await signingKey(await passwordKey(who, input.value)) };
+  };
+  const other = h("button", { type: "button", className: "quiet" }, say(wantsToken ? "use_account" : "use_token"));
+  other.onclick = () => {
+    wantsToken = !wantsToken;
+    signIn();
+  };
+  const [box, show] = entrance(
+    say("sign_in"),
+    work,
+    anyProblem,
+    h("h1", {}, say(wantsToken ? "token_title" : "sign_in")),
+    wantsToken ? null : field(say("account_name"), name),
+    field(say(wantsToken ? "token_title" : "password"), input, say(wantsToken ? "token_help" : "account_help")),
+  );
+  show(problem);
+  box.append(h("p", {}, other));
   main.replaceChildren(box);
-  input.focus();
+  (wantsToken ? input : name).focus();
+}
+
+const SHORTEST_PASSWORD = 12;
+/// 32 letters and digits that nobody confuses, so each is worth 5 bits.
+const LETTERS = "abcdefghijkmnpqrstuvwxyz23456789";
+function strongPassword() {
+  const letters = Array.from(crypto.getRandomValues(new Uint8Array(20)), (byte) => LETTERS[byte % 32]);
+  return letters.join("").replace(/.{5}(?=.)/g, "$&-");
+}
+
+/// A new password, twice. The server never sees it, so only this page can ask for a good one.
+function newPassword() {
+  const make = () =>
+    h("input", { type: "password", required: true, minLength: SHORTEST_PASSWORD, autocomplete: "new-password" });
+  const [first, second] = [make(), make()];
+  const compare = () =>
+    second.setCustomValidity(first.value === second.value ? "" : say("password_differs"));
+  first.oninput = second.oninput = compare;
+  const suggest = h("button", { type: "button", className: "quiet" }, say("suggest"));
+  suggest.onclick = () => {
+    const password = strongPassword();
+    for (const input of [first, second]) Object.assign(input, { type: "text", value: password });
+    compare();
+  };
+  const elements = [
+    field(say("new_password"), first, say("password_help", SHORTEST_PASSWORD)),
+    field(say("password_again"), second),
+    h("p", {}, suggest),
+  ];
+  return [elements, () => first.value];
+}
+
+// ---------------------------------------------------------------- invitations
+
+const INVITED = "#invite=";
+
+/// Somebody opens the link that an admin has sent. It is taken out of the address at once, so that
+/// it does not stay in the browser's history.
+function openInvitation() {
+  const text = location.hash.slice(INVITED.length);
+  history.replaceState(null, "", location.pathname);
+  const [, invitation, digits] = text.match(/^meshnet-invitation-(\d+)-([0-9a-f]{64})$/) ?? [];
+  if (!invitation) return signIn(say("invitation_wrong"));
+  return enterWith(invitation, digits);
+}
+
+async function enterWith(invitation, digits) {
+  signedOut();
+  wantsToken = false;
+  redraw = () => enterWith(invitation, digits);
+  const waiting = h("div", { className: "card narrow" }, h("p", {}, say("invitation_loading")));
+  main.replaceChildren(waiting);
+  const who = { invitation, key: await signingKey(fromHex(digits)) };
+  let about;
+  try {
+    about = await askAs(who, "GET", "invitation");
+  } catch (error) {
+    if (!waiting.isConnected) return;
+    if (error instanceof WrongKey) return signIn(say("invitation_wrong"));
+    const again = h("button", { type: "button" }, say("try_again"));
+    again.onclick = redraw;
+    waiting.replaceChildren(h("p", { className: "bad" }, anyProblem(error)), again);
+    return;
+  }
+  if (!waiting.isConnected) return;
+  const { account } = about;
+  const name = h("input", { autocomplete: "username", spellcheck: false });
+  const [passwords, password] = newPassword();
+  const describe = (error) =>
+    error instanceof WrongKey ? say("invitation_wrong") : anyProblem(error);
+  const [box] = entrance(
+    say(account ? "save" : "register"),
+    () => sendKey(who, "invitation", name.value, password()),
+    describe,
+    h("h1", {}, say(account ? "reset_title" : "register_title")),
+    h("p", { className: "help" }, say(account ? "reset_help" : `register_${about.role}`)),
+    nameField(name, say("account_name"), account ? null : say("account_name_help")),
+    passwords,
+  );
+  if (account) Object.assign(name, { value: account, readOnly: true });
+  main.replaceChildren(box);
+  (account ? box.querySelector("input[type=password]") : name).focus();
 }
 
 // ---------------------------------------------------------------- the page
 
-// "+" is no name, so it stands for the page that makes a new one.
+// "+" is no name, so it stands for the page that makes a new one. So do those with "@".
 const chosen = () => location.hash.slice(1);
 
 function start() {
+  redraw = start;
   leaveButton.hidden = false;
-  const [tabs, drawTabs] = part(({ names, current }) => [
-    names.map((name) =>
-      h("a", { href: `#${name}`, className: name === current ? "current" : "" }, name),
-    ),
-    h("a", { href: "#+", className: current === "+" ? "current" : "" }, `+ ${say("new_network")}`),
+  const tab = (page, current, text) =>
+    h("a", { href: `#${page}`, className: page === current ? "current" : "" }, text);
+  const [tabs, drawTabs] = part(({ names, current, you }) => [
+    names.map((name) => tab(name, current, name)),
+    tab("+", current, `+ ${say("new_network")}`),
+    you.role === "admin" ? tab(ALL_ACCOUNTS, current, say("accounts")) : [],
+    you.name ? tab(MY_ACCOUNT, current, say("my_account", you.name)) : [],
   ]);
   const body = h("div");
   main.replaceChildren(h("nav", { ariaLabel: say("networks") }, tabs), body);
@@ -406,17 +606,24 @@ function start() {
     try {
       // Soon it will ask again anyway.
       const look = (page) => ask("GET", page, undefined, false);
-      const { networks, left_out } = await look("networks");
+      const { you, networks, left_out } = await look("networks");
       const names = networks.map((network) => network.network);
-      const current = chosen() === "+" || names.includes(chosen()) ? chosen() : names[0];
+      const pages = ["+", ...names];
+      if (you.role === "admin") pages.push(ALL_ACCOUNTS);
+      if (you.name) pages.push(MY_ACCOUNT);
+      // Somebody new has no space yet.
+      const current = pages.includes(chosen()) ? chosen() : (names[0] ?? "+");
       let data;
-      if (current !== "+") {
+      if (current === ALL_ACCOUNTS) data = { ...(await look("accounts")), you };
+      else if (names.includes(current)) {
         const [{ devices }, { rules }] = await Promise.all([
           look(`networks/${current}/devices`),
           look(`networks/${current}/rules`),
         ]);
         const status = networks.find((network) => network.network === current);
-        data = { status, devices, rules, isFirst: status === networks[0] };
+        // Only admins see the first one of the server.
+        const isFirst = you.role === "admin" && status === networks[0];
+        data = { status, devices, rules, isFirst, you };
       }
       // Meanwhile somebody may have chosen another network, or signed out.
       if (turn !== latest) return;
@@ -424,7 +631,7 @@ function start() {
         const wanted = toKeep;
         toKeep = null;
         // Without the check mark, one from before must go. It could be of another token.
-        (wanted ? kept.save(key) : kept.forget()).then(
+        (wanted ? kept.save(me) : kept.forget()).then(
           () => (isKept = wanted),
           () => {
             message.textContent = say(wanted ? "not_kept" : "not_forgotten");
@@ -433,18 +640,22 @@ function start() {
         );
       }
       trouble.textContent = left_out.length > 0 ? say("left_out", left_out.join(" ")) : "";
-      drawTabs({ names, current });
+      drawTabs({ names, current, you });
       if (shown !== current) {
         shown = current;
-        const page = current === "+" ? newNetworkPage(networks) : networkPage(current);
+        const page =
+          current === "+" ? newNetworkPage(networks)
+          : current === ALL_ACCOUNTS ? accountsPage()
+          : current === MY_ACCOUNT ? myAccountPage(you)
+          : networkPage(current);
         body.replaceChildren(page.element);
         update = page.update;
       }
       update(data);
     } catch (error) {
       if (turn !== latest || error instanceof Outdated) return;
-      if (error instanceof WrongToken) signIn(say("token_wrong"));
-      else trouble.textContent = say("offline");
+      if (error instanceof WrongKey) signIn(wrongKey());
+      else trouble.textContent = say(error instanceof Busy ? "busy" : "offline");
     }
   };
   refresh();
@@ -515,8 +726,8 @@ function freePrefix(networks) {
 
 function networkPage(network) {
   const page = (rest) => `networks/${network}/${rest}`;
-  const [title, drawTitle] = part(({ prefix, ahead }) => [
-    h("h1", {}, network, " ", h("small", {}, prefix)),
+  const [title, drawTitle] = part(({ prefix, ahead, owner }) => [
+    h("h1", {}, network, " ", h("small", {}, prefix, owner ? ` · ${say("made_by", owner)}` : "")),
     ahead ? h("p", { className: "bad" }, say("went_back")) : [],
   ]);
   const [adding, updateAdding, replaceKey] = addDeviceCard(page);
@@ -546,7 +757,7 @@ function networkPage(network) {
   );
   return {
     element,
-    update({ status, devices, rules, isFirst }) {
+    update({ status, devices, rules, isFirst, you }) {
       const approved = devices.filter((device) => device.state === "approved");
       const names = approved.map(({ id, name }) => ({ id, name }));
       const may = membersMay(status);
@@ -556,7 +767,8 @@ function networkPage(network) {
           .map(({ id, name, fingerprint, state }) => ({ id, name, fingerprint, state })),
         askAboutPing: may === "nothing",
       });
-      drawTitle({ prefix: status.prefix, ahead: status.devices_ahead.length > 0 });
+      const owner = status.owner === you.name ? null : status.owner;
+      drawTitle({ prefix: status.prefix, ahead: status.devices_ahead.length > 0, owner });
       updateAdding(status, approved.length === 0);
       drawWaiting({ ...inState("pending"), keyLetsIn: status.admission === "key" });
       drawFormer(inState("rejected", "removed"));
@@ -740,7 +952,7 @@ function addDeviceCard(page) {
     // From before the question. If the key is replaced in between, the next status differs.
     const asked = about(status);
     try {
-      const { key, problem } = await ask("GET", page("key")).catch((error) => {
+      const { secret: key, problem } = await ask("GET", page("key")).catch((error) => {
         if (error instanceof Refused) return { problem: error.message };
         throw error;
       });
@@ -778,8 +990,8 @@ function addDeviceCard(page) {
 
 function addDevice({ join, admission }, key, problem, found) {
   const [, address] = join.match(/^https?:\/\/([^#]*)/);
-  const isLocal = /^(127\.|localhost|\[::1\]|<)/.test(address);
-  const warning = isLocal ? h("p", { className: "bad" }, say("no_public_join", address)) : null;
+  const isUnreachable = /^(127\.|localhost|\[::1\]|<)/.test(address);
+  const warning = isUnreachable ? h("p", { className: "bad" }, say("no_public_join", address)) : null;
   if (!key) return [warning, h("p", { className: "bad" }, problem)];
   const link = (system, text) =>
     found[system]
@@ -959,6 +1171,138 @@ function logCard(page) {
   return details;
 }
 
+// ---------------------------------------------------------------- accounts
+
+const ALL_ACCOUNTS = "@accounts";
+const MY_ACCOUNT = "@me";
+
+/// For admins: who may use this page, and who may register.
+function accountsPage() {
+  const made = h("div");
+  /// The only time that anybody sees it: the server tells it once.
+  const invite = async (what) => {
+    made.replaceChildren();
+    const { secret, account } = await ask("POST", "invitations", what);
+    made.replaceChildren(
+      h("section", { className: "card waiting" },
+        h("h2", {}, account ? say("link_for", account) : say("link_new")),
+        copyable(`${location.origin}/${INVITED}${secret}`),
+        h("p", { className: "help" }, say("link_help")),
+        isLocal(location.hostname) ? h("p", { className: "bad" }, say("link_local")) : null),
+    );
+    // It can be out of sight, if the button was far down in a long list.
+    made.scrollIntoView({ block: "nearest" });
+  };
+  const [who, role] = choice(
+    say("role"),
+    [
+      { value: "user", text: say("role_user") + say("suggested"), help: say("role_user_help") },
+      { value: "admin", text: say("role_admin"), help: say("role_admin_help") },
+    ],
+    "user",
+  );
+  const inviting = form(
+    () => invite({ role: role() }),
+    who,
+    h("button", { type: "submit" }, say("invite")),
+  );
+  const [list, drawList] = part((data) => accountsTable(data, invite));
+  const [open, drawOpen] = part((invitations) => invitationsTable(invitations));
+  const element = h(
+    "div",
+    {},
+    h("h1", {}, say("accounts")),
+    made,
+    h("section", { className: "card" }, h("h2", {}, say("invite_title")),
+      h("p", { className: "help" }, say("invite_help")), inviting, open),
+    h("section", { className: "card" }, h("h2", {}, say("who_has_one")), list),
+  );
+  return {
+    element,
+    update({ accounts, invitations, you }) {
+      drawList({ accounts, you });
+      drawOpen(invitations);
+    },
+  };
+}
+
+function accountsTable({ accounts, you }, invite) {
+  if (accounts.length === 0) return h("p", {}, say("no_accounts"));
+  const remove = async ({ name }) => {
+    if (await askFirst(say("remove_account_ask", name), say("remove"))) {
+      await ask("DELETE", `accounts/${name}`);
+    }
+  };
+  const row = (account) => [
+    [h("strong", {}, account.name), account.name === you.name ? ` ${say("that_is_you")}` : ""],
+    say(`role_${account.role}`),
+    account.networks.join(", ") || "–",
+    account.is_locked ? h("span", { className: "bad" }, say("locked")) : say("can_sign_in"),
+    h("div", { className: "buttons" },
+      button(say("password_link"), () => invite({ account: account.name }), "quiet"),
+      button(say("remove"), () => remove(account), "quiet")),
+  ];
+  return table([say("name"), say("role"), say("networks"), say("account_state"), ""], accounts.map(row));
+}
+
+function invitationsTable(invitations) {
+  if (invitations.length === 0) return [];
+  const row = ({ id, role, account, expires_at }) => [
+    `${id}`,
+    account ? say("link_for", account) : `${say("link_new")} (${say(`role_${role}`)})`,
+    new Date(expires_at * 1000).toLocaleString(),
+    button(say("withdraw"), () => ask("DELETE", `invitations/${id}`), "quiet"),
+  ];
+  return [
+    h("h3", {}, say("open_invitations")),
+    table([say("number"), say("what_for"), say("expires"), ""], invitations.map(row)),
+  ];
+}
+
+/// For whoever is signed in with an account.
+function myAccountPage({ name, role }) {
+  const old = h("input", { type: "password", required: true, autocomplete: "current-password" });
+  // For password managers, which would otherwise not know whose password this is.
+  const whose = h("input", { value: name, autocomplete: "username", hidden: true });
+  const [passwords, password] = newPassword();
+  const done = h("p", { className: "good", role: "status" });
+  const work = async () => {
+    done.textContent = "";
+    // Not with the key that the page has: whoever finds it open shall not be able to do this.
+    const who = { name, key: await signingKey(await passwordKey(name, old.value)) };
+    const used = me;
+    let next;
+    try {
+      next = await sendKey(who, "password", name, password());
+    } catch (error) {
+      if (error instanceof WrongKey) throw new Refused(say("old_password_wrong"));
+      throw error;
+    }
+    if (used !== me) throw new Outdated();
+    me = next;
+    if (isKept) await kept.save(me);
+    changing.reset();
+    done.textContent = say("password_changed");
+  };
+  const changing = form(
+    work,
+    whose,
+    field(say("old_password"), old),
+    passwords,
+    h("button", { type: "submit" }, say("change_password")),
+    done,
+  );
+  const element = h(
+    "div",
+    { className: "card narrow" },
+    h("h1", {}, name),
+    h("p", { className: "help" }, say(`role_${role}_self`)),
+    h("h2", {}, say("change_password")),
+    changing,
+  );
+  return { element, update: () => {} };
+}
+
 // ---------------------------------------------------------------- beginning
 
 const languageButton = document.getElementById("language");
@@ -970,21 +1314,24 @@ languageButton.onclick = () => {
   changeLanguage();
   drawHeader();
   // Loading the page anew could forget the key.
-  if (key) start();
-  else signIn();
+  redraw();
 };
 leaveButton.onclick = signOut;
 window.onhashchange = () => {
+  if (location.hash.startsWith(INVITED)) return openInvitation();
   message.hidden = true;
   refresh();
 };
 
 drawHeader();
 // A store that cannot be opened is one without a key.
-key = (await Promise.resolve(kept.load()).catch(() => null)) ?? null;
-isKept = key !== null;
-if (key) start();
-else signIn();
+const found = (await kept.load().catch(() => null)) ?? null;
+isKept = found !== null;
+if (location.hash.startsWith(INVITED)) openInvitation();
+else if (found) {
+  me = found;
+  start();
+} else signIn();
 
 (async () => {
   for (;;) {

@@ -110,6 +110,7 @@ try {
     const port = await start();
     const page = await (await browser.newContext({ locale: "en-US" })).newPage();
     await page.goto(`http://localhost:${port}/`);
+    await page.click("text=Sign in with the admin token");
     await page.fill("input[type=password]", token);
     await page.click("button[type=submit]");
     await page.waitForSelector("h1:has-text('home')");
