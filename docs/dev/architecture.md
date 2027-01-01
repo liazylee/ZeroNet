@@ -32,7 +32,7 @@ Dependencies point downwards only. None of the pure ones opens a socket.
 | `control-domain` | Join line, space key, signed requests, signed snapshots. Shared by server and agent | `request.rs`, `snapshot.rs`, `space.rs` |
 | `storage` | One SQLite file for each network. Every change through `Store::change` | `db/migrations/*.sql` first, then `devices.rs`, `lib.rs` |
 
-Agent: `agent.rs` (the loop), `control.rs` + `control/managed.rs` (one membership: `stay` is the life of the card, `follow` the new versions), `service.rs` (`Desk` holds what should be, `Work` makes it so), `service/spaces.rs` (`spaces.json`), `lans.rs` (routes, gateway, looks every 5 s), `card.rs`, `windows/` (service, install, firewall, pipe rights).
+Agent: `agent.rs` (the loop), `control.rs` + `control/managed.rs` (one membership: `stay` is the life of the card, `follow` the new versions), `service.rs` (`Desk` holds what should be, `Work` makes it so), `service/spaces.rs` (`spaces.json`), `lans.rs` (routes, gateway, looks every 5 s), `card.rs`, `windows/` (service, install, firewall, rights of folder and service; those of the pipe are in `telemetry/src/local/windows.rs`).
 Control: `server.rs` (`Server` has many `Network`s), `device.rs` (`find`: which network a request was signed for), `guard.rs` (freshness), `admin.rs`, `seal.rs` (signatures of the page, covered key), `folder.rs` (`control.toml`, lock), `stun.rs` (lookup by name), `relay_pairs.rs`.
 
 ## How things flow
@@ -72,7 +72,7 @@ Managed devices
 - Lease is counted from *before* the question, with a clock that runs during sleep (`CLOCK_BOOTTIME`, macOS `CLOCK_MONOTONIC`, Windows `GetTickCount64`). It is looked at before every packet. The new lease counts only when the new rules are in force.
 - An **outage is no refusal**. Only 403 with `not_registered`, `pending`, `rejected`, `removed`, or 409 `other_tunnel_key`, is one.
 - No version is followed by an older one in the same generation, also after leaving and coming back, for as long as the program runs.
-- After a refusal or the end of the lease the card stays and swallows packets. It goes only with pause, leave and the end of the program, because then packets leave unencrypted.
+- After a refusal or the end of the lease the card stays and swallows packets. It goes only with pause, leave, another address and the end of the program, because without it packets leave unencrypted. After a start there is none until the server has let the device in.
 - The server never chooses key files, listening addresses or forwarding. Private IPv4 and TLS only.
 
 Server
@@ -118,7 +118,7 @@ This computer
 | Routes and clashes looked at; config file | 5 s; 0.5 s, same twice | `lans.rs`, `config_file.rs` |
 | Route metric of gateway networks | 5000 | `lans.rs` |
 | Broadest prefix that may be published | /8, private only | `ipam/prefix.rs`, schema |
-| Agent's log on Windows | 1 MB, one old file | `log_file.rs` |
+| Agent's log on Windows and macOS | 1 MB, and one `agent.old.log` | `log_file.rs` |
 | nginx per visitor on `/v1/admin/` and the page | burst 200, then 10/s | `deploy/single-vps` |
 
 ## Files of the programs

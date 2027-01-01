@@ -47,7 +47,7 @@ You need a recent stable [Rust toolchain](https://rustup.rs/) and a C compiler (
 ```sh
 git clone https://github.com/liazylee/ZeroNet.git
 cd ZeroNet
-cargo test --workspace
+cargo test --workspace --no-fail-fast               # two tests are known to fail on Windows
 cargo run -p meshnet-engine --example decisions     # who stops which packet, and why
 cargo run -p meshnet-policy --example site_access   # a laptop reaches one machine at a factory
 ```

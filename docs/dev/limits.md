@@ -6,7 +6,7 @@ State of 1.0, 2027-01-01. Delete a line when it is no longer true. The short lis
 
 - Devices behind **different real home routers**. All three trial devices were in one home network, Linux as WSL2 on the Windows computer. NAT was only simulated.
 - **Installers 0.2.0 on Windows 10 and 11** and on the owner's Mac, opened by double click: warnings, pages, window at the end. Only Windows Server 2022/2025, macOS 15/26 and Ubuntu 24.04, by script.
-- **Restart** of a real Windows or Linux computer (the Mac did reconnect, with 0.1.0). Sleep and wake, change of Wi-Fi.
+- **Restart** of a real computer with 0.2.0 (the Mac did reconnect, with 0.1.0. With FileVault nothing starts before somebody unlocks the disk). Sleep and wake, change of Wi-Fi.
 - 72 hours without stopping; the longest heavy run took about 4 minutes. More than three devices; hundreds only for the waiting of devices at the server (300).
 - The admin's page behind the real Cloudflare, in other browsers than Chrome, on a phone.
 - A gateway at a real site, on Wi-Fi, and its route on Windows. `meshnet-agent run` with a real card on Windows and macOS.
@@ -21,12 +21,12 @@ State of 1.0, 2027-01-01. Delete a line when it is no longer true. The short lis
 - A refusal is not signed: whoever controls the proxy can switch managed devices off. They gain no access.
 - `control.db` holds the server's key in clear. The log is protected against our mistakes, not against whoever can write the file.
 - Strangers can take all 900 places for up to 15 s at a time, again and again; one member a quarter of them. The relay's 1,000 places for 5 s. There is no limit per address.
-- An old backup is not noticed by the server, because our agent does not name the version it has. The agents notice and refuse it until `restored` was run.
+- An old backup is not noticed by the server, because our agent does not name the version it has. Agents that have run since notice and refuse it until `restored` was run; one that has restarted knows nothing newer and believes it.
 
 **Devices**
 - Keys and `spaces.json` lie in clear on the disk, readable by administrators only. `meshnet-agent connect` on Windows leaves them with the folder's rights.
 - The agent runs as root or LocalSystem all the time.
-- When the card goes (pause, leave, end of the program), packets for the virtual network leave unencrypted by the ordinary way.
+- Without a card, packets for the virtual network leave unencrypted by the ordinary way: during a pause, after leaving, when the program has ended, and **after a start until the server has let the device in**, or while another network here is in the way. So also if a computer restarts while the server is down.
 - If another program changes the address or route of the card, `run` repairs it within about 5 s, **the service does not**. `status` and `diagnose` do not show it. A wall for it: `ip route add unreachable <network> metric 4278198272`.
 - An ordinary device believes a neighbour in its own LAN that writes a virtual source address on a packet (one packet, no conversation). Gateways drop that. Cure: `rp_filter=1`.
 - On Windows and macOS any program of the person logged in can move the computer into another space.
@@ -36,7 +36,7 @@ State of 1.0, 2027-01-01. Delete a line when it is no longer true. The short lis
 
 **What others see**
 - Direct probes carry the sender's path id in clear. The relay sees who talks to whom, and the address lists. Cloudflare in front sees names, addresses, public keys and rules.
-- Members of a space know the relay's address.
+- Members of a space know the relay's address, and its DNS name shows it to everybody, also if the site is behind a proxy.
 
 **Gateway**
 - A rule for a whole published network includes the gateway's own address in it. Name single machines.
@@ -54,7 +54,7 @@ State of 1.0, 2027-01-01. Delete a line when it is no longer true. The short lis
 - Probing costs about 40 MB a day for each direct peer. Too much for phones.
 
 **Managed devices**
-- **Networks behind gateways are left out.** They work only with config files, and only Linux can be a gateway. What is missing stands in the [contract](../../contracts/device-sync/README.md#networks-behind-a-gateway).
+- **Networks behind gateways are left out.** They work only with config files and `meshnet-agent run`, which is no service: it does not survive a restart, and an installed service then takes the card. Only Linux can be a gateway. What is missing stands in the [contract](../../contracts/device-sync/README.md#networks-behind-a-gateway).
 - One space at a time. Nothing is stored: a start needs the server.
 - The server does not know whether devices reach each other, or whether they use their snapshot. "Online" means "asks the server".
 - Leaving does not tell the server.

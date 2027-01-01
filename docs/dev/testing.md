@@ -4,7 +4,7 @@
 
 ```sh
 cargo fmt --check && cargo clippy --workspace --all-targets
-cargo test --workspace                          # Linux, Windows, parts on macOS
+cargo test --workspace --no-fail-fast           # Linux, Windows, parts on macOS
 cargo test --release --workspace -- --ignored   # the slow ones, about four minutes
 ```
 
@@ -23,7 +23,7 @@ Run `cargo test -p meshnet-agent -p meshnet-telemetry` once as root on Linux: so
 
 ## Known failures
 
-**On Windows two tests always fail.** Both pass on Linux. Both expect the system to hold back a writer whom nobody reads, and Windows buffers more.
+**On Windows two tests always fail.** Without `--no-fail-fast`, cargo stops at the first one and never runs the packages after it. Both pass on Linux. Both expect the system to hold back a writer whom nobody reads, and Windows buffers more.
 - `whoever_never_reads_the_answer_loses_the_place` in `apps/control`
 - `it_serves_everybody_while_nobody_reads_its_output` in `apps/relay`
 
@@ -79,6 +79,6 @@ Long record: `git show docs-archive-2027-01-01:records/acceptance/managed-trio.m
 | Lab | relay 1.0 Gbit/s, direct 0.84, gateway 0.7–0.8 (one fast computer with itself) | a 40 MB download survives a cut of 8 s with a pause of 1.6 s; 27 GB in 260 s |
 | Lab | a third device joins during a download of 4.3 GB | longest silence 9 ms |
 | Lab | 18,683 packets captured in the middle | the known text 0 times |
-| Full test run, `db4fd1c` | `cargo test --workspace` | Linux 545 passed; Windows 538 passed, the 2 above failed |
+| Full test run, `db4fd1c` | `cargo test --workspace --no-fail-fast` | Linux 545 passed; Windows 538 passed, the 2 above failed |
 
 Each larger feature was also tried by a tester who had not built it. Serious findings that changed the design are in [decisions.md](decisions.md).

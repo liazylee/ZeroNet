@@ -29,7 +29,7 @@ Self-hosted mesh VPN in Rust: agent, CLI, desktop app, control server, relay. A 
 
 ```sh
 cargo fmt --check && cargo clippy --workspace --all-targets
-cargo test --workspace      # on Windows two tests always fail, see docs/dev/testing.md
+cargo test --workspace --no-fail-fast   # on Windows two tests always fail, see docs/dev/testing.md
 ```
 
 A push to `main` that touches code or packaging starts the installer trials on GitHub.
