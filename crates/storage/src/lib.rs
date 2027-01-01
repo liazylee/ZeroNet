@@ -10,6 +10,7 @@
 //! The time is always an argument, so that tests can let a day pass.
 
 mod access;
+mod accounts;
 mod audit;
 mod devices;
 mod published;
@@ -38,6 +39,9 @@ use rusqlite::{
 use thiserror::Error;
 
 pub use access::{Access, Admission, InvalidAdmission, InvalidMembersMay, MembersMay};
+pub use accounts::{
+    Account, AccountId, INVITATION_LASTS, InvalidRole, Invitation, Key, Purpose, Role,
+};
 pub use audit::AuditEntry;
 pub use devices::{Device, MAX_PENDING, MOST_BY_KEY};
 pub use published::Published;
@@ -46,6 +50,8 @@ pub use settings::{LEASES, Settings};
 
 pub struct Store {
     db: Connection,
+    /// Who changes something as an admin at the moment. `None` is whoever holds the token.
+    acting: Option<DeviceName>,
 }
 
 /// What a new network starts with. It gets the default [`Settings`], and a secret for its key.
@@ -55,6 +61,8 @@ pub struct NewNetwork<'a> {
     pub server_key: &'a Identity,
     pub admin_token_hash: [u8; 32],
     pub access: Access,
+    /// The account that makes it, and will own it.
+    pub owner: Option<&'a Account>,
 }
 
 /// The network as a whole.
@@ -180,6 +188,14 @@ pub enum Refusal {
          through the tunnel. Name single machines instead"
     )]
     HidesServer { prefix: Prefix, server: SocketAddr },
+    #[error("there is no account {0}")]
+    UnknownAccount(DeviceName),
+    #[error("there is an account {0} already")]
+    AccountNameTaken(DeviceName),
+    #[error("invitation {0} was used or withdrawn, or it has run out")]
+    UnknownInvitation(u64),
+    #[error("this invitation is for a new password of {0}")]
+    InvitationOfAnother(DeviceName),
     #[error("the lease must be from {} to {} seconds", LEASES.start(), LEASES.end())]
     LeaseOutOfRange,
 }
@@ -193,10 +209,12 @@ struct Change {
     for_devices: bool,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Actor {
-    /// Whoever holds the admin token.
+    /// Whoever may change this network: the holder of the admin token, or the account that is
+    /// [acting](Store::act_for).
     Admin,
+    Account(DeviceName),
     /// Somebody who can run programs on the server itself.
     Console,
     Device(DeviceId),
@@ -244,8 +262,8 @@ impl Store {
             tx.execute(
                 "INSERT INTO network (id, name, prefix, server_secret, admin_token_hash, version,
                                       generation, lease_seconds, older_leases_end, join_secret,
-                                      admission, members_may)
-                 VALUES (1, ?1, ?2, ?3, ?4, 1, ?5, ?6, 0, ?7, ?8, ?9)",
+                                      admission, members_may, owner)
+                 VALUES (1, ?1, ?2, ?3, ?4, 1, ?5, ?6, 0, ?7, ?8, ?9, ?10)",
                 params![
                     new.name.as_str(),
                     new.prefix.to_string(),
@@ -256,10 +274,13 @@ impl Store {
                     JoinSecret::generate().expose(),
                     new.access.admission.name(),
                     new.access.members_may.to_string(),
+                    new.owner.map(|account| account.id.as_str()),
                 ],
             )?;
             let change = Change {
-                actor: Actor::Console,
+                actor: new.owner.map_or(Actor::Console, |account| {
+                    Actor::Account(account.name.clone())
+                }),
                 action: "network created",
                 detail: format!(
                     "{} with {}, {}",
@@ -359,7 +380,13 @@ impl Store {
             return Err(Error::NoNetwork);
         }
         schema::prepare(&db)?;
-        Ok(Self { db })
+        Ok(Self { db, acting: None })
+    }
+
+    /// Whom the log names for what the admin does from now on: this account, or whoever holds the
+    /// token.
+    pub fn act_for(&mut self, account: Option<DeviceName>) {
+        self.acting = account;
     }
 
     /// The key that signs snapshots.
@@ -428,7 +455,7 @@ impl Store {
     ///
     /// The admin token must change too, and so does the space's key. The ones in the backup may
     /// have been replaced since, perhaps because somebody had stolen them, and nothing here would
-    /// tell.
+    /// tell. For the same reason no account can sign in until it has a new password.
     pub fn declare_restored(
         &mut self,
         admin_token_hash: [u8; 32],
@@ -441,6 +468,7 @@ impl Store {
                 params![generation.to_string(), admin_token_hash],
             )?;
             access::set_secret(tx, JoinSecret::generate())?;
+            accounts::lock_all(tx)?;
             let change = Change {
                 actor: Actor::Console,
                 action: "backup restored",
@@ -469,8 +497,11 @@ impl Store {
         if changes.iter().any(|change| change.for_devices) {
             tx.execute("UPDATE network SET version = version + 1", [])?;
         }
-        for change in &changes {
-            audit::write(&tx, change, now)?;
+        for mut change in changes {
+            if let (Actor::Admin, Some(account)) = (&change.actor, &self.acting) {
+                change.actor = Actor::Account(account.clone());
+            }
+            audit::write(&tx, &change, now)?;
         }
         tx.commit()?;
         Ok(result)
@@ -580,6 +611,7 @@ impl std::fmt::Display for Actor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Admin => f.write_str("admin"),
+            Self::Account(name) => write!(f, "account {name}"),
             Self::Console => f.write_str("console"),
             Self::Device(id) => write!(f, "{id}"),
         }

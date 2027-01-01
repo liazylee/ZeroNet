@@ -10,6 +10,7 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     include_str!("../../../db/migrations/0001_control_server.sql"),
     include_str!("../../../db/migrations/0002_networks_behind_gateways.sql"),
     include_str!("../../../db/migrations/0003_spaces_with_a_key.sql"),
+    include_str!("../../../db/migrations/0004_accounts.sql"),
 ];
 
 /// Settings of a connection, not of the file. They cannot be changed inside a transaction.

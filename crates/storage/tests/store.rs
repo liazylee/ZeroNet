@@ -54,6 +54,7 @@ impl Folder {
             server_key: &Identity::from_bytes([7; 32]),
             admin_token_hash: [1; 32],
             access,
+            owner: None,
         };
         Store::create(&self.file(), network, at(0)).unwrap();
         Store::open(&self.file()).unwrap()
@@ -339,6 +340,7 @@ fn a_full_network_leaves_nothing_half_done() {
         server_key: &Identity::generate(),
         admin_token_hash: [1; 32],
         access: Access::default(),
+        owner: None,
     };
     let file = folder.0.join("small.db");
     assert!(matches!(
@@ -526,7 +528,7 @@ fn the_schema_itself_refuses_a_wrong_network() {
         "INSERT OR REPLACE INTO audit (id, at, actor, action, detail, version)
          VALUES (3, 0, 'nobody', 'nothing happened', '', 1)".into(),
         "REPLACE INTO audit SELECT * FROM audit".into(),
-        "INSERT INTO network SELECT 2, name, prefix, server_secret, admin_token_hash, version, generation, lease_seconds, older_leases_end, stun_server, relay, join_secret, admission, members_may FROM network".into(),
+        "INSERT INTO network SELECT 2, name, prefix, server_secret, admin_token_hash, version, generation, lease_seconds, older_leases_end, stun_server, relay, join_secret, admission, members_may, owner FROM network".into(),
         // A space without a secret, one with a short one, and rights that no program knows.
         "UPDATE network SET join_secret = NULL".into(),
         "UPDATE network SET join_secret = x'00'".into(),
@@ -748,6 +750,7 @@ fn files_that_are_not_ours_are_left_alone() {
         server_key: &Identity::generate(),
         admin_token_hash: [2; 32],
         access: Access::default(),
+        owner: None,
     };
     assert!(matches!(
         Store::create(&folder.file(), network, at(0)),
