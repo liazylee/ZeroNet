@@ -106,3 +106,16 @@ Since 1.0 (2027-01-01) `docs/guide` is for the owner, in Chinese, and `docs/dev`
 Agent and command are built with musl, so one package runs on old and small systems. The size was never what stopped them: with glibc the programs did not start on Debian 11, Ubuntu 20.04, Rocky 8, Alpine and OpenWrt. Costs 0.13 MB and a fifth of the speed by relay, which is still a gigabit. Server and relay stay with glibc: they run on one known computer, and a relay with musl was another 15% slower.
 **Rejected:** building against an old glibc (not for Alpine and OpenWrt), a package for each distribution.
 **Again if** the speed of a real device is limited by this; then first try another allocator.
+
+## 0019 Direct paths: what others have proven, and no more
+
+Revises the path logic of 0002. Taken over, each from at least one mature project or standard: a socket for IPv6 beside the one for IPv4, all local addresses, a ping in answer to a ping from a new address, a better direct address instead of the first one, another direct address instead of the relay, probing that depends on payload, and starting anew after a change of network or a sleep. Sources, comparison and what was left out: [connectivity.md](connectivity.md).
+The messages stayed as they were, so old and new devices work together. Only IPv6 has a new one, the ping as large as a full packet, which older devices drop: nobody splits IPv6 packets on the way, and a path that loses only full packets looks perfect to small probes. Older devices have no IPv6 socket, except with `[::]` in a config file; those stay on the relay until both are new.
+Looking for another network once a second instead of listening to the system: three systems, three interfaces, all with `unsafe`, to win half a second.
+**Rejected:** UPnP, guessing and predicting ports, finding out the type of NAT, full ICE, payload on both paths.
+**Again if** the trials in the real world show many pairs of hard and strict routers without IPv6 (then UPnP first), or hundreds of peers make a change of network a burst of probes.
+
+## 0020 The router is asked for a port only on request
+
+`map_port`, off by default, for each computer and not for a space: it changes somebody's router, and the control server must not be able to do that. PCP first, then NAT-PMP: 60 and 12 bytes to one address, no XML. The address counts only if it is public and the same that STUN sees; behind a second NAT it would mislead every peer. Deleted when the setting goes off or the program ends. On Windows the setting also opens the firewall for UDP to this program, since whoever comes through a forwarded port comes from an address nobody has sent to. By default that door stays shut.
+**Rejected:** on by default, as Tailscale, NetBird and ZeroTier do; UPnP for now.
