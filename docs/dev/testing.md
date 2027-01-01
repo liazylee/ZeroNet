@@ -28,7 +28,8 @@ Run `cargo test -p meshnet-agent -p meshnet-telemetry` once as root on Linux: so
 - `whoever_never_reads_the_answer_loses_the_place` in `apps/control`
 - `it_serves_everybody_while_nobody_reads_its_output` in `apps/relay`
 
-**Two have an unexplained failure in their past**, both under heavy load. If you see one, keep the output.
+**Three have an unexplained failure in their past**, all under heavy load. If you see one, keep the output.
+- `a_conversation_survives_exactly_the_reloads_that_permit_it` in `crates/engine`: 6 of 240 on a busy computer, 20 of 240 with the release before.
 - `approvals_at_the_same_time_never_share_an_address` in `crates/storage`: four times within a minute, never in 384 runs since.
 - `an_edited_file_takes_access_away_and_a_broken_one_changes_nothing` in `apps/agent`: 12 of 1,500, never in 4,000 since.
 
@@ -84,6 +85,8 @@ Long record: `git show docs-archive-2027-01-01:records/acceptance/managed-trio.m
 | 2027-01-01, lab, `feature/direct-paths` | seven situations between simulated routers, old and new build | direct after 0.65 instead of 3.5 s; IPv6 between two symmetric routers; 1.6 s without answers after a move. Table in [connectivity.md](connectivity.md#measured-in-the-lab) |
 | 2027-01-01, 20 virtual machines with their own kernels (4.18 to 7.0) | one package for each CPU: installed, service runs, joined, pings 4/4 in both directions, the same again after a restart | all pass. x64: Debian 11, 12, 13, Ubuntu 20.04, 22.04, 24.04, 26.04, Rocky 8, 9, 10, Alpine 3.22, 3.24, OpenWrt 24.10, 25.12. ARM64, emulated: Debian 13, Ubuntu 24.04, Rocky 9, Alpine 3.24, OpenWrt 24.10, 25.12 |
 | 2027-01-01, WSL2 with Ubuntu 24.04 | upgraded to that package | same address, pings 4/4 with Windows in both directions |
+| 2027-01-01, lab | `map_port` with a real miniupnpd 2.3.4, a symmetric router on the other side | off: relay. PCP: direct after 0.5 s. Only NAT-PMP: 4.5 s. Router silent: relay, and it says so. Nothing left in the router after the end |
+| 2027-01-01, simulation | 6,000 random worlds of two devices, by a tester who had not built it | found three serious mistakes; after the repair the longest wait for payload is 3.9 s (before it 30 s). A part of it is now `crates/connectivity/tests/worlds.rs` |
 | Lab | a third device joins during a download of 4.3 GB | longest silence 9 ms |
 | Lab | 18,683 packets captured in the middle | the known text 0 times |
 | Full test run, `db4fd1c` | `cargo test --workspace --no-fail-fast` | Linux 545 passed; Windows 538 passed, the 2 above failed |

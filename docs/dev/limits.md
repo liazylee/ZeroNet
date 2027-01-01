@@ -47,10 +47,11 @@ State of 1.0, 2027-01-01. Delete a line when it is no longer true. The short lis
 
 **Network**
 - IPv4 only inside the virtual network; IPv6 only carries it. No names, only addresses. ICMP errors such as "packet too big" are dropped; the card has MTU 1280 everywhere.
-- If an IPv6 path becomes too narrow for full packets (1360 bytes) while it is in use, they can be lost while the path counts as good. Without a relay that is not checked at all.
-- Hard NAT with a strict one on the other side stays on the relay without IPv6 or a forwarded port. UPnP is not supported, so many home routers cannot be asked.
+- If an IPv6 path becomes too narrow for full packets (1360 bytes) while it is in use, that shows only after up to 32 s.
+- Hard NAT with a strict one on the other side stays on the relay without IPv6 or a forwarded port. UPnP is not supported, so many home routers cannot be asked. The app has no switch for port mapping, only `meshnet port-mapping`.
+- Port mapping with a fixed `listen` port in a config file: after a crash, a PCP router may refuse for up to 2 h, until the old mapping ends. The service takes another port each time. On Windows with two default routes, the wrong router may be asked. On Linux and macOS a firewall on the computer itself must let the UDP port in; nobody opens it.
 - A router that forgets a mapping within 15 s breaks the path whenever nobody talks; the first packets after that are lost for up to 1.6 s.
-- A device whose address leads to the internet stays the same (another Wi-Fi with the same addresses) is not seen as moved. Then a dead relay connection takes up to 30 s.
+- Another network in which this computer has the same address as before is not noticed as one. Then a dead relay connection takes up to 30 s.
 - If the clocks of *both* devices were set back, somebody with recordings can keep them apart.
 - A relay connection that dies without a change of network is noticed after up to 30 s; after an outage it can take about 20 s until it is tried again.
 - While somebody talks, probing a direct path costs what it did before: twice a second. Quiet, about 3 MB a day for each peer.

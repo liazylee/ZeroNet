@@ -25,7 +25,7 @@ What is known about how often: few home routers are hard (under 2%), but 11% of 
 |---|---|---|---|
 | Hole punching, both at once | Yes: lists through the relay, then probes from both | The same. A ping from a new address is answered with our own ping at once. A lost list costs 0.25 s, not 1 s | ICE triggered checks, [RFC 8445](https://www.rfc-editor.org/rfc/rfc8445.txt) 7.3.1.4; [Tailscale](https://github.com/tailscale/tailscale/blob/v1.106.8/wgengine/magicsock/endpoint.go) `CallMeMaybe` |
 | Addresses learned from pings | Yes | Unchanged | Peer-reflexive candidates, 7.3.1.3. It is what makes hard with easy work |
-| IPv6 | Only if a config file said so, and then no IPv4 on Windows | A second socket, the address offered that the system sends from. Full-size pings must be answered before use | [RFC 8421](https://www.rfc-editor.org/rfc/rfc8421.txt). Takes the problem of ports away |
+| IPv6 | Only if a config file said so, and then no IPv4 on Windows | A second socket, the address offered that the system sends from. Full-size pings must be answered before use, and every 30 s while somebody talks | [RFC 8421](https://www.rfc-editor.org/rfc/rfc8421.txt). Takes the problem of ports away |
 | Local addresses | One, of the card towards the server | All IPv4 addresses of all cards, 8 in a list | Tailscale offers all too. Helps with cable and Wi-Fi, or another VPN that takes the default route |
 | Discovery in the LAN | Through the relay's list | Unchanged | Multicast would help only without a relay, and tells strangers in every café |
 | Which address wins | The first that answers | The better one: private before IPv6 before public if about as fast, and a much faster one after a minute. Two limits keep equal ones from taking turns | Tailscale `betterAddr` |
@@ -34,7 +34,7 @@ What is known about how often: few home routers are hard (under 2%), but 11% of 
 | Retries on the relay | For ever, every 5 s | For ever: 5 s while somebody talks, 15 s otherwise | Tailscale ties them to traffic too. NetBird goes down to once an hour |
 | When a direct path dies | To the relay | To another direct address that still answers, else to the relay | |
 | Probes while nobody talks | 0.5 s direct, 5 s relay, list every 10 s | 15 s direct, 30 s relay, list every 60 s. No answer: 0.5 s at once | Tailscale stops after 45 s. We do not, because "is it there?" is shown. 15 s is the ICE keepalive and half of the worst mapping |
-| Another network, sleep | Addresses looked at every 5 s. Relay noticed after 30 s, each path by itself | Looked at every second, sleep noticed by two clocks. Then all at once: new relay connection, STUN, all paths, and a break now is no black mark | Tailscale's `Rebind`; [MOBIKE](https://www.rfc-editor.org/rfc/rfc4555.txt): a hint only starts a check |
+| Another network, sleep | Addresses looked at every 5 s. Relay noticed after 30 s, each path by itself | Looked at every second, sleep noticed by two clocks. Then all at once: new relay connection, STUN, all paths, and a break now is no black mark. The relay is also tried at once when STUN answers again | Tailscale's `Rebind`; [MOBIKE](https://www.rfc-editor.org/rfc/rfc4555.txt): a hint only starts a check |
 | Port mapping by the router | No | PCP and NAT-PMP, **off** until somebody switches it on | [RFC 6887](https://www.rfc-editor.org/rfc/rfc6887.txt), [RFC 6886](https://www.rfc-editor.org/rfc/rfc6886.txt). The only cheap answer to hard with strict |
 | Hairpinning | The public address is on the list, so it is tried | Unchanged, and rarely needed with all local addresses | 24% of routers could in [2005](https://bford.info/pub/net/p2pnat/) |
 | Signals apart from traffic | One relay connection for both | Unchanged | Signals are a few hundred bytes a minute. A second connection would cost more |
@@ -54,7 +54,7 @@ What is known about how often: few home routers are hard (under 2%), but 11% of 
 
 ## Measured in the lab
 
-Simulated routers on one computer (`tests/network-lab/run.sh connectivity`), the same situations with both builds. 20 ms between packets, one run each, so read the seconds as rough.
+Simulated routers on one computer (the first seven: `tests/network-lab/run.sh connectivity`), the same situations with both builds where there are two numbers. 20 ms between packets, one run each, so read the seconds as rough.
 
 | Situation | Before | Now |
 |---|---|---|
@@ -63,7 +63,10 @@ Simulated routers on one computer (`tests/network-lab/run.sh connectivity`), the
 | Both hard, with IPv6 | relay | direct |
 | One hard, the other with a forwarded port | relay (the old build cannot offer the port) | direct |
 | One hard, the other strict | relay | relay |
-| Direct UDP cut for 8 s: longest gap | 1.5 s | 1.7 s |
+| Direct UDP cut for 8 s: longest gap | 1.5 s | 1.6–2.0 s |
+| Two direct paths cut, one 3 s after the other: longest gap | | 2.0 s |
+| IPv4 comes back after 25 s, IPv6 was there all the time: relay after | 10.5 s in a first version | 0.1 s |
+| One hard, the other strict, `map_port` on with a real miniupnpd | | direct after 0.5 s by PCP, 4.5 s by NAT-PMP |
 | A device moves to another network: nothing arrives for | more than 19 s, until the end of the trial | 1.6 s |
 | Old and new device together | | as the old one, no worse. IPv6 needs both new |
 

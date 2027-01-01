@@ -23,7 +23,7 @@ Dependencies point downwards only. None of the pure ones opens a socket.
 |---|---|---|
 | `tunnel` | WireGuard (boringtun) for many peers. Bytes in, bytes out | `tunnel.rs`: `encrypt`, `decrypt` |
 | `tls` | TLS 1.3 by pinned certificate. Feature `server` makes certificates; agents are built without it | `client.rs`: `Pinned` |
-| `connectivity` | STUN, signed probes, address lists, path choice, relay client. Uses `tls` | `path.rs` (pure), then `endpoint.rs` (the socket) |
+| `connectivity` | STUN, signed probes, address lists, path choice, another network or sleep, relay client. Uses `tls` | `path.rs` and `surroundings.rs` (pure), then `endpoint.rs` (the sockets) |
 | `ipam` | `Prefix`, address `Pool`, `conflicts` | `conflict.rs`: `clash` |
 | `policy` | Default-deny firewall with flows. Uses `ipam` | `firewall.rs`: `check`, `permits` |
 | `engine` | The only joint of identity, rules, tunnel. Uses `tunnel`, `policy`, `connectivity` | `engine.rs`: `from_tun`, `from_network`, `apply` |
@@ -32,7 +32,7 @@ Dependencies point downwards only. None of the pure ones opens a socket.
 | `control-domain` | Join line, space key, signed requests, signed snapshots. Shared by server and agent | `request.rs`, `snapshot.rs`, `space.rs` |
 | `storage` | One SQLite file for each network. Every change through `Store::change` | `db/migrations/*.sql` first, then `devices.rs`, `lib.rs` |
 
-Agent: `agent.rs` (the loop), `control.rs` + `control/managed.rs` (one membership: `stay` is the life of the card, `follow` the new versions), `service.rs` (`Desk` holds what should be, `Work` makes it so), `service/spaces.rs` (`spaces.json`), `lans.rs` (routes, gateway, looks every 5 s), `card.rs`, `windows/` (service, install, firewall, rights of folder and service; those of the pipe are in `telemetry/src/local/windows.rs`).
+Agent: `agent.rs` (the loop), `control.rs` + `control/managed.rs` (one membership: `stay` is the life of the card, `follow` the new versions), `service.rs` (`Desk` holds what should be, `Work` makes it so), `service/spaces.rs` (`spaces.json`), `lans.rs` (routes, gateway, looks every 5 s), `port_mapping.rs` (asks the router for a port, a task of its own; messages in `port_mapping/messages.rs`), `card.rs`, `windows/` (service, install, firewall, rights of folder and service; those of the pipe are in `telemetry/src/local/windows.rs`).
 Control: `server.rs` (`Server` has many `Network`s), `device.rs` (`find`: which network a request was signed for), `guard.rs` (freshness), `admin.rs`, `seal.rs` (signatures of the page, covered key), `folder.rs` (`control.toml`, lock), `stun.rs` (lookup by name), `relay_pairs.rs`.
 
 ## How things flow
@@ -69,7 +69,8 @@ Identity and packets
 Paths
 - A list or a ping only suggests an address. Only an answer to our own fresh random ping moves the path.
 - Addresses of the virtual network, of published networks and loopback are excluded *before* the route exists, or the tunnel runs inside itself.
-- An IPv6 address is used only after pings as large as a full packet were answered, and only an address that has answered gets such pings.
+- An IPv6 address is used only after pings as large as a full packet were answered, whatever else works or does not. Only an address that has answered gets such pings.
+- Whoever moves the path calls `move_to`: how often everything is asked depends on which path is in use.
 - The router is asked for a port only if somebody at this computer has said so. The control server cannot.
 
 Managed devices
@@ -106,11 +107,13 @@ This computer
 | Flow timeout; most flows | 10 min; 100,000 | `engine.rs` |
 | Probes of the path in use: with payload, without for 10 s, unanswered | 0.5 s; 15 s; 0.5 s | `path.rs` `PathConfig` |
 | Probes of others while on the relay: first 10 s, then with payload, without | 0.5 s; 5 s; 15 s | `path.rs` |
-| Probes of others and of the relay while on a direct path | 30 s | `spare_interval` |
+| Probes of others and of the relay while on a direct path; rest after a lost full ping; full ping on IPv6 in use | 30 s | `spare_interval` |
+| Relay without an answer | asked every 1 s, for 11 s, then as when quiet | `path.rs` |
 | Up after; down after | 5 good ones 0.1 s apart (then 10, 20, 40, 0.5 s apart); 1.5 s from the first unanswered | `path.rs` |
 | Direct path lasts this long, penalty is forgotten | 60 s | `stable_after` |
 | Address list: repeated; size; new addresses | 10 s, growing to 60 s when quiet or direct; 8; 16 at once, then one per 5 s | `path.rs`, `addresses.rs` |
-| Looks for another network; at all cards | 1 s; 30 s | `endpoint.rs` |
+| Looks for another network; at all cards | 1 s; 30 s | `surroundings.rs`, `endpoint.rs` |
+| Port mapping: lifetime asked for; asked again; each protocol given up after | 2 h; at half of it and every 10 min; 4 tries, 3.75 s | `port_mapping.rs` |
 | Peer counts as gone | 20 s without an answer | `SILENT_AFTER` |
 | STUN: asked; address forgotten | 20 s; 60 s without an answer, at once in another network | `endpoint.rs` |
 | Relay: retry; ping; dead after; login within | 0.5–10 s plus a random part; 10 s; 30 s, or 3 s when in doubt; 5 s | `relay_client.rs`, `relay_protocol.rs` |
@@ -133,7 +136,7 @@ This computer
 
 **`control.toml`** in the server's folder (`/var/lib/meshnet/control`), read at the start, unknown fields are errors: `listen`, `admin_listen` (this computer only), `admin_socket`, `join = { address, tls }`, `relay_pairs`, `lease_minutes`, `stun_server`, `relay = { address, name, tls }`. Beside it `control.db` (first network, admin token hash, server key), `networks/<name>.db`, `tls.key`, `tls.crt`. Put new top-level lines *first*: after a `[relay]` table they would belong to it.
 
-**`spaces.json`** in the service's folder: the key of each space and which one is in use. `node/tunnel.key` and `node/path.key` beside it are the device.
+**`spaces.json`** in the service's folder: the key of each space, which one is in use, and `map_port`. `node/tunnel.key` and `node/path.key` beside it are the device.
 
 **Agent config file** (`meshnet-agent run`, for networks behind gateways): documented by [`crates/engine/examples/laptop.toml`](../../crates/engine/examples/laptop.toml), which a test reads. `tls` is `["sha256:..."]`, `"public-ca"` or `"none"`. `[device] publishes = [...]` makes a gateway; visitors repeat it under that peer. Rules, peers and `publishes` may change while it runs; `[device]` identity and `[connection]` need a restart.
 
