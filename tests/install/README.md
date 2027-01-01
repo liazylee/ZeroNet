@@ -2,7 +2,7 @@
 
 Three scripts that install, upgrade and remove MeshNet with all rights, and look from outside at what a person would rely on. **They destroy the MeshNet of the computer, with its keys**, make a user, and on Windows switch the firewall on. So they refuse to run unless `MESHNET_DISPOSABLE_COMPUTER` is `yes`. Set it only where nobody needs the computer afterwards.
 
-[GitHub runs them](../../.github/workflows/installers.yml) on computers that it throws away, after each change of the programs or installers. The page of such a run has their words (`logs-...`) and the installers that were tried.
+[GitHub runs them](../../.github/workflows/installers.yml) on computers that it throws away, when somebody starts it by hand (Actions > installers > Run workflow). Do so before installers are given to people. The page of such a run has their words (`logs-...`) and the installers that were tried.
 
 | File | What it is |
 |---|---|

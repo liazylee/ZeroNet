@@ -16,7 +16,7 @@ cargo test --release --workspace -- --ignored   # the slow ones, about four minu
 | The admin's page in Chrome, the app with the real service | [`tests/e2e`](../../tests/e2e/README.md) | Node.js, Chrome; the app only on Windows |
 | The app's window with a played service | `cargo test -p meshnet-desktop --test window` (twelve lines `ok`) | Windows or macOS. `MESHNET_PICTURES=<folder>` saves pictures on Windows |
 | Installers without rights | `packaging/{linux/test.sh,macos/test.sh,windows/test.ps1}` | that system |
-| Installers for real | [`tests/install`](../../tests/install/README.md), on GitHub after each push to `main` that touches code or packaging | throw-away computers |
+| Installers for real | [`tests/install`](../../tests/install/README.md), on GitHub, only when started by hand (Actions > installers > Run workflow) | throw-away computers |
 | A network on one computer, by hand | [recipe](../guide/4-工作原理.md#自己动手试) | nothing special |
 
 Run `cargo test -p meshnet-agent -p meshnet-telemetry` once as root on Linux: some tests become an ordinary user or make a real card in a network of their own, and only say so otherwise. Several tests read `contracts/local-ipc/README.md`: its first two `json` examples must stay valid.

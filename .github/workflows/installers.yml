@@ -1,18 +1,10 @@
 # Makes the installers, and tries them on computers that are thrown away afterwards: these give
 # administrator rights, and nobody else needs them. tests/install/README.md says what is tried.
+# Only by hand: on GitHub, Actions > installers > Run workflow.
 name: installers
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main, feature/installed]
-    paths:
-      - .github/workflows/installers.yml
-      - Cargo.*
-      - apps/**
-      - crates/**
-      - packaging/**
-      - tests/install/**
 
 permissions:
   contents: read

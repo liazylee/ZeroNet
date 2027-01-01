@@ -26,7 +26,7 @@ packaging/macos/build.sh target/release
 packaging/macos/test.sh
 ```
 
-Neither test needs special rights or touches an installed MeshNet. They play the parts that would: `meshnet-agent` on Windows, `launchd` on macOS. With all rights, [another trial](../tests/install/README.md) does it for real on computers that are thrown away. [GitHub](../.github/workflows/installers.yml) runs all of them, and those for Linux, after each change, and keeps the installers of each run. The programs for Linux need the glibc of the computer on which they are built, or a newer one: those from GitHub need 2.39, as in Ubuntu 24.04 and Debian 13.
+Neither test needs special rights or touches an installed MeshNet. They play the parts that would: `meshnet-agent` on Windows, `launchd` on macOS. With all rights, [another trial](../tests/install/README.md) does it for real on computers that are thrown away. [GitHub](../.github/workflows/installers.yml) runs all of them, and those for Linux, when somebody starts it by hand, and keeps the installers of each run. The programs for Linux need the glibc of the computer on which they are built, or a newer one: those from GitHub need 2.39, as in Ubuntu 24.04 and Debian 13.
 
 **Size:** `[profile.release]` in [`Cargo.toml`](../Cargo.toml) builds for size. The Linux archive went from 4.4 to 2.6 MB and the agent from 10.4 to 4.5 MB. In five rounds of `apps/agent/lab/demo.sh speed` it was not slower: about 1.4 Gbit/s by relay with both, 950 instead of 900 Mbit/s direct. Not taken: `panic = "abort"` (0.25 MB less, but one failed task would end the service) and `.xz` (1.9 MB, but small systems may not have it). Crash reports have no function names any more, only the place of the panic.
 
