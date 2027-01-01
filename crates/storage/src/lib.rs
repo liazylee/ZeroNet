@@ -192,6 +192,8 @@ pub enum Refusal {
     UnknownAccount(DeviceName),
     #[error("there is an account {0} already")]
     AccountNameTaken(DeviceName),
+    #[error("the password of this account was replaced meanwhile")]
+    OldPassword,
     #[error("invitation {0} was used or withdrawn, or it has run out")]
     UnknownInvitation(u64),
     #[error("this invitation is for a new password of {0}")]
@@ -436,10 +438,11 @@ impl Store {
         })
     }
 
-    /// The old token stops working when this returns.
+    /// The old token stops working when this returns, and so do all open invitations. Accounts stay.
     pub fn replace_admin_token(&mut self, hash: [u8; 32], now: SystemTime) -> Result<(), Error> {
         self.change(now, |tx| {
             tx.execute("UPDATE network SET admin_token_hash = ?1", [hash])?;
+            accounts::withdraw_all(tx)?;
             let change = Change {
                 actor: Actor::Console,
                 action: "admin token replaced",

@@ -166,6 +166,13 @@ impl Store {
         Ok(accounts.collect::<Result<_, _>>()?)
     }
 
+    /// `None` if this account is gone.
+    pub fn account_name(&self, id: &AccountId) -> Result<Option<DeviceName>, Error> {
+        let query = "SELECT name FROM account WHERE id = ?1";
+        let name = self.db.query_row(query, [id.as_str()], |row| text(row, 0));
+        Ok(name.optional()?)
+    }
+
     /// Whoever signs with this key is this account. `None` if there is no such account, or if it
     /// is locked.
     pub fn account_key(&self, name: &DeviceName) -> Result<Option<(Account, Key)>, Error> {
@@ -198,10 +205,13 @@ impl Store {
         Ok(open_invitation(&self.db, id, now)?)
     }
 
+    /// `by` is the account that invites, or `None` for the holder of the admin token. If it has been
+    /// removed since it asked, nothing is made.
     pub fn invite(
         &mut self,
         purpose: Purpose,
         key: Key,
+        by: Option<&AccountId>,
         now: SystemTime,
     ) -> Result<Invitation, Error> {
         self.change(now, |tx| {
@@ -219,9 +229,9 @@ impl Store {
             };
             let expires_at = seconds(now) + INVITATION_LASTS;
             let id = tx.query_row(
-                "INSERT INTO invitation (key, role, account, expires_at) VALUES (?1, ?2, ?3, ?4)
-                 RETURNING id",
-                params![key, role, account, expires_at],
+                "INSERT INTO invitation (key, role, account, made_by, expires_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id",
+                params![key, role, account, by.map(AccountId::as_str), expires_at],
                 |row| row.get(0),
             )?;
             let change = Change {
@@ -299,21 +309,29 @@ impl Store {
         })
     }
 
-    /// For somebody who knows the old password.
+    /// For somebody who has signed with the key `old`. If that is not the account's any more, a link
+    /// for a new password was used meanwhile, perhaps because the old one was stolen. That one stays.
     pub fn replace_account_key(
         &mut self,
-        name: &DeviceName,
-        key: Key,
+        account: &Account,
+        old: Key,
+        new: Key,
         now: SystemTime,
     ) -> Result<(), Error> {
         self.change(now, |tx| {
-            let account = account_called(tx, name)?;
-            let account = account.ok_or_else(|| Refusal::UnknownAccount(name.clone()))?;
-            set_key(tx, &account.id, key)?;
+            let is_right: bool = tx.query_row(
+                "SELECT EXISTS (SELECT 1 FROM account WHERE id = ?1 AND key = ?2)",
+                params![account.id.as_str(), old],
+                |row| row.get(0),
+            )?;
+            if !is_right {
+                return Err(Refusal::OldPassword.into());
+            }
+            set_key(tx, &account.id, new)?;
             let change = Change {
-                actor: Actor::Account(name.clone()),
+                actor: Actor::Account(account.name.clone()),
                 action: "password replaced",
-                detail: name.to_string(),
+                detail: account.name.to_string(),
                 for_devices: false,
             };
             Ok(((), Some(change)))
@@ -342,16 +360,23 @@ impl Store {
     }
 }
 
-/// Links for a new password that are still on their way would undo this one.
+/// Links for a new password that are still on their way would undo this one. And whoever knew the old
+/// one may have invited somebody with it.
 fn set_key(tx: &Connection, account: &AccountId, key: Key) -> rusqlite::Result<()> {
     tx.execute(
         "UPDATE account SET key = ?2 WHERE id = ?1",
         params![account.as_str(), key],
     )?;
     tx.execute(
-        "DELETE FROM invitation WHERE account = ?1",
+        "DELETE FROM invitation WHERE ?1 IN (account, made_by)",
         [account.as_str()],
     )?;
+    Ok(())
+}
+
+/// Whoever had the admin token may have made some, so they go with it.
+pub(crate) fn withdraw_all(tx: &Connection) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM invitation", [])?;
     Ok(())
 }
 
@@ -359,6 +384,5 @@ fn set_key(tx: &Connection, account: &AccountId, key: Key) -> rusqlite::Result<(
 /// invitation used or withdrawn, and nothing here would tell.
 pub(crate) fn lock_all(tx: &Connection) -> rusqlite::Result<()> {
     tx.execute("UPDATE account SET key = NULL", [])?;
-    tx.execute("DELETE FROM invitation", [])?;
-    Ok(())
+    withdraw_all(tx)
 }

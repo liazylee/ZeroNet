@@ -1,32 +1,26 @@
 //! What the admin may do. The contract is `contracts/admin-api/README.md`.
 
-use std::{
-    collections::BTreeMap,
-    net::Ipv4Addr,
-    sync::Arc,
-    time::{Instant, SystemTime},
-};
+use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc, time::SystemTime};
 
 use axum::{
-    Extension, Json, Router,
-    body::to_bytes,
-    extract::{Request, State},
-    http::{StatusCode, header::AUTHORIZATION},
-    middleware::{self, Next},
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    middleware::from_fn_with_state,
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
 };
 use meshnet_control_domain::{
-    Destination, DeviceId, DeviceState, JoinSecret, Nonce, PeerId, Prefix, Proof, request,
-    snapshot::Relay, text,
+    Destination, DeviceId, DeviceState, JoinSecret, Prefix, snapshot::Relay, text,
 };
-use meshnet_storage::{Access, Admission, AuditEntry, Device, MembersMay, Published, Rule};
+use meshnet_storage::{Access, Admission, AuditEntry, Device, MembersMay, Published, Role, Rule};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::{
-    seal,
-    server::{Body, Failure, Id, Network, Params, Shared, Within, read_body},
+    accounts,
+    caller::{self, Caller, Told},
+    server::{Body, Failure, Id, Network, Params, Shared, Within},
 };
 
 /// Makes a leaked token easy to recognise, for people and for programs that look for them.
@@ -56,23 +50,27 @@ impl AdminToken {
 
 /// A fast hash is right here. Slow ones protect passwords that people invent; 256 random
 /// bits cannot be guessed at any speed.
-fn hash(token: &str) -> [u8; 32] {
+pub(crate) fn hash(token: &str) -> [u8; 32] {
     Sha256::digest(token).into()
 }
 
 /// For whoever comes through TLS and sends the token.
 pub(crate) fn for_token(server: &Shared) -> Router<Shared> {
     // Around all routes, so that a new one cannot forget it.
-    routes().route_layer(middleware::from_fn_with_state(server.clone(), only_token))
+    routes().route_layer(from_fn_with_state(server.clone(), caller::only_token))
 }
 
 /// For the web page, which has no TLS. The token itself is not accepted there, so that nobody
 /// gets used to sending it.
 pub(crate) fn for_page(server: &Shared) -> Router<Shared> {
-    routes().route_layer(middleware::from_fn_with_state(server.clone(), only_signed))
+    routes()
+        .merge(accounts::for_accounts())
+        .route_layer(from_fn_with_state(server.clone(), caller::only_signed))
+        .merge(accounts::for_strangers(server))
 }
 
-/// Nobody may use this alone: it asks nobody who they are.
+/// Nobody may use this alone: it asks nobody who they are. Whether somebody may use a network is
+/// asked by [`Within`], so every page about one begins with that.
 fn routes() -> Router<Shared> {
     let of_a_network = Router::new()
         .route("/status", get(status))
@@ -98,107 +96,15 @@ fn routes() -> Router<Shared> {
         .nest("/v1/admin/networks/{network}", of_a_network.clone())
         // Without a name: the first one.
         .nest("/v1/admin", of_a_network)
-}
-
-/// Read each time: a command on the server can replace the token while we run.
-async fn token_hash(server: &Shared) -> Result<[u8; 32], Failure> {
-    let first = server.first();
-    first.store(|store| store.admin_token_hash()).await
-}
-
-fn authorization(request: &Request) -> Option<&str> {
-    request.headers().get(AUTHORIZATION)?.to_str().ok()
-}
-
-fn not_admin(how: &str) -> Failure {
-    Failure::new(StatusCode::UNAUTHORIZED, "not_admin", how)
-}
-
-/// How the admin has asked, and so how a secret can be told. Whoever checks that puts this into
-/// the request. A page that needs it fails without it, and never says a secret by default.
-#[derive(Clone, Copy)]
-enum Asked {
-    /// Through TLS that ends here.
-    WithToken,
-    /// Perhaps through somebody who reads along.
-    Signed { token_hash: [u8; 32], nonce: Nonce },
-}
-
-async fn only_token(
-    State(server): State<Shared>,
-    mut request: Request,
-    next: Next,
-) -> Result<Response, Failure> {
-    let refusal = || not_admin("send the admin token as: authorization: Bearer meshnet-admin-...");
-    // A stranger who does not even try costs us no look into the database.
-    let presented = authorization(&request).and_then(|header| header.strip_prefix("Bearer "));
-    let presented = presented.map(hash).ok_or_else(refusal)?;
-    // An ordinary comparison is good enough. How long it takes says something about a hash,
-    // and from a hash nobody gets back to the token.
-    if presented != token_hash(&server).await? {
-        return Err(refusal());
-    }
-    request.extensions_mut().insert(Asked::WithToken);
-    Ok(next.run(request).await)
-}
-
-fn not_signed() -> Failure {
-    not_admin("this page wants signed requests, and never the token itself. See the contract")
-}
-
-/// Checks the code of the request, and gives the answer one too, also if it is a refusal.
-async fn only_signed(
-    State(server): State<Shared>,
-    request: Request,
-    next: Next,
-) -> Result<Response, Failure> {
-    let header = authorization(&request).unwrap_or_default().to_owned();
-    // As in `only_token`. The answer has no code, because there is no nonce to make it for.
-    let nonce = seal::nonce(&header).ok_or_else(not_signed)?;
-    let hash = token_hash(&server).await?;
-    let answer = open_sealed(&server, &hash, &header, request, next).await;
-    let (mut parts, body) = answer.into_response().into_parts();
-    let body = to_bytes(body, usize::MAX)
-        .await
-        .map_err(|error| Failure::internal(&error))?;
-    let proof = seal::proof(&hash, nonce, parts.status.as_u16(), &body);
-    let proof = proof.parse().expect("hexadecimal digits");
-    parts.headers.insert(seal::PROOF, proof);
-    Ok(Response::from_parts(parts, body.into()))
-}
-
-async fn open_sealed(
-    server: &Shared,
-    hash: &[u8; 32],
-    header: &str,
-    request: Request,
-    next: Next,
-) -> Result<Response, Failure> {
-    let (mut parts, body) = request.into_parts();
-    let body = read_body(Request::from_parts(parts.clone(), body), server).await?;
-    let asked = request::Asked {
-        method: parts.method.as_str(),
-        target: parts.uri.path_and_query().map_or("/", |all| all.as_str()),
-        body: &body,
-    };
-    let (time, nonce) = seal::verify(hash, header, asked).ok_or_else(not_signed)?;
-    let proof = Proof {
-        // There is one admin, who is no device.
-        device: PeerId([0; PeerId::LEN]),
-        time,
-        nonce,
-    };
-    server.admin_guard().admit(&proof, true, Instant::now())?;
-    parts.extensions.insert(Asked::Signed {
-        token_hash: *hash,
-        nonce,
-    });
-    Ok(next.run(Request::from_parts(parts, body.into())).await)
+        .merge(accounts::for_admins())
 }
 
 #[derive(Serialize)]
 struct StatusAnswer {
     network: String,
+    /// The account that has made it. Not if that was the holder of the token, or an account that
+    /// is gone.
+    owner: Option<String>,
     prefix: String,
     /// The line that a device needs before its first contact. Without the secret of the key.
     join: String,
@@ -228,7 +134,7 @@ struct StatusAnswer {
 
 async fn status(
     State(server): State<Shared>,
-    Within(network): Within,
+    network: Within,
 ) -> Result<Json<StatusAnswer>, Failure> {
     describe(&server, &network).await.map(Json)
 }
@@ -237,7 +143,15 @@ async fn describe(server: &Shared, network: &Arc<Network>) -> Result<StatusAnswe
     let (overview, secret) = network
         .store(|store| Ok((store.overview(SystemTime::now())?, store.join_secret()?)))
         .await?;
+    let owner = match network.owner.clone() {
+        Some(owner) => {
+            let first = server.first();
+            first.store(move |store| store.account_name(&owner)).await?
+        }
+        None => None,
+    };
     Ok(StatusAnswer {
+        owner: owner.map(|name| name.to_string()),
         key_id: secret.id(),
         network: overview.name.to_string(),
         prefix: overview.prefix.to_string(),
@@ -269,14 +183,23 @@ async fn describe(server: &Shared, network: &Arc<Network>) -> Result<StatusAnswe
 
 #[derive(Serialize)]
 struct Networks {
+    you: You,
+    /// Those that the caller may use.
     networks: Vec<StatusAnswer>,
     /// Why others are missing, in words for the admin.
     left_out: Vec<String>,
 }
 
-async fn networks(State(server): State<Shared>) -> Result<Json<Networks>, Failure> {
+#[derive(Serialize)]
+struct You {
+    /// `null` is the holder of the admin token.
+    name: Option<String>,
+    role: &'static str,
+}
+
+async fn networks(State(server): State<Shared>, caller: Caller) -> Result<Json<Networks>, Failure> {
     let mut networks = Vec::new();
-    for network in server.networks() {
+    for network in server.networks_of(&caller) {
         match describe(&server, &network).await {
             Ok(status) => networks.push(status),
             // Deleted since we made the list.
@@ -284,8 +207,19 @@ async fn networks(State(server): State<Shared>) -> Result<Json<Networks>, Failur
             Err(failure) => return Err(failure),
         }
     }
-    let left_out = server.left_out.clone();
-    Ok(Json(Networks { networks, left_out }))
+    let left_out = match caller.role() {
+        Role::Admin => server.left_out.clone(),
+        Role::User => Vec::new(),
+    };
+    let you = You {
+        name: caller.name().map(|name| name.to_string()),
+        role: caller.role().name(),
+    };
+    Ok(Json(Networks {
+        you,
+        networks,
+        left_out,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -299,6 +233,7 @@ struct NewNetwork {
 
 async fn add_network(
     State(server): State<Shared>,
+    caller: Caller,
     Body(new): Body<NewNetwork>,
 ) -> Result<Response, Failure> {
     let name = new.name.parse().map_err(Failure::bad_name)?;
@@ -308,7 +243,7 @@ async fn add_network(
         admission: admission.unwrap_or_default(),
         members_may: members_may.unwrap_or_default(),
     };
-    let network = server.add(name, prefix, access).await?;
+    let network = server.add(name, prefix, access, &caller).await?;
     Ok(added(true, describe(&server, &network).await?))
 }
 
@@ -335,7 +270,7 @@ fn read_access(
 
 async fn set_access(
     State(server): State<Shared>,
-    Within(network): Within,
+    network: Within,
     Body(new): Body<NewAccess>,
 ) -> Result<Json<StatusAnswer>, Failure> {
     let (admission, members_may) = read_access(new.admission, new.members_may)?;
@@ -352,9 +287,9 @@ async fn set_access(
 
 async fn delete_network(
     State(server): State<Shared>,
-    Within(network): Within,
+    network: Within,
 ) -> Result<StatusCode, Failure> {
-    server.delete(network.name.as_str()).await?;
+    server.delete(&network).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -366,30 +301,28 @@ enum KeyAnswer {
     Hidden(String),
 }
 
-impl Asked {
-    fn tell(self, key: String) -> Json<KeyAnswer> {
-        Json(match self {
-            Self::WithToken => KeyAnswer::Key(key),
-            Self::Signed { token_hash, nonce } => {
-                KeyAnswer::Hidden(seal::hide(&token_hash, nonce, &key))
-            }
-        })
+impl From<Told> for KeyAnswer {
+    fn from(told: Told) -> Self {
+        match told {
+            Told::Plain(key) => Self::Key(key),
+            Told::Hidden(digits) => Self::Hidden(digits),
+        }
     }
 }
 
 async fn show_key(
     State(server): State<Shared>,
-    Within(network): Within,
-    Extension(asked): Extension<Asked>,
+    network: Within,
+    caller: Caller,
 ) -> Result<Json<KeyAnswer>, Failure> {
     let secret = network.store(|store| store.join_secret()).await?;
-    Ok(asked.tell(server.key(&network, secret)?))
+    Ok(Json(caller.tell(server.key(&network, secret)?).into()))
 }
 
 async fn replace_key(
     State(server): State<Shared>,
-    Within(network): Within,
-    Extension(asked): Extension<Asked>,
+    network: Within,
+    caller: Caller,
 ) -> Result<Json<KeyAnswer>, Failure> {
     let secret = JoinSecret::generate();
     // First, so that nothing is replaced if there is no key.
@@ -397,7 +330,7 @@ async fn replace_key(
     network
         .store(move |store| store.replace_join_secret(secret, SystemTime::now()))
         .await?;
-    Ok(asked.tell(key))
+    Ok(Json(caller.tell(key).into()))
 }
 
 #[derive(Serialize)]
@@ -443,7 +376,7 @@ struct Which {
 }
 
 async fn devices(
-    Within(network): Within,
+    network: Within,
     Params(Which { state }): Params<Which>,
 ) -> Result<Json<Devices>, Failure> {
     let state: Option<DeviceState> = state
@@ -467,7 +400,7 @@ struct Approval {
 }
 
 async fn approve(
-    Within(network): Within,
+    network: Within,
     Id(id): Id,
     Body(Approval { fingerprint }): Body<Approval>,
 ) -> Result<Json<DeviceAnswer>, Failure> {
@@ -478,14 +411,14 @@ async fn approve(
     Ok(Json(DeviceAnswer::new(&network, device)))
 }
 
-async fn reject(Within(network): Within, Id(id): Id) -> Result<Json<DeviceAnswer>, Failure> {
+async fn reject(network: Within, Id(id): Id) -> Result<Json<DeviceAnswer>, Failure> {
     let device = network
         .store(move |store| store.reject(DeviceId(id), SystemTime::now()))
         .await?;
     Ok(Json(DeviceAnswer::new(&network, device)))
 }
 
-async fn remove(Within(network): Within, Id(id): Id) -> Result<Json<DeviceAnswer>, Failure> {
+async fn remove(network: Within, Id(id): Id) -> Result<Json<DeviceAnswer>, Failure> {
     let device = network
         .store(move |store| store.remove(DeviceId(id), SystemTime::now()))
         .await?;
@@ -499,7 +432,7 @@ struct NewName {
 }
 
 async fn rename(
-    Within(network): Within,
+    network: Within,
     Id(id): Id,
     Body(NewName { name }): Body<NewName>,
 ) -> Result<Json<DeviceAnswer>, Failure> {
@@ -533,7 +466,7 @@ struct AllPublished {
     published: Vec<PublishedAnswer>,
 }
 
-async fn published(Within(network): Within) -> Result<Json<AllPublished>, Failure> {
+async fn published(network: Within) -> Result<Json<AllPublished>, Failure> {
     let published = network.store(|store| store.published()).await?;
     Ok(Json(AllPublished {
         published: published.into_iter().map(PublishedAnswer::from).collect(),
@@ -548,10 +481,7 @@ struct NewPublished {
     prefix: String,
 }
 
-async fn publish(
-    Within(network): Within,
-    Body(new): Body<NewPublished>,
-) -> Result<Response, Failure> {
+async fn publish(network: Within, Body(new): Body<NewPublished>) -> Result<Response, Failure> {
     let prefix = Prefix::of_machines(&new.prefix).map_err(Failure::bad_request)?;
     let (published, is_new) = network
         .store(move |store| store.publish(DeviceId(new.gateway), prefix, SystemTime::now()))
@@ -568,7 +498,7 @@ struct Withdrawn {
     rules: Vec<RuleAnswer>,
 }
 
-async fn withdraw(Within(network): Within, Id(id): Id) -> Result<Json<Withdrawn>, Failure> {
+async fn withdraw(network: Within, Id(id): Id) -> Result<Json<Withdrawn>, Failure> {
     let (published, rules) = network
         .store(move |store| store.withdraw(id, SystemTime::now()))
         .await?;
@@ -613,7 +543,7 @@ struct Rules {
     rules: Vec<RuleAnswer>,
 }
 
-async fn rules(Within(network): Within) -> Result<Json<Rules>, Failure> {
+async fn rules(network: Within) -> Result<Json<Rules>, Failure> {
     let rules = network.store(|store| store.rules()).await?;
     Ok(Json(Rules {
         rules: rules.into_iter().map(RuleAnswer::from).collect(),
@@ -629,7 +559,7 @@ struct NewRule {
     service: String,
 }
 
-async fn add_rule(Within(network): Within, Body(new): Body<NewRule>) -> Result<Response, Failure> {
+async fn add_rule(network: Within, Body(new): Body<NewRule>) -> Result<Response, Failure> {
     let service = new.service.parse().map_err(Failure::bad_request)?;
     let (source, destination) = (DeviceId(new.source), new.destination);
     let (rule, is_new) = network
@@ -638,7 +568,7 @@ async fn add_rule(Within(network): Within, Body(new): Body<NewRule>) -> Result<R
     Ok(added(is_new, RuleAnswer::from(rule)))
 }
 
-async fn remove_rule(Within(network): Within, Id(id): Id) -> Result<StatusCode, Failure> {
+async fn remove_rule(network: Within, Id(id): Id) -> Result<StatusCode, Failure> {
     network
         .store(move |store| store.remove_rule(id, SystemTime::now()))
         .await?;
@@ -667,7 +597,7 @@ struct Page {
 }
 
 async fn audit(
-    Within(network): Within,
+    network: Within,
     Params(Page { before }): Params<Page>,
 ) -> Result<Json<Audit>, Failure> {
     let entries = network

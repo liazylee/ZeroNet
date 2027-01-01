@@ -22,7 +22,7 @@ use meshnet_control_domain::{
 };
 use meshnet_engine::{Config, ConfigError, Connection};
 use meshnet_ipam::Pool;
-use meshnet_storage::{self as storage, Access, LEASES, NewNetwork, Settings, Store};
+use meshnet_storage::{self as storage, Access, Account, LEASES, NewNetwork, Settings, Store};
 use meshnet_tls::{Certificate, CertificateError};
 use serde::Deserialize;
 use toml::{Table, Value};
@@ -222,6 +222,7 @@ impl Folder {
             server_key: &Identity::generate(),
             admin_token_hash: token.hash(),
             access: Access::default(),
+            owner: None,
         };
         Store::create(&database, network, SystemTime::now()).map_err(|error| error.to_string())?;
         Ok(token)
@@ -378,6 +379,7 @@ impl LockedFolder {
         prefix: Prefix,
         settings: &Settings,
         access: Access,
+        owner: Option<&Account>,
     ) -> Result<LockedStore, String> {
         let folder = self.folder.networks_folder();
         create_private(&folder)?;
@@ -388,6 +390,7 @@ impl LockedFolder {
             server_key: &Identity::generate(),
             admin_token_hash: nobody(),
             access,
+            owner,
         };
         let describe = |error| format!("{}: {error}", database.display());
         Store::create(&database, network, SystemTime::now()).map_err(describe)?;

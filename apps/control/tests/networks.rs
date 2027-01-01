@@ -20,7 +20,7 @@ use common::{
 };
 use meshnet_control::{
     folder::{Folder, LockedStore},
-    seal,
+    seal::{self, Signer},
 };
 use meshnet_control_domain::{Nonce, request::Asked};
 use page::{ask_page, page_time};
@@ -109,7 +109,7 @@ async fn made_at_once_or_without_waiting_for_the_answer() {
             target: NETWORKS,
             body: body.as_bytes(),
         };
-        let header = seal::sign(&hash, time, Nonce::random(), asked);
+        let header = seal::sign(&Signer::Token, &hash, time, Nonce::random(), asked);
         let request = format!(
             "POST {NETWORKS} HTTP/1.1\r\nhost: x\r\nauthorization: {}\r\ncontent-length: {}\r\n\r\n{body}",
             header,
@@ -298,21 +298,25 @@ async fn the_page_and_the_server_prove_that_they_know_the_token() {
         assert_eq!((status, word, proof), (401, "not_admin".into(), None));
     }
     // It is for the other way in, and a signature is not.
-    let header = seal::sign(&hash, now(), Nonce::random(), asked);
+    let header = seal::sign(&Signer::Token, &hash, now(), Nonce::random(), asked);
     let there = send(&server.join, "POST", NETWORKS, &header, &body).await;
     assert_eq!(there.unwrap().status, 401);
 
-    // Whoever does not know the token. The refusal has a code, which shows that the key was
-    // wrong and not the server.
+    // Whoever does not know the token. The refusal has no code: with one, somebody could try keys
+    // at home. Passwords make weak ones.
     let nonce = Nonce::random();
-    let wrong = seal::sign(&[0; 32], now(), nonce, asked);
+    let wrong = seal::sign(&Signer::Token, &[0; 32], now(), nonce, asked);
     let (status, _, proof) = post(&wrong, &body).await;
-    assert!(status == 401 && proof.is_some());
+    assert!(status == 401 && proof.is_none());
     // An old request, one with another body, and one that comes twice.
-    let (status, word, _) = post(&seal::sign(&hash, 1, Nonce::random(), asked), &body).await;
+    let (status, word, _) = post(
+        &seal::sign(&Signer::Token, &hash, 1, Nonce::random(), asked),
+        &body,
+    )
+    .await;
     assert_eq!((status, word), (401, "clock".into()));
     let time = page_time(&server.page, &token).await;
-    let header = seal::sign(&hash, time, nonce, asked);
+    let header = seal::sign(&Signer::Token, &hash, time, nonce, asked);
     assert_eq!(post(&header, &new("lab2").to_string()).await.0, 401);
     assert_eq!(server.networks().await.len(), 1, "nothing was made so far");
     let (status, _, proof) = post(&header, &body).await;
@@ -328,7 +332,7 @@ async fn the_page_and_the_server_prove_that_they_know_the_token() {
     let path = folder.0.to_str().unwrap();
     let fresh = program(&["new-admin-token", path]).output().unwrap().stdout;
     let fresh = String::from_utf8(fresh).unwrap();
-    let old = seal::sign(&hash, time, Nonce::random(), asked);
+    let old = seal::sign(&Signer::Token, &hash, time, Nonce::random(), asked);
     assert_eq!(post(&old, &body).await.0, 401);
     let answer = ask_page(&server.page, fresh.trim(), "GET", NETWORKS, "").await;
     assert_eq!(answer.status, 200);
@@ -377,6 +381,7 @@ async fn a_signed_request_does_not_work_after_a_restart() {
     let recorded: Vec<_> = [-59_000, -30_000, 0, 5_000, 9_900]
         .map(|ms| {
             seal::sign(
+                &Signer::Token,
                 &hash,
                 now().saturating_add_signed(ms),
                 Nonce::random(),

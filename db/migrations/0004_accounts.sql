@@ -21,11 +21,15 @@ CREATE TABLE invitation (
     -- For a new account with this role, or for a new password of this account.
     role       TEXT    CHECK (role IN ('admin', 'user')),
     account    TEXT    REFERENCES account(id) ON DELETE CASCADE,
+    -- Nobody is the holder of the admin token. If an account goes, so does what it has handed out:
+    -- otherwise somebody who had stolen it could come back.
+    made_by    TEXT    REFERENCES account(id) ON DELETE CASCADE,
     expires_at INTEGER NOT NULL,
     CHECK ((role IS NULL) <> (account IS NULL))
 ) STRICT;
 
 CREATE INDEX invitation_by_account ON invitation(account);
+CREATE INDEX invitation_by_maker ON invitation(made_by);
 
 -- The id of the account that has made this space. It is here and not beside the accounts, so that
 -- the space and its owner appear in one step. Nobody, or somebody who is gone: only admins may

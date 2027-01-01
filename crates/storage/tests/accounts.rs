@@ -66,7 +66,7 @@ fn refusal<T: std::fmt::Debug>(result: Result<T, Error>) -> Refusal {
 }
 
 fn invite(store: &mut Store, purpose: Purpose) -> u64 {
-    store.invite(purpose, [5; 32], at(0)).unwrap().id
+    store.invite(purpose, [5; 32], None, at(0)).unwrap().id
 }
 
 fn make(store: &mut Store, who: &str, role: Role, key: u8) -> Account {
@@ -161,7 +161,7 @@ fn an_invitation_runs_out_and_can_be_withdrawn() {
     assert_eq!(store.accounts().unwrap(), []);
     // No number is given out twice, or an old link could fit to a new invitation.
     let next = store
-        .invite(Purpose::NewAccount(Role::User), [6; 32], end)
+        .invite(Purpose::NewAccount(Role::User), [6; 32], None, end)
         .unwrap();
     assert_eq!(next.id, 3);
 }
@@ -192,13 +192,19 @@ fn a_new_password_ends_the_old_one_and_all_links() {
     assert!(store.invitation_key(left, at(1)).unwrap().is_none());
 
     let left = invite(&mut store, link);
+    // Somebody has the password from before the link was used, and asked a moment too late.
+    assert_eq!(
+        refusal(store.replace_account_key(&alice, [2; 32], [9; 32], at(1))),
+        Refusal::OldPassword
+    );
+    assert_eq!(key(&store), [4; 32]);
     store
-        .replace_account_key(&alice.name, [5; 32], at(1))
+        .replace_account_key(&alice, [4; 32], [5; 32], at(1))
         .unwrap();
     assert_eq!(key(&store), [5; 32]);
     assert!(store.invitation_key(left, at(1)).unwrap().is_none());
     assert_eq!(
-        refusal(store.invite(Purpose::NewPassword(name("carol")), [5; 32], at(1))),
+        refusal(store.invite(Purpose::NewPassword(name("carol")), [5; 32], None, at(1))),
         Refusal::UnknownAccount(name("carol"))
     );
 }
@@ -225,14 +231,47 @@ fn a_removed_account_leaves_nothing_to_whoever_takes_its_name() {
     store.act_for(None);
     assert!(store.account_key(&alice.name).unwrap().is_none());
     assert!(store.invitation_key(link, at(1)).unwrap().is_none());
-    for gone in [
-        store.remove_account(&alice.name, at(1)),
-        store.replace_account_key(&alice.name, [3; 32], at(1)),
-    ] {
-        assert_eq!(refusal(gone), Refusal::UnknownAccount(alice.name.clone()));
-    }
+    assert_eq!(
+        refusal(store.remove_account(&alice.name, at(1))),
+        Refusal::UnknownAccount(alice.name.clone())
+    );
     let other = make(&mut store, "alice", Role::User, 2);
+    // Nor can a request of the old one change anything for the new one, with the same password.
+    assert_eq!(
+        refusal(store.replace_account_key(&alice, [2; 32], [3; 32], at(1))),
+        Refusal::OldPassword
+    );
     assert_ne!(owned.owner().unwrap(), Some(other.id));
+}
+
+/// Somebody has stolen an admin's password or the token, and invites themselves before we notice.
+#[test]
+fn whatever_ends_a_stolen_access_ends_what_it_has_handed_out() {
+    let file = File::new("stolen");
+    let mut store = file.create(None);
+    let mallory = make(&mut store, "mallory", Role::Admin, 2);
+    let new = || Purpose::NewAccount(Role::Admin);
+    let by_mallory = |store: &mut Store| store.invite(new(), [6; 32], Some(&mallory.id), at(1));
+    let is_open = |store: &Store, id| store.invitation_key(id, at(1)).unwrap().is_some();
+
+    let (theirs, mine) = (
+        by_mallory(&mut store).unwrap().id,
+        invite(&mut store, new()),
+    );
+    store
+        .replace_account_key(&mallory, [2; 32], [3; 32], at(1))
+        .unwrap();
+    assert!(!is_open(&store, theirs) && is_open(&store, mine));
+
+    let theirs = by_mallory(&mut store).unwrap().id;
+    store.remove_account(&mallory.name, at(1)).unwrap();
+    assert!(!is_open(&store, theirs) && is_open(&store, mine));
+    // This request was on its way when the account was removed.
+    assert!(by_mallory(&mut store).is_err());
+    assert_eq!(store.invitations(at(1)).unwrap().len(), 1);
+
+    store.replace_admin_token([9; 32], at(1)).unwrap();
+    assert!(!is_open(&store, mine));
 }
 
 /// The backup may be from before a password was stolen, or an account removed.

@@ -17,7 +17,7 @@ use meshnet_control::{
     stun,
 };
 use meshnet_control_domain::{ClientTls, DeviceName, DeviceState, PeerId, Prefix};
-use meshnet_storage::Store;
+use meshnet_storage::{Role, Store};
 use meshnet_telemetry::Lines;
 use meshnet_tls::{Acceptor, Certificate, LOOK_EVERY};
 use tokio::net::TcpListener;
@@ -29,10 +29,11 @@ const USAGE: &str = "usage:
                                    serve it until Ctrl-C. Uses TLS, unless you say otherwise:
                                    for a proxy on this computer, or for experiments
   meshnet-control new-admin-token <folder>
-                                   the old token stops working at once
+                                   the old token stops working at once, and open invitations
   meshnet-control restored <folder>
                                    after putting a backup back: devices will accept it, and
-                                   there is a new admin token and a new key for each space";
+                                   there is a new admin token and a new key for each space,
+                                   and each account needs an invitation for a new password";
 
 /// The dangerous option names the danger.
 const NO_ENCRYPTION: &str = "--listen-without-encryption";
@@ -311,13 +312,25 @@ fn new_admin_token(path: &Path) -> Result<(), String> {
     store
         .replace_admin_token(token.hash(), SystemTime::now())
         .map_err(|error| error.to_string())?;
-    note("The old admin token does not work any more.");
+    note("The old admin token does not work any more, nor does any invitation that is still open.");
+    let accounts = store.accounts().map_err(|error| error.to_string())?;
+    let admins = accounts
+        .iter()
+        .filter(|account| account.role == Role::Admin);
+    let admins: Vec<_> = admins.map(|account| account.name.as_str()).collect();
+    if !admins.is_empty() {
+        note(&format!(
+            "If somebody had stolen it, look at these accounts. They can do everything too, and stay:\n  {}",
+            admins.join(", ")
+        ));
+    }
     show(&token, path)
 }
 
 fn restored(path: &Path) -> Result<(), String> {
     let mut stores = Folder::new(path).open_restored()?;
     let token = AdminToken::generate();
+    let accounts = stores[0].accounts().map_err(|error| error.to_string())?;
     for (n, store) in stores.iter_mut().enumerate().rev() {
         // Only the first network knows the admin. It comes last: if we do not get that far,
         // the old token still works, and all of this can be repeated.
@@ -331,6 +344,15 @@ fn restored(path: &Path) -> Result<(), String> {
         "Each space has a new key. Whoever has an old one can only ask to join.\n\
          No earlier admin token works any more, also not the one from the time of the backup.",
     );
+    if !accounts.is_empty() {
+        note(
+            "No account can sign in before you give it an invitation for a new password. Remove those that\n\
+             you had removed since the backup:",
+        );
+    }
+    for account in accounts {
+        note(&format!("  {} ({})", account.name, account.role));
+    }
     show(&token, path)
 }
 

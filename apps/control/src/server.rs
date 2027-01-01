@@ -3,6 +3,7 @@
 use std::{
     collections::{BTreeSet, HashMap},
     fmt::Display,
+    ops::Deref,
     sync::{Arc, LazyLock, Mutex, PoisonError, RwLock},
     time::{Duration, Instant, SystemTime},
 };
@@ -18,7 +19,7 @@ use meshnet_control_domain::{
     ClientTls, DeviceId, DeviceName, ErrorAnswer, Identity, Join, JoinSecret, PeerId, Prefix,
     SpaceKey, snapshot::Device,
 };
-use meshnet_storage::{self as storage, Access, Refusal, Store};
+use meshnet_storage::{self as storage, Access, Account, AccountId, Refusal, Role, Store};
 use meshnet_telemetry::Lines;
 use meshnet_tls::Acceptor;
 use serde::de::DeserializeOwned;
@@ -31,6 +32,7 @@ use tokio::{
 
 use crate::{
     admin,
+    caller::{Caller, Limit},
     connections::{self, Limits, Listener},
     device,
     folder::{Entrance, LockedFolder, LockedStore, check_prefix},
@@ -44,7 +46,14 @@ const LARGEST_BODY: usize = 16 * 1024;
 /// A stranger's request is compared with the key of each network, so there must be an end.
 const MOST_NETWORKS: usize = 32;
 
-/// The admin's page is for one or two people.
+/// For an account that is no admin.
+const MOST_OF_ONE_USER: usize = 5;
+const MOST_MADE_IN_A_DAY: u32 = 20;
+
+/// Wrong keys for one account in a minute.
+const MOST_TRIES: u32 = 10;
+
+/// The admin's page is for a few people.
 const ADMIN_CONNECTIONS: usize = 64;
 
 /// In about a minute. One click can make a rule for each pair of devices.
@@ -65,6 +74,10 @@ pub struct Server {
     pub(crate) guard: Mutex<Guard>,
     /// The same for the requests that the admin's page has signed.
     admin_guard: Mutex<Guard>,
+    /// Wrong keys for an account.
+    tries: Mutex<Limit>,
+    /// Networks that an account has made. What it deletes is kept aside, so this needs an end too.
+    made: Mutex<Limit>,
     pub(crate) limits: Limits,
     /// Asked each time, because a certificate can be replaced while we run.
     entrance: Box<dyn Fn() -> Entrance + Send + Sync>,
@@ -72,6 +85,8 @@ pub struct Server {
 
 pub struct Network {
     pub(crate) name: DeviceName,
+    /// The account that has made it. See [`Caller::may_use`].
+    pub(crate) owner: Option<AccountId>,
     /// `None` once the network is deleted. Whoever still holds this one finds that out here.
     store: Arc<AsyncMutex<Option<LockedStore>>>,
     /// The version of the network that is in the database. Waiting devices watch it.
@@ -111,6 +126,11 @@ impl Server {
             changes,
             guard: Mutex::new(Guard::new(started, clock, MOST_REQUESTS)),
             admin_guard: Mutex::new(Guard::new(started, clock, MOST_ADMIN_REQUESTS)),
+            tries: Mutex::new(Limit::new(MOST_TRIES, Duration::from_secs(60))),
+            made: Mutex::new(Limit::new(
+                MOST_MADE_IN_A_DAY,
+                Duration::from_secs(24 * 3600),
+            )),
             limits,
             entrance: Box::new(entrance),
         }))
@@ -139,6 +159,13 @@ impl Server {
     pub fn networks(&self) -> Vec<Arc<Network>> {
         let networks = self.networks.read();
         networks.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Those that `caller` may use. Whoever answers a question of somebody takes these.
+    pub(crate) fn networks_of(&self, caller: &Caller) -> Vec<Arc<Network>> {
+        let mut networks = self.networks();
+        networks.retain(|network| caller.may_use(network));
+        networks
     }
 
     pub(crate) fn first(&self) -> Arc<Network> {
@@ -191,7 +218,9 @@ impl Server {
         name: DeviceName,
         prefix: Prefix,
         access: Access,
+        caller: &Caller,
     ) -> Result<Arc<Network>, Failure> {
+        let owner = caller.account().cloned();
         let settings = self
             .first()
             .store(|store| store.overview(SystemTime::now()))
@@ -218,9 +247,14 @@ impl Server {
                     format!("one server can have {MOST_NETWORKS} spaces"),
                 ));
             }
+            if let Some(account) = owner.as_ref().filter(|owner| owner.role == Role::User) {
+                server.may_make(account, &networks)?;
+            }
             let maker = Arc::clone(&server);
             let made = spawn_blocking(move || {
-                let store = maker.folder.add(&name, prefix, &settings, access)?;
+                let store = maker
+                    .folder
+                    .add(&name, prefix, &settings, access, owner.as_ref())?;
                 Network::new(store, maker.changes.clone()).map_err(|error| error.to_string())
             });
             let network = made
@@ -240,16 +274,38 @@ impl Server {
             .map_err(|panic| Failure::internal(&panic))?
     }
 
+    /// Whether an account that is no admin can have one more. Counts it as made.
+    fn may_make(&self, account: &Account, networks: &[Arc<Network>]) -> Result<(), Failure> {
+        let is_theirs = |network: &&Arc<Network>| network.owner.as_ref() == Some(&account.id);
+        if networks.iter().filter(is_theirs).count() >= MOST_OF_ONE_USER {
+            return Err(Failure::new(
+                StatusCode::CONFLICT,
+                "too_many_of_yours",
+                format!("an account can have {MOST_OF_ONE_USER} spaces"),
+            ));
+        }
+        let mut made = self.made.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        if made.is_reached(&account.name, now) {
+            return Err(Failure::new(
+                StatusCode::CONFLICT,
+                "too_many_today",
+                format!("an account can make {MOST_MADE_IN_A_DAY} spaces in a day"),
+            ));
+        }
+        made.add(&account.name, now);
+        Ok(())
+    }
+
     /// Deletes a network that has no members. Whoever asks for something in it at this moment is
     /// either done before we look, or finds it closed: nobody becomes a member of a file that is
     /// on its way out.
-    pub(crate) async fn delete(self: &Shared, name: &str) -> Result<(), Failure> {
-        let server = Arc::clone(self);
-        let name = name.to_owned();
+    pub(crate) async fn delete(self: &Shared, network: &Arc<Network>) -> Result<(), Failure> {
+        let (server, network) = (Arc::clone(self), Arc::clone(network));
         // On a task of its own, as in `add`.
         let work = async move {
             let _alone = server.adding.lock().await;
-            let network = server.network(&name)?;
+            // Not looked up by its name again: that could be somebody else's new one by now.
             if Arc::ptr_eq(&network, &server.first()) {
                 return Err(Failure::new(
                     StatusCode::CONFLICT,
@@ -297,6 +353,10 @@ impl Server {
         let guard = self.admin_guard.lock();
         guard.unwrap_or_else(PoisonError::into_inner)
     }
+
+    pub(crate) fn tries(&self) -> std::sync::MutexGuard<'_, Limit> {
+        self.tries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// What both listeners have in common.
@@ -318,6 +378,7 @@ impl Network {
     fn new(store: LockedStore, changes: watch::Sender<()>) -> Result<Arc<Self>, storage::Error> {
         Ok(Arc::new(Self {
             name: store.overview(SystemTime::now())?.name,
+            owner: store.owner()?,
             version: watch::Sender::new(store.version()?),
             changes,
             key: store.server_key()?,
@@ -337,12 +398,22 @@ impl Network {
         self: &Arc<Self>,
         work: impl FnOnce(&mut Store) -> Result<T, storage::Error> + Send + 'static,
     ) -> Result<T, Failure> {
+        self.store_for(None, work).await
+    }
+
+    /// The same for an account, which the log names then.
+    pub(crate) async fn store_for<T: Send + 'static>(
+        self: &Arc<Self>,
+        account: Option<DeviceName>,
+        work: impl FnOnce(&mut Store) -> Result<T, storage::Error> + Send + 'static,
+    ) -> Result<T, Failure> {
         let mut store = Arc::clone(&self.store).lock_owned().await;
         let network = Arc::clone(self);
         let done = spawn_blocking(move || {
             let Some(store) = store.as_deref_mut() else {
                 return Err(Failure::gone());
             };
+            store.act_for(account);
             let result = work(store);
             let version = store.version()?;
             let is_new = network.version.send_if_modified(|known| {
@@ -498,6 +569,11 @@ impl From<storage::Error> for Failure {
             }
             Refusal::NotPublished { .. } => (StatusCode::CONFLICT, "not_published"),
             Refusal::HidesServer { .. } => (StatusCode::CONFLICT, "hides_server"),
+            Refusal::UnknownAccount(_) => (StatusCode::NOT_FOUND, "unknown_account"),
+            Refusal::AccountNameTaken(_) => (StatusCode::CONFLICT, "account_name_taken"),
+            Refusal::OldPassword => (StatusCode::CONFLICT, "old_password"),
+            Refusal::UnknownInvitation(_) => (StatusCode::NOT_FOUND, "unknown_invitation"),
+            Refusal::InvitationOfAnother(_) => (StatusCode::CONFLICT, "other_account"),
             Refusal::TooManyPending => (StatusCode::TOO_MANY_REQUESTS, "too_many_pending"),
             Refusal::UnusableTunnelKey
             | Refusal::SourceIsDestination
@@ -575,17 +651,60 @@ impl<S: Send + Sync> FromRequestParts<S> for Id {
     }
 }
 
-/// The network that an admin's request is about: the one in its path, or the first one.
-pub(crate) struct Within(pub Arc<Network>);
+/// The name in `/accounts/{account}`.
+pub(crate) struct AccountName(pub DeviceName);
+
+impl<S: Send + Sync> FromRequestParts<S> for AccountName {
+    type Rejection = Failure;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Failure> {
+        let name = path_part(parts, state, "account").await?;
+        let name = name.unwrap_or_default().parse();
+        name.map(Self).map_err(Failure::bad_name)
+    }
+}
+
+/// The network that an admin's request is about: the one in its path, or the first one. Exists
+/// only if the caller may use it. Whoever may not hears the same as if there were none.
+pub(crate) struct Within {
+    network: Arc<Network>,
+    account: Option<DeviceName>,
+}
+
+impl Within {
+    /// [`Network::store`], for whoever asks.
+    pub(crate) async fn store<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Store) -> Result<T, storage::Error> + Send + 'static,
+    ) -> Result<T, Failure> {
+        self.network.store_for(self.account.clone(), work).await
+    }
+}
+
+impl Deref for Within {
+    type Target = Arc<Network>;
+
+    fn deref(&self) -> &Arc<Network> {
+        &self.network
+    }
+}
 
 impl FromRequestParts<Shared> for Within {
     type Rejection = Failure;
 
     async fn from_request_parts(parts: &mut Parts, server: &Shared) -> Result<Self, Failure> {
-        match path_part(parts, server, "network").await? {
-            Some(name) => server.network(&name).map(Self),
-            None => Ok(Self(server.first())),
+        let caller = Caller::from_request_parts(parts, server).await?;
+        let network = match path_part(parts, server, "network").await? {
+            Some(name) => server.network(&name)?,
+            None => server.first(),
+        };
+        if !caller.may_use(&network) {
+            return Err(Failure::gone());
         }
+        Ok(Self {
+            network,
+            account: caller.name(),
+        })
     }
 }
 
@@ -732,7 +851,14 @@ pub(crate) mod tests {
         let (path, server) = server("closing", entrance);
         for device_comes_first in [false, true] {
             let prefix = "10.78.0.0/24".parse().unwrap();
-            let lab = server.add("lab".parse().unwrap(), prefix, access).await;
+            let lab = server
+                .add(
+                    "lab".parse().unwrap(),
+                    prefix,
+                    access,
+                    &Caller::holder_of_token(),
+                )
+                .await;
             let lab = lab.unwrap();
             let secret = lab.store(|store| store.join_secret()).await.unwrap();
             let (path_id, tunnel_key) = (Identity::generate().id(), usable_key());
@@ -748,7 +874,7 @@ pub(crate) mod tests {
                     move |store: &mut Store| store.register(path_id, &wish, SystemTime::now());
                 lab.store(work).await
             };
-            let deleting = server.delete("lab");
+            let deleting = server.delete(&lab);
             // The one that is asked first waits first.
             let release = async {
                 tokio::time::sleep(Duration::from_millis(100)).await;

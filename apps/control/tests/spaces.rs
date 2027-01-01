@@ -15,7 +15,10 @@ use std::{
 };
 
 use common::{TestDevice, TestFolder, client::send, value};
-use meshnet_control::{folder::Folder, seal};
+use meshnet_control::{
+    folder::Folder,
+    seal::{self, Signer},
+};
 use meshnet_control_domain::{
     DeviceState, JoinSecret, Nonce, RegistrationAnswer, SpaceKey, request::Asked,
 };
@@ -37,7 +40,7 @@ impl Running {
             target: &page,
             body: b"",
         };
-        let header = seal::sign(&hash, time, nonce, asked);
+        let header = seal::sign(&Signer::Token, &hash, time, nonce, asked);
         let answer = send(&self.page, method, &page, &header, "").await.unwrap();
         assert_eq!(answer.status, 200);
         let answer = value(&answer);
@@ -628,7 +631,7 @@ mod socket {
                 target,
                 body: b"",
             };
-            let header = seal::sign(&hash, time, Nonce::random(), asked);
+            let header = seal::sign(&Signer::Token, &hash, time, Nonce::random(), asked);
             let answer = get(&socket, target, &header).await;
             assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
             assert!(answer.contains("meshnet-proof: "));

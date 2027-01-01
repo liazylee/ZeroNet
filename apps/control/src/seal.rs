@@ -1,82 +1,134 @@
 //! How the admin's page and the server talk where there is no TLS.
 //!
-//! Both know the token, and neither ever says it. Each request and each answer carries a code
-//! that only somebody who knows the token can calculate (HMAC). So a program that gets in
-//! between, or takes the server's place, can read what is said. But it cannot ask for
-//! anything itself, change anything, or learn the token.
+//! Both know a key, and neither ever says it: the hash of the admin token, what a browser has made
+//! from the password of an account, or an invitation. Each request and each answer carries a code
+//! that only somebody who knows the key can calculate (HMAC). So a program that gets in between,
+//! or takes the server's place, can read what is said. But it cannot ask for anything itself,
+//! change anything, or learn the key.
+//!
+//! People invent passwords, so a code that was made with one can be used to try many of them. The
+//! server therefore gives a code only to whoever has shown a right one first.
 //!
 //! The contract is `contracts/admin-api/README.md`; the other side is `apps/web-admin/app.js`.
 
 use hmac::{Hmac, KeyInit, Mac};
-use meshnet_control_domain::{Nonce, request::Asked};
+use meshnet_control_domain::{DeviceName, Nonce, request::Asked};
 use sha2::{Digest, Sha256};
-
-/// How the `authorization` header of the page begins.
-const SCHEME: &str = "MeshNetPage ";
 
 /// The header of an answer that holds its code.
 pub const PROOF: &str = "meshnet-proof";
 
+/// What requests and answers are signed with.
+pub type Key = [u8; 32];
+
+/// Whose key it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Signer {
+    /// The holder of the admin token.
+    Token,
+    Account(DeviceName),
+    Invitation(u64),
+}
+
+/// What an `authorization` header says. Nothing of it is proved before [`is_by`](Self::is_by).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Signed {
+    pub signer: Signer,
+    /// In milliseconds since 1970. Whether that is fresh is a question for the
+    /// [`guard`](crate::guard).
+    pub time: u64,
+    pub nonce: Nonce,
+    code: [u8; 32],
+}
+
 /// The value of the `authorization` header. `time` is in milliseconds since 1970.
-pub fn sign(token_hash: &[u8; 32], time: u64, nonce: Nonce, asked: Asked<'_>) -> String {
-    let code = hex(&request(token_hash, time, nonce, asked)
-        .finalize()
-        .into_bytes());
-    format!("{SCHEME}{time}.{nonce}.{code}")
+pub fn sign(signer: &Signer, key: &Key, time: u64, nonce: Nonce, asked: Asked<'_>) -> String {
+    let code = hex(&request(key, time, nonce, asked).finalize().into_bytes());
+    let signer = match signer {
+        Signer::Token => "MeshNetPage ".to_owned(),
+        Signer::Account(name) => format!("MeshNetAccount {name}."),
+        Signer::Invitation(id) => format!("MeshNetInvitation {id}."),
+    };
+    format!("{signer}{time}.{nonce}.{code}")
 }
 
-/// When and with which nonce the admin asked for exactly this. Whether that is fresh is a
-/// question for the [`guard`](crate::guard).
-pub fn verify(token_hash: &[u8; 32], header: &str, asked: Asked<'_>) -> Option<(u64, Nonce)> {
-    let (time, nonce, code) = parse(header)?;
-    // Compares in a time that says nothing about where the first difference is.
-    request(token_hash, time, nonce, asked)
-        .verify_slice(&code)
-        .ok()?;
-    Some((time, nonce))
-}
+impl Signed {
+    pub fn parse(header: &str) -> Option<Self> {
+        let (scheme, rest) = header.split_once(' ')?;
+        let mut parts = rest.split('.');
+        let signer = match scheme {
+            "MeshNetPage" => Signer::Token,
+            "MeshNetAccount" => Signer::Account(parts.next()?.parse().ok()?),
+            "MeshNetInvitation" => Signer::Invitation(parts.next()?.parse().ok()?),
+            _ => return None,
+        };
+        let signed = Self {
+            signer,
+            time: parts.next()?.parse().ok()?,
+            nonce: parts.next()?.parse().ok()?,
+            code: from_hex(parts.next()?)?,
+        };
+        parts.next().is_none().then_some(signed)
+    }
 
-/// The nonce that an answer must repeat, also if the request is refused.
-pub fn nonce(header: &str) -> Option<Nonce> {
-    parse(header).map(|(_, nonce, _)| nonce)
+    /// Whether somebody who knows `key` asked for exactly this.
+    pub fn is_by(&self, key: &Key, asked: Asked<'_>) -> bool {
+        // Compares in a time that says nothing about where the first difference is.
+        request(key, self.time, self.nonce, asked)
+            .verify_slice(&self.code)
+            .is_ok()
+    }
 }
 
 /// The code of an answer to the request with this nonce.
-pub fn proof(token_hash: &[u8; 32], nonce: Nonce, status: u16, body: &[u8]) -> String {
+pub fn proof(key: &Key, nonce: Nonce, status: u16, body: &[u8]) -> String {
     let body = hex(&Sha256::digest(body));
     let answer = format!("MeshNet admin answer v1\n{nonce}\n{status}\n{body}");
-    hex(&code(token_hash, &answer).finalize().into_bytes())
+    hex(&code(key, &answer).finalize().into_bytes())
 }
 
 /// Covers a secret in an answer, because whoever is in between can read along. Each byte is
-/// combined with one of a stream that only somebody who knows the token can calculate. A nonce is
+/// combined with one of a stream that only somebody who knows the key can calculate. A nonce is
 /// accepted once, so no stream is ever used for two texts.
-pub fn hide(token_hash: &[u8; 32], nonce: Nonce, secret: &str) -> String {
-    let stream = (0u32..).flat_map(|number| {
-        let block = format!("MeshNet hidden answer v1\n{nonce}\n{number}");
-        code(token_hash, &block).finalize().into_bytes()
-    });
-    let hidden: Vec<_> = secret.bytes().zip(stream).map(|(a, b)| a ^ b).collect();
-    hex(&hidden)
+pub fn hide(key: &Key, nonce: Nonce, secret: &str) -> String {
+    hex(&cover(key, "answer", nonce, secret.as_bytes()))
 }
 
-fn parse(header: &str) -> Option<(u64, Nonce, [u8; 32])> {
-    let mut parts = header.strip_prefix(SCHEME)?.split('.');
-    let (time, nonce) = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
-    let digits = parts.next()?;
-    if parts.next().is_some() || digits.len() != 64 || !digits.is_ascii() {
+/// The same for a new key in a request, with another stream.
+pub fn hide_key(key: &Key, nonce: Nonce, secret: &Key) -> String {
+    hex(&cover(key, "request", nonce, secret))
+}
+
+/// What [`hide_key`] has covered.
+pub fn uncover_key(key: &Key, nonce: Nonce, hidden: &str) -> Option<Key> {
+    let secret = cover(key, "request", nonce, &from_hex(hidden)?);
+    Some(secret.try_into().expect("as long as before"))
+}
+
+/// Covering twice is uncovering.
+fn cover(key: &Key, place: &str, nonce: Nonce, text: &[u8]) -> Vec<u8> {
+    let stream = (0u32..).flat_map(|number| {
+        let block = format!("MeshNet hidden {place} v1\n{nonce}\n{number}");
+        code(key, &block).finalize().into_bytes()
+    });
+    text.iter().zip(stream).map(|(a, b)| a ^ b).collect()
+}
+
+fn from_hex(digits: &str) -> Option<[u8; 32]> {
+    // `from_str_radix` would take "+1" too.
+    if digits.len() != 64 || !digits.bytes().all(|digit| digit.is_ascii_hexdigit()) {
         return None;
     }
-    let mut code = [0; 32];
-    for (byte, place) in code.iter_mut().zip((0..64).step_by(2)) {
+    let mut bytes = [0; 32];
+    for (byte, place) in bytes.iter_mut().zip((0..64).step_by(2)) {
         *byte = u8::from_str_radix(&digits[place..place + 2], 16).ok()?;
     }
-    Some((time, nonce, code))
+    Some(bytes)
 }
 
 /// One part on each line. None of them can contain a line break, so no two requests give the
 /// same text.
-fn request(token_hash: &[u8; 32], time: u64, nonce: Nonce, asked: Asked<'_>) -> Hmac<Sha256> {
+fn request(key: &Key, time: u64, nonce: Nonce, asked: Asked<'_>) -> Hmac<Sha256> {
     let Asked {
         method,
         target,
@@ -84,11 +136,11 @@ fn request(token_hash: &[u8; 32], time: u64, nonce: Nonce, asked: Asked<'_>) -> 
     } = asked;
     let body = hex(&Sha256::digest(body));
     let request = format!("MeshNet admin request v1\n{time}\n{nonce}\n{method}\n{target}\n{body}");
-    code(token_hash, &request)
+    code(key, &request)
 }
 
-fn code(token_hash: &[u8; 32], text: &str) -> Hmac<Sha256> {
-    let mac = Hmac::<Sha256>::new_from_slice(token_hash).expect("HMAC accepts any key length");
+fn code(key: &Key, text: &str) -> Hmac<Sha256> {
+    let mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
     mac.chain_update(text)
 }
 
@@ -107,40 +159,61 @@ mod tests {
         body: b"{}",
     };
 
+    fn verify(key: &Key, header: &str, asked: Asked<'_>) -> Option<Signed> {
+        Signed::parse(header).filter(|signed| signed.is_by(key, asked))
+    }
+
     #[test]
     fn a_request_holds_for_exactly_this() {
-        let nonce = Nonce::random();
-        let header = sign(&KEY, 1234, nonce, ASKED);
-        assert_eq!(verify(&KEY, &header, ASKED), Some((1234, nonce)));
-        assert_eq!(verify(&[8; 32], &header, ASKED), None);
-        for changed in [
-            Asked {
-                method: "GET",
-                ..ASKED
-            },
-            Asked {
-                target: "/v1/admin/rules?x=2",
-                ..ASKED
-            },
-            Asked {
-                body: b"{ }",
-                ..ASKED
-            },
+        for signer in [
+            Signer::Token,
+            Signer::Account("alice".parse().unwrap()),
+            Signer::Invitation(7),
         ] {
-            assert_eq!(verify(&KEY, &header, changed), None, "{changed:?}");
+            let nonce = Nonce::random();
+            let header = sign(&signer, &KEY, 1234, nonce, ASKED);
+            let signed = verify(&KEY, &header, ASKED).unwrap();
+            assert_eq!(
+                (signed.signer, signed.time, signed.nonce),
+                (signer, 1234, nonce)
+            );
+            assert_eq!(verify(&[8; 32], &header, ASKED), None);
+            for changed in [
+                Asked {
+                    method: "GET",
+                    ..ASKED
+                },
+                Asked {
+                    target: "/v1/admin/rules?x=2",
+                    ..ASKED
+                },
+                Asked {
+                    body: b"{ }",
+                    ..ASKED
+                },
+            ] {
+                assert_eq!(verify(&KEY, &header, changed), None, "{changed:?}");
+            }
+            let end = &header[header.len() - 64..];
+            for bad in [
+                String::new(),
+                header.replace("1234", "1235"),
+                header.replace(&nonce.to_string(), &Nonce::random().to_string()),
+                header.replace(end, &"0".repeat(64)),
+                header.replace(end, &"é".repeat(32)),
+                header.replace(end, &"+1".repeat(32)),
+                header.replace(end, ""),
+                format!("{header}.x"),
+                header.replace("MeshNet", "Bearer "),
+            ] {
+                assert_eq!(verify(&KEY, &bad, ASKED), None, "{bad}");
+            }
         }
-        let end = &header[header.len() - 64..];
-        for bad in [
-            String::new(),
-            header.replace("1234", "1235"),
-            header.replace(&nonce.to_string(), &Nonce::random().to_string()),
-            header.replace(end, &"0".repeat(64)),
-            header.replace(end, &"é".repeat(32)),
-            header.replace(end, ""),
-            format!("{header}.x"),
-            header.replace(SCHEME, "Bearer "),
-        ] {
-            assert_eq!(verify(&KEY, &bad, ASKED), None, "{bad}");
+        // Nobody is called that, so nobody needs to look.
+        let header = sign(&Signer::Token, &KEY, 1, Nonce::random(), ASKED);
+        for who in ["Alice", "a b", "", "a\nb"] {
+            let named = header.replace("MeshNetPage ", &format!("MeshNetAccount {who}."));
+            assert_eq!(Signed::parse(&named), None, "{who}");
         }
     }
 
@@ -157,7 +230,7 @@ mod tests {
         ] {
             assert_ne!(right, other);
         }
-        assert!(!sign(&KEY, 200, nonce, ASKED).contains(&right));
+        assert!(!sign(&Signer::Token, &KEY, 200, nonce, ASKED).contains(&right));
     }
 
     /// Of any length, also longer than one block, and different for each request.
@@ -191,13 +264,29 @@ mod tests {
         }
     }
 
+    /// The stream is another one than for an answer with the same nonce, or whoever reads along
+    /// could take one away from the other.
+    #[test]
+    fn a_new_key_travels_covered() {
+        let (nonce, new) = (Nonce::random(), [9; 32]);
+        let hidden = hide_key(&KEY, nonce, &new);
+        assert_eq!(uncover_key(&KEY, nonce, &hidden), Some(new));
+        assert_ne!(uncover_key(&[8; 32], nonce, &hidden), Some(new));
+        assert_ne!(uncover_key(&KEY, Nonce::random(), &hidden), Some(new));
+        let same = String::from_utf8(vec![9; 32]).unwrap();
+        assert_ne!(hide(&KEY, nonce, &same), hidden);
+        for bad in ["", "00", &"0".repeat(66), &"x".repeat(64)] {
+            assert_eq!(uncover_key(&KEY, nonce, bad), None, "{bad}");
+        }
+    }
+
     /// The page calculates these in JavaScript, and others may write their own program. Made
     /// with Python's `hmac`, see the contract.
     #[test]
     fn the_codes_are_the_documented_ones() {
         let hash = Sha256::digest("meshnet-admin-example").into();
         let nonce = "000102030405060708090a0b0c0d0e0f".parse().unwrap();
-        let header = sign(&hash, 1_798_628_400_000, nonce, ASKED);
+        let header = sign(&Signer::Token, &hash, 1_798_628_400_000, nonce, ASKED);
         assert_eq!(
             header.rsplit_once('.').unwrap().1,
             "d7f2ef6686b3511987372f1e6de50d1807e44d609885dee8bf7c25c3099d735b"

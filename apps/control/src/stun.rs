@@ -229,7 +229,14 @@ mod tests {
         let (path, server) = crate::server::tests::server("stun", entrance);
         let prefix = "10.78.0.0/24".parse().unwrap();
         let access = meshnet_storage::Access::default();
-        let added = server.add("lab".parse().unwrap(), prefix, access).await;
+        let added = server
+            .add(
+                "lab".parse().unwrap(),
+                prefix,
+                access,
+                &crate::caller::Caller::holder_of_token(),
+            )
+            .await;
         drop(added.unwrap());
         let mut before = 0;
         for (answers, expected, is_new) in [
