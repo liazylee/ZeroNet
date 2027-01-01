@@ -1,0 +1,54 @@
+[package]
+name = "meshnet-desktop"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+# Not "MeshNet": Windows and macOS would take that for the command `meshnet`, in the folder
+# where cargo puts both, and on Windows also where they are installed.
+[[bin]]
+name = "meshnet-app"
+path = "src/main.rs"
+
+# It opens real windows, which macOS allows only on the first thread. So it has a `main`.
+[[test]]
+name = "window"
+harness = false
+
+# On Linux there is no app, and nothing of this is built. So no system libraries are needed.
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+meshnet-telemetry = { version = "0.2.0", path = "../../crates/telemetry" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1"
+tao = { version = "0.38.1", default-features = false, features = ["rwh_06"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "time"] }
+wry = { version = "0.58.3", default-features = false, features = ["os-webview"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSMenu",
+    "NSMenuItem",
+    "NSResponder",
+] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSLocale", "NSString"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_Storage_Xps"] }
+
+[lints]
+workspace = true

@@ -1,9 +1,9 @@
 //! The connection between programs on one computer: a Unix socket, or a named pipe on Windows.
 
-use std::{ffi::OsString, fmt, io, sync::Arc, time::Duration};
+use std::{ffi::OsString, fmt, future::Future, io, sync::Arc, time::Duration};
 
 use tokio::{
-    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::watch,
     task::JoinSet,
     time::{sleep, timeout},
@@ -16,6 +16,9 @@ mod system;
 #[path = "local/windows.rs"]
 mod system;
 
+mod commands;
+
+pub use commands::{Asked, CommandListener, command, serve_commands};
 pub use system::Listener;
 
 /// Clients served at once. More have to wait, which costs nobody but them.
@@ -45,6 +48,13 @@ pub struct Location(OsString);
 impl Default for Location {
     fn default() -> Self {
         Self(system::USUAL_PLACE.into())
+    }
+}
+
+impl Location {
+    /// The usual place for commands. Only the service answers there.
+    pub fn commands() -> Self {
+        Self(system::USUAL_PLACE_FOR_COMMANDS.into())
     }
 }
 
@@ -85,12 +95,16 @@ impl fmt::Display for BindError {
 
 impl std::error::Error for BindError {}
 
-/// Why there is no document.
+/// Why there is no answer.
 #[derive(Debug)]
 pub enum FetchError {
     NotRunning,
     TooSlow,
     TooLarge,
+    /// The service does not take a command of this length, so it was not sent.
+    CommandTooLong,
+    /// Something answered, but not a service that this program can talk to.
+    NotUnderstood(serde_json::Error),
     Io(io::Error),
 }
 
@@ -104,6 +118,10 @@ impl fmt::Display for FetchError {
                 FETCH_PATIENCE.as_secs()
             ),
             Self::TooLarge => f.write_str("the answer is too long to be a status document"),
+            Self::CommandTooLong => f.write_str("this is too long for a command"),
+            Self::NotUnderstood(error) => {
+                write!(f, "cannot understand the agent's answer: {error}")
+            }
             Self::Io(error) => write!(f, "cannot ask the agent: {error}"),
         }
     }
@@ -114,7 +132,14 @@ impl std::error::Error for FetchError {}
 /// Answers everyone who connects with the latest document, for as long as it is polled.
 ///
 /// Whoever publishes the document never waits for a client.
-pub async fn serve(mut listener: Listener, latest: watch::Receiver<Option<Document>>) {
+pub async fn serve(listener: Listener, latest: watch::Receiver<Option<Document>>) {
+    accept_all(listener, |client| answer(client, latest.clone())).await;
+}
+
+async fn accept_all<A>(mut listener: Listener, answer: impl Fn(system::Client) -> A)
+where
+    A: Future<Output = ()> + Send + 'static,
+{
     let mut clients = JoinSet::new();
     loop {
         while clients.len() >= MOST_CLIENTS {
@@ -122,7 +147,7 @@ pub async fn serve(mut listener: Listener, latest: watch::Receiver<Option<Docume
         }
         match listener.accept().await {
             Ok(client) => {
-                clients.spawn(answer(client, latest.clone()));
+                clients.spawn(answer(client));
             }
             // Such as too many open files. Trying again at once would keep a CPU busy.
             Err(_) => sleep(ACCEPT_PAUSE).await,
@@ -165,14 +190,26 @@ pub async fn fetch(location: &Location) -> Result<String, FetchError> {
 }
 
 async fn connect_and_read(location: &Location) -> Result<String, FetchError> {
-    let connection = loop {
-        match system::connect(&location.0).await {
-            Ok(connection) => break connection,
+    let connection = knock(|| system::connect(&location.0)).await?;
+    read_document(connection).await
+}
+
+/// Connects as soon as there is a free end.
+async fn knock<C, F>(connect: impl Fn() -> F) -> Result<C, FetchError>
+where
+    F: Future<Output = io::Result<C>>,
+{
+    loop {
+        match connect().await {
+            Ok(connection) => return Ok(connection),
             Err(error) if system::is_busy(&error) => sleep(KNOCK_EVERY).await,
             Err(error) if system::nobody_there(&error) => return Err(FetchError::NotRunning),
             Err(error) => return Err(FetchError::Io(error)),
         }
-    };
+    }
+}
+
+async fn read_document(connection: impl AsyncRead + Unpin) -> Result<String, FetchError> {
     let mut document = String::new();
     connection
         .take(LARGEST_DOCUMENT + 1)

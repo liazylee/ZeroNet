@@ -1,12 +1,12 @@
 //! What the facts in the document mean: what was looked at, what was seen, what to do.
 
 use meshnet_telemetry::{
-    Lan, LanState, Location, Path, Peer, Relay, RelayProblemKind, RelayState, Session, Status,
+    Lan, LanState, Path, Peer, Relay, RelayProblemKind, RelayState, Session, State, Status,
     printable,
 };
 
 use crate::{
-    shell,
+    Places, phase, shell,
     view::{duration, width},
 };
 
@@ -33,7 +33,7 @@ pub struct Finding {
     pub advice: Option<String>,
 }
 
-fn good(about: impl ToString, seen: impl Into<String>) -> Finding {
+pub fn good(about: impl ToString, seen: impl Into<String>) -> Finding {
     Finding {
         level: Level::Good,
         about: about.to_string(),
@@ -42,7 +42,7 @@ fn good(about: impl ToString, seen: impl Into<String>) -> Finding {
     }
 }
 
-fn note(about: impl ToString, seen: impl Into<String>, advice: &str) -> Finding {
+pub fn note(about: impl ToString, seen: impl Into<String>, advice: &str) -> Finding {
     Finding {
         level: Level::Note,
         advice: Some(advice.into()),
@@ -50,19 +50,32 @@ fn note(about: impl ToString, seen: impl Into<String>, advice: &str) -> Finding 
     }
 }
 
-fn problem(about: impl ToString, seen: impl Into<String>, advice: &str) -> Finding {
+pub fn problem(about: impl ToString, seen: impl Into<String>, advice: &str) -> Finding {
     Finding {
         level: Level::Problem,
         ..note(about, seen, advice)
     }
 }
 
-pub fn not_running(place: &Location) -> Finding {
+pub fn not_running(places: &Places) -> Finding {
+    let place = places.status().or_else(|| places.commands());
     let seen = format!(
         "not running: nobody answers at {}",
-        printable(&place.to_string())
+        printable(&place.unwrap_or_default().to_string())
     );
-    let run = shell::meshnet_agent(&format!("run <config>{}", shell::socket_option(place)));
+    if *places == Places::default() {
+        let advice = format!(
+            "if MeshNet is installed here, start it: {}{}. If it stops again, its log says why",
+            if cfg!(windows) {
+                "open the MeshNet app, or "
+            } else {
+                ""
+            },
+            shell::START_THE_SERVICE
+        );
+        return problem("agent", seen, &advice);
+    }
+    let run = shell::meshnet_agent(&format!("run <config>{}", shell::socket_option(places)));
     let start = if cfg!(windows) {
         format!("start it in a terminal opened with \"Run as administrator\": {run}")
     } else {
@@ -70,24 +83,36 @@ pub fn not_running(place: &Location) -> Finding {
     };
     let advice = format!(
         "{start}. If it runs already, its log says why it does not answer, or it was started \
-         with another --socket"
+         at another place"
     );
     problem("agent", seen, &advice)
 }
 
-pub fn findings(status: &Status) -> Vec<Finding> {
+/// `state` comes from a service, whose peers and rules come from an admin. Otherwise they are
+/// in a config file.
+pub fn findings(status: &Status, state: Option<&State>, places: &Places) -> Vec<Finding> {
+    let is_managed = state.is_some();
     let mut all = agent(status);
-    all.extend(addresses(status));
-    all.push(relay(status.relay.as_ref()));
+    all.extend(state.and_then(|state| phase::joining(state, places)));
+    all.extend(addresses(status, is_managed));
+    all.push(relay(status.relay.as_ref(), is_managed));
     all.extend(stun(status));
     if status.peers.is_empty() {
-        let advice = "add a [[peers]] entry to the config for each other device";
-        all.push(note("peers", "there are none in the config", advice));
+        all.push(if is_managed {
+            note(
+                "peers",
+                "no rule of this space allows anything between this device and another one",
+                "ask the admin, who can allow it on the page",
+            )
+        } else {
+            let advice = "add a [[peers]] entry to the config for each other device";
+            note("peers", "there are none in the config", advice)
+        });
     }
-    all.extend(status.peers.iter().map(|one| peer(one, status)));
+    all.extend(status.peers.iter().map(|one| peer(one, status, is_managed)));
     all.extend(status.lans.iter().map(lan));
-    all.extend(rules(status));
-    all.extend(losses(status));
+    all.extend(rules(status, is_managed));
+    all.extend(losses(status, is_managed));
     all
 }
 
@@ -117,7 +142,7 @@ fn agent(status: &Status) -> Vec<Finding> {
     all
 }
 
-fn addresses(status: &Status) -> Vec<Finding> {
+fn addresses(status: &Status, is_managed: bool) -> Vec<Finding> {
     let about = "addresses";
     let network = &status.device.network;
     match status.clashes.as_deref() {
@@ -131,20 +156,27 @@ fn addresses(status: &Status) -> Vec<Finding> {
             .iter()
             .map(|clash| {
                 let judge = if clash.harms_us() { problem } else { note };
-                judge(about, clash.to_string(), clash.advice())
+                let advice = match is_managed {
+                    true => clash.advice_in_a_space(),
+                    false => clash.advice(),
+                };
+                judge(about, clash.to_string(), advice)
             })
             .collect(),
     }
 }
 
-fn relay(relay: Option<&Relay>) -> Finding {
+fn relay(relay: Option<&Relay>, is_managed: bool) -> Finding {
     let about = "relay";
     let Some(relay) = relay else {
-        return note(
-            about,
-            "none is configured",
-            "nothing, if every peer is reached directly. Otherwise set up a relay",
-        );
+        let advice = match is_managed {
+            true => {
+                "nothing, if every peer is reached directly. Otherwise ask the admin, whose server \
+                 can name one"
+            }
+            false => "nothing, if every peer is reached directly. Otherwise set up a relay",
+        };
+        return note(about, "none is configured", advice);
     };
     let address = &relay.address;
     match &relay.state {
@@ -155,7 +187,10 @@ fn relay(relay: Option<&Relay>) -> Finding {
         RelayState::Unknown => note(
             about,
             "not known whether it is connected, because there are no peers",
-            "add a peer",
+            match is_managed {
+                true => "nothing: this device uses it only for others, and there are none yet",
+                false => "add a peer",
+            },
         ),
         RelayState::NotConnected { for_seconds, .. } if *for_seconds < STARTING => note(
             about,
@@ -169,9 +204,34 @@ fn relay(relay: Option<&Relay>) -> Finding {
             let time = duration(*for_seconds);
             let seen = format!("not connected to {address} for {time}");
             match why {
-                Some(why) => problem(about, format!("{seen}: {}", why.text), advice(why.kind)),
+                Some(why) => {
+                    let advice = match is_managed {
+                        true => advice_in_a_space(why.kind),
+                        false => advice(why.kind),
+                    };
+                    problem(about, format!("{seen}: {}", why.text), advice)
+                }
                 None => problem(about, seen, "the agent's log may say more"),
             }
+        }
+    }
+}
+
+/// Where the relay is and how to recognise it comes from the admin's server.
+fn advice_in_a_space(kind: RelayProblemKind) -> &'static str {
+    match kind {
+        RelayProblemKind::Unreachable | RelayProblemKind::Silent => {
+            "check that this computer has internet, and that its network lets it out to this TCP \
+             port. If others cannot reach the relay either, tell the admin"
+        }
+        RelayProblemKind::NotProven => {
+            "ask the admin whether the relay's certificate has changed. If it has not, somebody on \
+             the way pretends to be the relay, and it is right not to connect"
+        }
+        RelayProblemKind::TlsFailed
+        | RelayProblemKind::NotARelay
+        | RelayProblemKind::LoginRefused => {
+            "tell the admin: what the control server says about the relay does not fit the relay"
         }
     }
 }
@@ -219,7 +279,7 @@ fn stun(status: &Status) -> Option<Finding> {
     })
 }
 
-fn peer(peer: &Peer, status: &Status) -> Finding {
+fn peer(peer: &Peer, status: &Status, is_managed: bool) -> Finding {
     let name = &peer.name;
     let relay_down = status
         .relay
@@ -240,6 +300,9 @@ fn peer(peer: &Peer, status: &Status) -> Finding {
         } else if peer.last_answer_seconds.is_some() {
             "look at that computer: is it on, does it have internet, does its agent run? \
              There, too, meshnet diagnose helps"
+        } else if is_managed {
+            "look at that computer: is it on, and does MeshNet run there? It may also be in \
+             another space or paused. There, too, meshnet diagnose helps"
         } else if status.relay.is_none() {
             "without a relay, one of the two must know where the other is: add \
              `static_addresses` to the [[peers]] entry, here or there, or set up a relay. If that \
@@ -308,31 +371,37 @@ fn lan(lan: &Lan) -> Finding {
     }
 }
 
-fn rules(status: &Status) -> Vec<Finding> {
+fn rules(status: &Status, is_managed: bool) -> Vec<Finding> {
     let about = "rules";
     let (outgoing, incoming) = (&status.packets.outgoing, &status.packets.incoming);
     let mut all = Vec::new();
     if incoming.refused > 0 {
-        all.push(note(
-            about,
-            format!(
-                "{} from peers refused by this device",
-                packets(incoming.refused)
-            ),
-            "nothing, if somebody tried what is not allowed. If it should be, add a rule to \
-             the config of this device",
-        ));
+        let advice = match is_managed {
+            true => {
+                "nothing, if somebody tried what is not allowed. If it should be, ask the admin"
+            }
+            false => {
+                "nothing, if somebody tried what is not allowed. If it should be, add a rule to \
+                 the config of this device"
+            }
+        };
+        let count = packets(incoming.refused);
+        let seen = format!("{count} from peers refused by this device");
+        all.push(note(about, seen, advice));
     }
     if outgoing.refused > 0 {
-        all.push(note(
-            about,
-            format!(
-                "{} to peers refused by this device",
-                packets(outgoing.refused)
-            ),
-            "nothing, unless a program here should reach a peer and cannot. Then add a rule to \
-             the config of both devices",
-        ));
+        let advice = match is_managed {
+            true => {
+                "nothing, unless a program here should reach a peer and cannot. Then ask the admin"
+            }
+            false => {
+                "nothing, unless a program here should reach a peer and cannot. Then add a rule \
+                 to the config of both devices"
+            }
+        };
+        let count = packets(outgoing.refused);
+        let seen = format!("{count} to peers refused by this device");
+        all.push(note(about, seen, advice));
     }
     if all.is_empty() {
         all.push(good(about, "no packet was refused by this device"));
@@ -340,8 +409,20 @@ fn rules(status: &Status) -> Vec<Finding> {
     all
 }
 
-fn losses(status: &Status) -> Vec<Finding> {
+fn losses(status: &Status, is_managed: bool) -> Vec<Finding> {
     let dropped = &status.packets.dropped;
+    let (not_ours, old_keys) = match is_managed {
+        true => (
+            "nothing: they are thrown away. If there are many, tell the admin",
+            "nothing: a few are normal after a restart or a changed clock, and all are thrown \
+             away. If there are many, somebody sends rubbish",
+        ),
+        false => (
+            "check which address and which networks the configs of the peers give this device",
+            "nothing: a few are normal after a restart or a changed clock, and all are thrown \
+             away. If there are many, a config somewhere has an old key, or somebody sends rubbish",
+        ),
+    };
     let kinds = [
         (
             dropped.no_path,
@@ -371,13 +452,12 @@ fn losses(status: &Status) -> Vec<Finding> {
         (
             dropped.not_for_this_device,
             "arrived, but for an address that this device neither has nor publishes",
-            "check which address and which networks the configs of the peers give this device",
+            not_ours,
         ),
         (
             dropped.not_decryptable,
             "arrived, but could not be decrypted",
-            "nothing: a few are normal after a restart or a changed clock, and all are thrown \
-             away. If there are many, a config somewhere has an old key, or somebody sends rubbish",
+            old_keys,
         ),
         (
             dropped.unreadable,
@@ -445,7 +525,14 @@ mod tests {
     fn healthy() -> Status {
         let page = include_str!("../../../contracts/local-ipc/README.md");
         let (_, rest) = page.split_once("```json").unwrap();
-        Status::from_json(rest.split_once("```").unwrap().0).unwrap()
+        let mut status = Status::from_json(rest.split_once("```").unwrap().0).unwrap();
+        // The example does not change with each release.
+        status.agent.release = env!("CARGO_PKG_VERSION").into();
+        status
+    }
+
+    fn found(status: &Status) -> Vec<Finding> {
+        findings(status, None, &Places::default())
     }
 
     /// Changes something and returns what is no longer good, as "LEVEL about: seen, advice".
@@ -453,7 +540,7 @@ mod tests {
         let mut status = healthy();
         status.packets = Default::default();
         change(&mut status);
-        findings(&status)
+        found(&status)
             .into_iter()
             .filter(|finding| finding.level != Level::Good)
             .map(|f| {
@@ -691,6 +778,60 @@ mod tests {
         assert_eq!(found.len(), 7);
     }
 
+    /// They have no config file, and other people's devices are not theirs to change.
+    #[test]
+    fn members_of_a_space_are_not_sent_to_a_config_file() {
+        let clash = |overlap| Clash {
+            network: "10.77.0.0/16".into(),
+            interface: Some("eth7".into()),
+            overlap,
+        };
+        let kinds = [
+            RelayProblemKind::Unreachable,
+            RelayProblemKind::Silent,
+            RelayProblemKind::NotProven,
+            RelayProblemKind::TlsFailed,
+            RelayProblemKind::NotARelay,
+            RelayProblemKind::LoginRefused,
+        ];
+        let not_connected = kinds.map(|kind| RelayState::NotConnected {
+            for_seconds: 60,
+            problem: Some(RelayProblem {
+                kind,
+                text: "words of the agent".into(),
+            }),
+        });
+        let states = [vec![RelayState::Unknown], not_connected.into()].concat();
+        let state = phase::tests::state(meshnet_telemetry::Phase::Connected, None);
+        for with_peers in [true, false] {
+            for relay in &states {
+                let mut status = healthy();
+                status.relay.as_mut().unwrap().state = relay.clone();
+                let overlaps = [Overlap::Same, Overlap::InsideOurs, Overlap::AroundOurs];
+                status.clashes = Some(overlaps.map(clash).into());
+                status.packets.incoming.refused = 1;
+                status.packets.outgoing.refused = 1;
+                status.packets.dropped.not_for_this_device = 1;
+                status.packets.dropped.not_decryptable = 1;
+                status.peers[0].last_answer_seconds = None;
+                status.peers[0].path = None;
+                status.peers.truncate(usize::from(with_peers));
+                let report = report(&findings(&status, Some(&state), &Places::default()));
+                for wrong in [
+                    "config",
+                    "[[peers]]",
+                    "add a",
+                    "--",
+                    "path_id",
+                    "virtual network and",
+                ] {
+                    assert!(!report.contains(wrong), "{wrong}: {report}");
+                }
+                assert!(report.contains("ask the admin"), "{report}");
+            }
+        }
+    }
+
     #[test]
     fn a_refused_config_and_another_release_are_mentioned() {
         let refused = after(|s| s.agent.config_refused = true);
@@ -704,7 +845,7 @@ mod tests {
         let mut status = healthy();
         status.agent.config_refused = true;
         status.peers[0].last_answer_seconds = Some(90);
-        let report = report(&findings(&status));
+        let report = report(&found(&status));
         assert!(report.ends_with("\n\n2 problems found"), "{report}");
         assert!(report.contains("\nPROBLEM  server     last answered 1 min 30 s ago\n"));
     }

@@ -1,0 +1,220 @@
+# Makes the installers, and tries them on computers that are thrown away afterwards: these give
+# administrator rights, and nobody else needs them. tests/install/README.md says what is tried.
+name: installers
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, feature/installed]
+    paths:
+      - .github/workflows/installers.yml
+      - Cargo.*
+      - apps/**
+      - crates/**
+      - packaging/**
+      - tests/install/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash # also stops if the left side of a pipe fails
+
+env:
+  CARGO_TERM_COLOR: never
+  # What is out there. An upgrade begins with it.
+  OLD: 1b8753595832436dbfbebbc0c690bf80acf9d4b9
+
+jobs:
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.version }}
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.version }}
+          cache-on-failure: true
+      - name: The driver of the network card
+        run: |
+          mkdir -p logs downloads
+          curl -sSfL -o downloads/wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
+          echo '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51 *downloads/wintun.zip' | sha256sum -c
+          powershell.exe -NoProfile -Command 'Expand-Archive downloads/wintun.zip downloads'
+      - id: old
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: old
+          key: old-${{ matrix.version }}-${{ env.OLD }}
+      - name: The version before
+        if: steps.old.outputs.cache-hit != 'true'
+        run: |
+          git fetch -q --depth 1 origin "$OLD"
+          git worktree add -q ../before "$OLD"
+          (cd ../before && cargo build --release --locked -p meshnet-agent -p meshnet-cli) 2>&1 | tee logs/build-old.txt
+          ../before/packaging/build.sh windows-x64 ../before/target/release downloads/wintun/bin/amd64/wintun.dll
+          cp -r ../before/target/MeshNet-trio/windows-x64 old
+      - if: steps.old.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: old
+          key: old-${{ matrix.version }}-${{ env.OLD }}
+      - name: Build
+        run: |
+          cargo build --release --locked -p meshnet-agent -p meshnet-cli -p meshnet-desktop 2>&1 | tee logs/build.txt
+          cargo build --release --locked -p meshnet-control -p meshnet-relay 2>&1 | tee -a logs/build.txt
+          cargo build --release --locked -p meshnet-agent --example visitor 2>&1 | tee -a logs/build.txt
+      - id: made
+        name: The installer, and one whose agent does not start
+        run: |
+          mkdir broken
+          cp target/release/meshnet.exe target/release/meshnet-app.exe broken
+          echo 'no program' > broken/meshnet-agent.exe
+          for programs in target/release broken; do
+            [ "$programs" = broken ] && to=broken || to=target/packages
+            powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging/windows/build.ps1 \
+              -Programs "$programs" -Wintun downloads/wintun/bin/amd64/wintun.dll -To "$to" 2>&1 | tee -a logs/package.txt
+          done
+      - name: The installer without rights
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File packaging/windows/test.ps1 \
+            -App target/release/meshnet-app.exe 2>&1 | tee logs/without-rights.txt
+      - name: The installer for real
+        if: ${{ !cancelled() && steps.made.outcome == 'success' }}
+        timeout-minutes: 15
+        env:
+          MESHNET_DISPOSABLE_COMPUTER: "yes"
+        run: |
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/install/windows.ps1 \
+            -Programs target/release -Setup target/packages/MeshNet-Setup.exe -Old old \
+            -Broken broken/MeshNet-Setup.exe -Logs logs/trial 2>&1 | tee logs/trial.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: logs-${{ matrix.version }}
+          path: logs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.version == 'windows-2025'
+        with:
+          name: MeshNet-Setup
+          path: target/packages/MeshNet-Setup.exe
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [macos-15, macos-26]
+    runs-on: ${{ matrix.version }}
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.version }}
+          cache-on-failure: true
+      - id: old
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: old
+          key: old-${{ matrix.version }}-${{ env.OLD }}
+      - name: The version before
+        if: steps.old.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p logs
+          git fetch -q --depth 1 origin "$OLD"
+          git worktree add -q ../before "$OLD"
+          (cd ../before && cargo build --release --locked -p meshnet-agent -p meshnet-cli) 2>&1 | tee logs/build-old.txt
+          ../before/packaging/build.sh macos-arm64 ../before/target/release
+          cp -R ../before/target/MeshNet-trio/macos-arm64 old
+      - if: steps.old.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: old
+          key: old-${{ matrix.version }}-${{ env.OLD }}
+      - name: Build
+        run: |
+          mkdir -p logs
+          cargo build --release --locked -p meshnet-agent -p meshnet-cli -p meshnet-desktop 2>&1 | tee logs/build.txt
+          cargo build --release --locked -p meshnet-control -p meshnet-relay 2>&1 | tee -a logs/build.txt
+          cargo build --release --locked -p meshnet-agent --example visitor 2>&1 | tee -a logs/build.txt
+      - id: made
+        name: The package, and one whose agent does not work
+        run: |
+          mkdir broken
+          cp target/release/meshnet target/release/meshnet-app broken
+          echo 'int main(void) { return 1; }' | cc -arch arm64 -x c -o broken/meshnet-agent -
+          packaging/macos/build.sh broken 2>&1 | tee logs/package.txt
+          mv target/packages/MeshNet.pkg broken
+          packaging/macos/build.sh target/release 2>&1 | tee -a logs/package.txt
+      - name: The package without rights
+        run: packaging/macos/test.sh 2>&1 | tee logs/without-rights.txt
+      - name: What the app says to macOS
+        run: cargo test --locked -p meshnet-desktop --lib 2>&1 | tee logs/app.txt
+      - name: The package for real
+        if: ${{ !cancelled() && steps.made.outcome == 'success' }}
+        timeout-minutes: 15
+        env:
+          MESHNET_DISPOSABLE_COMPUTER: "yes"
+        run: |
+          tests/install/macos.sh target/release target/packages/MeshNet.pkg old broken/MeshNet.pkg \
+            logs/trial 2>&1 | tee logs/trial.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: logs-${{ matrix.version }}
+          path: logs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.version == 'macos-26'
+        with:
+          name: MeshNet-pkg
+          path: target/packages/MeshNet.pkg
+
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true
+      - name: Build
+        run: |
+          mkdir -p logs
+          cargo build --release --locked -p meshnet-agent -p meshnet-cli 2>&1 | tee logs/build.txt
+          cargo build --release --locked -p meshnet-control -p meshnet-relay 2>&1 | tee -a logs/build.txt
+          cargo build --release --locked -p meshnet-agent --example visitor 2>&1 | tee -a logs/build.txt
+      - id: made
+        name: The archive
+        run: packaging/linux/build.sh target/release 2>&1 | tee logs/package.txt
+      - name: The archive without rights
+        run: packaging/linux/test.sh 2>&1 | tee logs/without-rights.txt
+      - name: The archive for real
+        if: ${{ !cancelled() && steps.made.outcome == 'success' }}
+        timeout-minutes: 15
+        env:
+          MESHNET_DISPOSABLE_COMPUTER: "yes"
+        run: |
+          tests/install/linux.sh target/release target/packages/meshnet-linux-x64.tar.gz logs/trial 2>&1 |
+            tee logs/trial.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: logs-linux
+          path: logs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: meshnet-linux-x64
+          path: target/packages/meshnet-linux-x64.tar.gz

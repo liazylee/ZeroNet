@@ -10,7 +10,8 @@ path = "src/main.rs"
 
 [dependencies]
 meshnet-telemetry = { version = "0.2.0", path = "../../crates/telemetry" }
-tokio = { version = "1.55.1", features = ["macros", "rt"] }
+serde_json = "1"
+tokio = { version = "1.55.1", features = ["macros", "rt", "time"] }
 
 [dev-dependencies]
 tokio = { version = "1.55.1", features = ["rt-multi-thread", "sync"] }

@@ -23,7 +23,7 @@ A client that has not taken all of it after two seconds is cut off, and the docu
 | macOS | the same at `/var/run/meshnet/agent.sock` | every local user |
 | Windows | named pipe `\\.\pipe\ProtectedPrefix\Administrators\MeshNet\agent`, from server to client only | every local user; no other computer |
 
-`meshnet-agent run <config> --socket <place>` moves it. An agent started with `connect` always uses the usual place, and answers only while it has a system card and a valid lease. For the service this is the same, and its second place always answers.
+`meshnet-agent run <config> --socket <place>` moves it. An agent started with `connect` always uses the usual place, and answers only while it has a system card and a valid lease. The service opens the door at any time, but while nothing passes it closes it at once: the document is empty. Take that for "not connected", and ask at its second place, which always answers.
 
 On Windows, open the pipe **for reading only** (`GENERIC_READ`), or you get "access denied" (5). If all ends are busy (231), wait a moment and try again.
 "Not found", and on Linux also "connection refused", mean that no agent is running.
@@ -147,15 +147,15 @@ How a program tells the service to join, leave or pause, and asks for its state.
 | macOS | Unix stream socket `/var/run/meshnet/control.sock`, mode 0666 | every local user | root, and whoever sits at the computer: the owner of `/dev/console` |
 | Linux | `/run/meshnet/control.sock`, mode 0666 | every local user | root |
 
-`meshnet-agent service <folder> --socket <place> --commands <place>` moves both. On Windows, connect with "identification" as the highest impersonation level, or whoever answers could act in your name.
+`meshnet-agent service <folder> --socket <place> --commands <place>` moves both. Whoever runs the service may change something too. That is root, except in a test. A line that is too long, or is no command, is answered with `not_understood`; who sends none within the two seconds gets no answer. On Windows, connect with "identification" as the highest impersonation level, or whoever answers could act in your name.
 
 | Line | What happens |
 |---|---|
 | `{"do":"look"}` | Nothing |
-| `{"do":"join","key":"mesh.example.org/AQ...","name":"desk"}` | Joins the space. One that is in use already stays until the new one lets this device in. `key` can be a [space key](../device-sync/README.md#the-space-key) or a join line. Without `name`, the device takes the name of the computer. The answer comes when the key is written down, not when the device is in |
-| `{"do":"use","space":"3f0a..."}` | The same with a space from the list `spaces` |
-| `{"do":"leave"}` | Forgets the space in use, or with `"space":"3f0a..."` another one from the list. The keys of the device stay |
-| `{"do":"pause"}` | Nothing passes until `resume`, or until the service starts again |
+| `{"do":"join","key":"mesh.example.org/AQ...","name":"desk"}` | Joins the space. One that is in use already stays until the new one lets this device in. `key` can be a [space key](../device-sync/README.md#the-space-key) or a join line. Without `name`, the device takes the name of the computer, or a word for its system and four digits of its fingerprint if that name has no usable letters. During a pause the device joins, and the pause stays. The answer comes when the key is written down, not when the device is in |
+| `{"do":"use","space":"3f0a..."}` | The same with a space from the list `spaces`. The one in use stays as it is, and one that is joining is called off, also if that is the same space at another address |
+| `{"do":"leave"}` | Forgets the space in use, or with `"space":"3f0a..."` another one from the list. The keys of the device stay. A space that is joining takes the place of the one in use at once, and a pause ends |
+| `{"do":"pause"}` | Nothing passes until `resume`, or until the service starts again. A restart of the computer does that. On Windows, shutting down and switching on again may not: Windows can put a service to sleep in place of ending it |
 | `{"do":"resume"}` | |
 
 The answer to each of them:
@@ -180,11 +180,11 @@ The answer to each of them:
 
 | Field | Meaning |
 |---|---|
-| `refused` | `null`, or `{"kind": "not_allowed", "text": "..."}` if nothing was changed. The kinds: `not_allowed`, `bad_key`, `bad_name`, `no_space`, `unknown_space`, `not_understood`, `failed` |
+| `refused` | `null`, or `{"kind": "not_allowed", "text": "..."}` if nothing was changed. The kinds: `not_allowed`, `bad_key`, `bad_name`, `no_space`, `unknown_space`, `not_understood`, `failed`. Later there may be others: show the text |
 | `may_change` | Whether whoever asked may do more than look |
 | `phase` | See below |
 | `why` | For people, may be `null`. The words may change |
-| `space` | The one in use, `null` if there is none. `id`: the first 16 digits of its server key. `name` is `null` until the control server has answered |
+| `space` | The one in use, `null` if there is none. `id`: the first 16 digits of its server key. `name` is `null` until the control server has let this device in once. Until then, `server` is what people can call it by |
 | `joining` | `null`, or `{"space": {...}, "phase": "waiting", "for_seconds": 3, "why": "..."}`: a space that takes the place of the one in use as soon as it lets this device in. Its phase is `connecting`, `waiting`, `refused` or `failed`. Without a space in use, the new one is `space` from the beginning |
 | `spaces` | All that this device remembers, also those two |
 | `device.fingerprint` | For the admin to compare. `null` until the device has keys |
@@ -193,12 +193,12 @@ The answer to each of them:
 | `phase` | Meaning |
 |---|---|
 | `no_space` | Waits for `join` |
-| `connecting` | Asks the control server for the first time. If that fails, `why` says how, and it goes on trying |
+| `connecting` | Asks the control server for the first time since it started or since the last `join`, `use` or `resume`. If that fails, or there is no answer after five seconds, `why` says so, and it goes on trying |
 | `waiting` | The admin has to approve this device |
 | `connected` | Packets can pass. Whether others answer is in `status` |
 | `paused` | |
 | `cut_off` | The control server was silent until the lease ended. Nothing passes until it answers |
 | `refused` | The admin has rejected or removed this device. It asks again each minute |
-| `failed` | Something on this computer is in the way. It tries again by itself |
+| `failed` | Something on this computer is in the way, or the control server says something that this device cannot use. It tries again by itself. If `space` is `null`, the service cannot read its own files. Then `spaces` is empty, though the file may have some |
 
 The space key is a secret and is in no answer. Names come from other people, as in the document above. A reader must accept new fields, and treat a phase that it does not know as a problem with the text in `why`.

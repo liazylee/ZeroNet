@@ -38,13 +38,13 @@ You type `meshnet status`.
 2. **Listen.** You say nothing. The agent does not even look whether you do. It hands you one document and closes the door.
 3. **Read.** The document is plain text in the format JSON. `meshnet` turns it into words. `meshnet status --json` shows it as it came.
 
-If nobody opens the door, the agent is not running, and that is an answer too.
+If nobody opens the door, the agent is not running, and that is an answer too. An agent that runs as a [service](13-service-and-commands.md) has a second door, which always opens. Through it, `meshnet` learns what the service waits for while nothing passes.
 
 ### Why the agent never listens to you
 
 The agent runs as root and holds your secret keys. Everything it reads from others is a chance to attack it. So it reads nothing here. A program that talks to it is not refused, and not even heard.
 
-That is also why there is no `meshnet stop` yet. Commands need a check of who is asking. This comes when commands come.
+Commands such as `meshnet join` need a check of who is asking. They have a [door of their own](13-service-and-commands.md), and this one stays as it is.
 
 ### Why a crowd cannot disturb it
 
@@ -208,7 +208,7 @@ ping without them: 0 of 1000 lost, median 0.71 ms, longest 6.63 ms
 ping meanwhile:    0 of 1000 lost, median 0.66 ms, longest 1.49 ms
 open files of the agent before: 14, after: 14
 --- 3. The first agent is killed with kill -9 and started again
-    the agent is not running (nobody answers at /run/st9-crowd/agent.sock). What to do: meshnet diagnose --socket /run/st9-crowd/agent.sock
+    MeshNet is not running (nobody answers at /run/st9-crowd/agent.sock). What to do: meshnet diagnose --socket /run/st9-crowd/agent.sock
     the abandoned socket was replaced, and the new agent answers
     stopped properly, it takes its socket with it
 RESULT: PASS
@@ -287,16 +287,16 @@ Without traffic the encrypted session ends after three minutes, and the agent ma
 cargo run -q -p meshnet-cli -- diagnose
 ```
 
-No agent is running there. This is the answer after `cargo build`, in a copy of the repository at `/tmp/MeshNet`:
+No agent is running there. This is the answer on Linux:
 
 ```text
 PROBLEM  agent  not running: nobody answers at /run/meshnet/agent.sock
-                to do: start it: sudo /tmp/MeshNet/target/debug/meshnet-agent run <config>. If it runs already, its log says why it does not answer, or it was started with another --socket
+                to do: if MeshNet is installed here, start it: sudo systemctl start meshnet-agent. If it stops again, its log says why
 
 1 problem found
 ```
 
-If the agent has not been built, there is only its name: `sudo meshnet-agent run <config>`.
+With `--socket <place>` you mean an agent that somebody has started by hand, so the advice is `sudo meshnet-agent run <config> --socket <place>`, with the whole path of the program if it lies beside `meshnet`.
 
 ### For scripts
 
@@ -305,21 +305,22 @@ If the agent has not been built, there is only its name: `sudo meshnet-agent run
 | 0 | Good. For `status` and `peers`: the agent has answered |
 | 1 | `diagnose` found a problem, or the answer could not be used, or it could not be written, such as to a full disk |
 | 2 | Wrong usage |
-| 3 | The agent is not running |
+| 3 | Nobody answers: the agent is not running |
+| 4 | A [service](13-service-and-commands.md) runs, but nothing passes, such as while it waits for the admin |
 
 A reader that leaves early, as in `meshnet peers | head -1`, changes nothing about the code. Neither does an error message that nobody can read.
 
-`--json` prints the agent's own document; [the contract](../../contracts/local-ipc/README.md) explains every field. `--socket <place>` asks an agent that was started with the same option. You need that only for several agents that share one file system, as in our demos.
+`--json` prints the agent's own document, and nothing if there is none; [the contract](../../contracts/local-ipc/README.md) explains every field. `--socket <place>` asks an agent that was started with the same option. You need that only for several agents that share one file system, as in our demos.
 
 ### The tests
 
-On Linux or Windows:
+On Linux, Windows or macOS:
 
 ```sh
 cargo test -p meshnet-telemetry -p meshnet-cli -p meshnet-agent
 ```
 
-Expect 81 passes on Linux. On Windows it is 74. Two are only about what Windows lacks. Nine are not for Windows, six of them about socket files. On a Mac nobody has run them yet; we expect 78, as it has the socket files but cannot be a gateway.
+Expect 164 passes on Linux, 166 on Windows and 158 on a Mac, all seen on 2026-12-31. Each system has tests of its own, such as those about socket files, or about the installation on Windows. This includes the tests of the [service](13-service-and-commands.md).
 
 ## 5. What works, what doesn't, what is unproven
 
@@ -346,7 +347,7 @@ Expect 81 passes on Linux. On Windows it is 74. Two are only about what Windows 
 
 **Does not work yet:**
 
-- **No commands.** You cannot stop, restart or change the agent with `meshnet`. It only asks.
+- **Commands are only for the service.** An agent that was started with `run` or `connect` cannot be told anything.
 - **Counters begin at the start of the agent.** "3 packets refused" may have been an hour ago. Ask twice to see whether a number grows.
 - **It does not say who was refused**, or which rule was missing. The numbers are for all peers together.
 - **Only IPv4 networks are compared**, and only what is in this computer's routing tables. A clash on the server's side is seen only by the server.
@@ -361,7 +362,7 @@ Expect 81 passes on Linux. On Windows it is 74. Two are only about what Windows 
 - **Antivirus programs** may not like the pipe.
 - **Suggested commands on Windows.** The quotes follow the rules of its two shells, but nobody has typed such a command there.
 - **macOS.** The agent runs there since the end of 2026, but nobody has asked it with `meshnet`.
-- **An agent that [joined through a control server](10-managed-connections.md).** It answers too, as tried once on Linux and Windows, except with `--probe`, while it waits for approval, and after its lease has ended. Then `meshnet` says that it is not running. No automatic test covers this.
+- **An agent that joined with `meshnet-agent connect`.** It answers too, as tried once on Linux and Windows, except with `--probe`, while it waits for approval, and after its lease has ended. Then `meshnet` says that it is not running. No automatic test covers this. The service is tested, and answers always.
 - **Several hundred devices.** The document then becomes larger than the system's buffers. Tested only with one made-up large document.
 - **Computers with very many routes.** Reading them took less than a millisecond here.
 

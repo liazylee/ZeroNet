@@ -15,6 +15,7 @@ members = [
     "apps/agent",
     "apps/control",
     "apps/cli",
+    "apps/desktop",
 ]
 
 [workspace.package]

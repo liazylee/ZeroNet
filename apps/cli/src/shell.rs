@@ -2,21 +2,50 @@
 
 use std::env::{consts::EXE_SUFFIX, current_exe};
 
-use meshnet_telemetry::{Location, printable};
+use meshnet_telemetry::printable;
+
+use crate::Places;
 
 /// Asks the same agent as this run of the program did.
-pub fn meshnet_diagnose(place: &Location) -> String {
-    format!("meshnet diagnose{}", socket_option(place))
+pub fn meshnet(command: &str, places: &Places) -> String {
+    format!("meshnet {command}{}", options(places))
 }
 
-/// With a space in front. Empty for the usual place, which needs no option.
-pub fn socket_option(place: &Location) -> String {
-    if *place == Location::default() {
+/// The same for a command that changes something, for whoever may not do that.
+pub fn meshnet_as_admin(command: &str, places: &Places, may_change: bool) -> String {
+    let sudo = if may_change || cfg!(windows) {
+        ""
+    } else {
+        "sudo "
+    };
+    format!("{sudo}{}", meshnet(command, places))
+}
+
+/// With a space in front. Empty for the usual places, which need no option.
+fn options(places: &Places) -> String {
+    let commands = places.commands.as_ref().map(|place| {
+        let place = word(&place.to_string()).unwrap_or_else(|| "<place>".into());
+        format!(" --commands {place}")
+    });
+    socket_option(places) + &commands.unwrap_or_default()
+}
+
+pub fn socket_option(places: &Places) -> String {
+    let Some(place) = &places.status else {
         return String::new();
-    }
+    };
     let place = word(&place.to_string()).unwrap_or_else(|| "<place>".into());
     format!(" --socket {place}")
 }
+
+/// Starts the service of an installation, for whoever may.
+pub const START_THE_SERVICE: &str = if cfg!(windows) {
+    "sc.exe start MeshNet"
+} else if cfg!(target_os = "macos") {
+    "sudo launchctl kickstart system/net.meshnet.agent"
+} else {
+    "sudo systemctl start meshnet-agent"
+};
 
 /// Calls the agent's program by its whole path if it lies beside this one, as after
 /// `cargo build`: no shell would find it there, and sudo even less.
@@ -93,14 +122,28 @@ mod tests {
 
     #[test]
     fn only_another_place_than_the_usual_one_is_named() {
-        let usual = Location::default();
-        assert_eq!(meshnet_diagnose(&usual), "meshnet diagnose");
+        assert_eq!(meshnet("diagnose", &Places::default()), "meshnet diagnose");
         let elsewhere = |name: &str| {
             let folder = if cfg!(windows) { r"\\.\pipe\" } else { "/tmp/" };
             let place = OsString::from(format!("{folder}{name}"));
-            meshnet_diagnose(&place.try_into().unwrap())
+            Some(place.try_into().unwrap())
         };
-        assert!(elsewhere("st9").ends_with("st9"));
-        assert_eq!(elsewhere("\n"), "meshnet diagnose --socket <place>");
+        let mut places = Places {
+            status: elsewhere("st9"),
+            commands: elsewhere("st15"),
+        };
+        let both = meshnet("spaces", &places);
+        assert!(
+            both.contains("st9 --commands ") && both.ends_with("st15"),
+            "{both}"
+        );
+        places = Places {
+            status: elsewhere("\n"),
+            commands: None,
+        };
+        assert_eq!(
+            meshnet("diagnose", &places),
+            "meshnet diagnose --socket <place>"
+        );
     }
 }

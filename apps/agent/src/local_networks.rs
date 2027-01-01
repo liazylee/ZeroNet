@@ -1,7 +1,11 @@
 //! The networks this computer can already reach without us, read from its routing
 //! tables. Our virtual network and routes to LANs behind a gateway must not hide them.
 
-use std::{collections::BTreeSet, io, net::IpAddr};
+use std::{
+    collections::BTreeSet,
+    io,
+    net::{IpAddr, Ipv4Addr},
+};
 
 use meshnet_engine::Prefix;
 use route_manager::{Route, RouteManager};
@@ -54,6 +58,20 @@ pub fn local_networks(own_card: &str) -> io::Result<Vec<LocalNetwork>> {
     let mut all = all_networks()?;
     all.retain(|network| network.interface.as_deref() != Some(own_card));
     Ok(tidy(all))
+}
+
+/// Every network except ours, while we may have the card. `ours` is its address.
+pub fn networks_of_others(ours: Option<Ipv4Addr>) -> io::Result<Vec<LocalNetwork>> {
+    #[allow(unused_mut)]
+    let mut networks = local_networks(crate::card::NAME)?;
+    // Darwin lists it on the loopback interface, as if it were somebody else's.
+    #[cfg(target_os = "macos")]
+    if let Some(ours) = ours {
+        utun::without_self(&mut networks, ours);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = ours;
+    Ok(networks)
 }
 
 /// What the system sends into the card `own_card`.

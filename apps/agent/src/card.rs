@@ -189,6 +189,13 @@ mod real {
         }
     }
 
+    /// By this number, Windows knows the network again when the card is made anew. With a random
+    /// one, each start would add another network to the list that Windows keeps for ever, and
+    /// what somebody has chosen for it, such as "private", would be lost. There is only one card
+    /// at a time, so one number is enough. It means nothing, and must never change.
+    #[cfg(windows)]
+    const IDENTITY: u128 = 0x6d65_7368_6e65_4774_8a5e_30c1_92f7_b64d;
+
     /// The driver comes from a DLL that runs inside our process with all our
     /// rights. So it is taken from one exact place, never from a search that
     /// could find somebody else's file first.
@@ -197,7 +204,7 @@ mod real {
         let program = std::env::current_exe()
             .map_err(|error| format!("cannot find out where this program is: {error}"))?;
         let dll = wintun_beside(&program)?;
-        Ok(builder.wintun_file(dll))
+        Ok(builder.wintun_file(dll).device_guid(IDENTITY))
     }
 
     #[cfg(windows)]

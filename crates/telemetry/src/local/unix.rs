@@ -19,6 +19,11 @@ pub const USUAL_PLACE: &str = if cfg!(target_os = "macos") {
 } else {
     "/run/meshnet/agent.sock"
 };
+pub const USUAL_PLACE_FOR_COMMANDS: &str = if cfg!(target_os = "macos") {
+    "/var/run/meshnet/control.sock"
+} else {
+    "/run/meshnet/control.sock"
+};
 
 /// What the system's address structure can hold, without the zero at the end.
 const LONGEST_PATH: usize = if cfg!(target_os = "linux") { 107 } else { 103 };
@@ -65,14 +70,48 @@ impl Listener {
             file: made.id,
         };
         // Connecting needs the right to write. Until this line only we have it. What
-        // others write is never read.
+        // others write is never read, or judged by who they are.
         made.set_mode(0o666).map_err(failed)?;
         Ok(listener)
+    }
+
+    /// The same: here the client's user decides, see [`may_change`].
+    pub(super) fn bind_for_commands(location: &Location) -> Result<Self, BindError> {
+        Self::bind(location)
     }
 
     pub(super) async fn accept(&mut self) -> io::Result<Client> {
         self.socket.accept().await.map(|(client, _)| client)
     }
+}
+
+/// Whether whoever connected may do more than look. The system says who it is, and nobody can
+/// pretend to be somebody else.
+pub fn may_change(client: &Client) -> bool {
+    client.peer_cred().is_ok_and(|who| {
+        is_in_charge(
+            who.uid(),
+            rustix::process::geteuid().as_raw(),
+            at_the_computer(),
+        )
+    })
+}
+
+/// `ours` is who runs the service. That is root, except in a test, and could change everything
+/// without asking us.
+fn is_in_charge(user: u32, ours: u32, at_the_computer: Option<u32>) -> bool {
+    const ROOT: u32 = 0;
+    user == ROOT || user == ours || Some(user) == at_the_computer
+}
+
+/// macOS gives the console to whoever is logged in at the screen, and to root if nobody is.
+/// On Linux nobody but root is in charge.
+fn at_the_computer() -> Option<u32> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let console = fs::metadata("/dev/console").ok()?;
+    Some(console.uid())
 }
 
 impl Drop for Listener {
@@ -205,6 +244,10 @@ pub async fn connect(place: &OsStr) -> io::Result<UnixStream> {
     UnixStream::connect(place).await
 }
 
+pub async fn connect_for_commands(place: &OsStr) -> io::Result<UnixStream> {
+    connect(place).await
+}
+
 /// The waiting line of the socket is full.
 pub fn is_busy(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock
@@ -240,6 +283,7 @@ mod tests {
         folder
     }
 
+    #[cfg(target_os = "linux")]
     fn mode(path: &Path) -> u32 {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
@@ -320,6 +364,20 @@ mod tests {
             println!("{}: faster {faster} times", appears.display());
         }
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn only_root_and_whoever_sits_at_a_mac_are_in_charge() {
+        const NOBODY: u32 = 65534;
+        for (user, at_the_computer, expected) in [
+            (0, None, true),
+            (NOBODY, None, false),
+            (501, Some(501), true),
+            (502, Some(501), false),
+        ] {
+            assert_eq!(is_in_charge(user, 0, at_the_computer), expected, "{user}");
+        }
+        assert_eq!(at_the_computer().is_some(), cfg!(target_os = "macos"));
     }
 
     #[tokio::test]
