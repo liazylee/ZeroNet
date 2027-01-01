@@ -9,6 +9,7 @@ Self-hosted mesh VPN in Rust: agent, CLI, desktop app, control server, relay. A 
 | Which program or crate does what, entry points, **invariants**, constants, files on disk | `docs/dev/architecture.md` |
 | Why is it so, what was rejected | `docs/dev/decisions.md` (numbers such as 0015 in comments point there) |
 | Is this a known limit | `docs/dev/limits.md` |
+| Direct paths: what others do, before and after, trials to do | `docs/dev/connectivity.md` |
 | How to test, known failures, lab, traps, measured results | `docs/dev/testing.md` |
 | Messages and formats | `contracts/{device-sync,admin-api,local-ipc}/README.md` (binding; tests read `local-ipc`) |
 | Operating a server, commands, error messages | `docs/guide/3-服务器手册.md`, `docs/guide/2-使用手册.md` |

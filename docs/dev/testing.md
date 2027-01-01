@@ -52,6 +52,8 @@ About the lab and the systems:
 - Bridged traffic can pass through the router's firewall (`br_netfilter`).
 - The WSL kernel has no `netem`; lose packets with `numgen random mod 100 < 5 drop`. Its clock jumps: measure with `/proc/uptime`. WSL ends when no session is open, and the device in it goes offline.
 - `pkill` in one network namespace hits programs in the others.
+- For a second or two after a network card appears, IPv6 looks for duplicates and answers slowly. The first round trips in the lab are wrong by that.
+- Tokio's pretended clock runs ahead while a real socket connects. Measure that with the real one.
 - Two fixed durations that should overlap will one day not. Let one end the other. The demos are about time: run a failed one again by itself before you believe it.
 - For a Windows pipe, "written" means "accepted". Cut the connection, or Windows goes on delivering from our memory.
 - `SocketBindDeny=` is accepted and ignored by Ubuntu 24.04. Use `IPAddressDeny=`.
@@ -78,6 +80,7 @@ Long record: `git show docs-archive-2027-01-01:records/acceptance/managed-trio.m
 | 2027-01-01, GitHub | installers on Windows Server 2022/2025, macOS 15/26, Ubuntu 24.04 | all pass; eight problems found and repaired on the way |
 | Lab | relay 1.0 Gbit/s, direct 0.84, gateway 0.7–0.8 (one fast computer with itself) | a 40 MB download survives a cut of 8 s with a pause of 1.6 s; 27 GB in 260 s |
 | 2027-01-01, lab | the Linux programs in the root folders of Debian 11–13, Ubuntu 20.04–24.04, Rocky 8–9, Alpine, OpenWrt, busybox (the lab's kernel, no systemd) | with musl the service answers on all 11, in 2.3 MB of memory; with glibc on 5, in 6 MB. Relay 1.1 instead of 1.4 Gbit/s, direct 870 instead of 940 Mbit/s |
+| 2027-01-01, lab, `feature/direct-paths` | seven situations between simulated routers, old and new build | direct after 0.65 instead of 3.5 s; IPv6 between two symmetric routers; 1.6 s without answers after a move. Table in [connectivity.md](connectivity.md#measured-in-the-lab) |
 | Lab | a third device joins during a download of 4.3 GB | longest silence 9 ms |
 | Lab | 18,683 packets captured in the middle | the known text 0 times |
 | Full test run, `db4fd1c` | `cargo test --workspace --no-fail-fast` | Linux 545 passed; Windows 538 passed, the 2 above failed |

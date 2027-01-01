@@ -4,7 +4,7 @@ State of 1.0, 2027-01-01. Delete a line when it is no longer true. The short lis
 
 ## Not proven
 
-- Devices behind **different real home routers**. All three trial devices were in one home network, Linux as WSL2 on the Windows computer. NAT was only simulated.
+- Devices behind **different real home routers**. All three trial devices were in one home network, Linux as WSL2 on the Windows computer. NAT, IPv6 between networks, moving to another network and routers that forward a port were only simulated. What to try: [connectivity.md](connectivity.md#to-be-tried-in-the-real-world).
 - **Installers 0.2.0 on Windows 10 and 11** and on the owner's Mac, opened by double click: warnings, pages, window at the end. Only Windows Server 2022/2025, macOS 15/26 and Ubuntu 24.04, by script.
 - **Restart** of a real computer with 0.2.0 (the Mac did reconnect, with 0.1.0. With FileVault nothing starts before somebody unlocks the disk). Sleep and wake, change of Wi-Fi.
 - 72 hours without stopping; the longest heavy run took about 4 minutes. More than three devices; hundreds only for the waiting of devices at the server (300).
@@ -35,7 +35,7 @@ State of 1.0, 2027-01-01. Delete a line when it is no longer true. The short lis
 - One permitted device could fill the flow table for everybody.
 
 **What others see**
-- Direct probes carry the sender's path id in clear. The relay sees who talks to whom, and the address lists. Cloudflare in front sees names, addresses, public keys and rules.
+- Direct probes carry the sender's path id in clear. The relay sees who talks to whom, and the address lists, which name all IPv4 addresses of a computer and its IPv6 address. So do all peers. Cloudflare in front sees names, addresses, public keys and rules.
 - Members of a space know the relay's address, and its DNS name shows it to everybody, also if the site is behind a proxy.
 
 **Gateway**
@@ -46,12 +46,14 @@ State of 1.0, 2027-01-01. Delete a line when it is no longer true. The short lis
 ## Does not work
 
 **Network**
-- IPv4 only. No names, only addresses. ICMP errors such as "packet too big" are dropped; the card has MTU 1280 everywhere.
-- On an IPv6 path with a link below 1360 bytes, full packets can be lost while the path counts as good.
-- Only one local address is offered, that of the card towards STUN or relay. The first address that answers wins, not the best one.
+- IPv4 only inside the virtual network; IPv6 only carries it. No names, only addresses. ICMP errors such as "packet too big" are dropped; the card has MTU 1280 everywhere.
+- If an IPv6 path becomes too narrow for full packets (1360 bytes) while it is in use, they can be lost while the path counts as good. Without a relay that is not checked at all.
+- Hard NAT with a strict one on the other side stays on the relay without IPv6 or a forwarded port. UPnP is not supported, so many home routers cannot be asked.
+- A router that forgets a mapping within 15 s breaks the path whenever nobody talks; the first packets after that are lost for up to 1.6 s.
+- A device whose address leads to the internet stays the same (another Wi-Fi with the same addresses) is not seen as moved. Then a dead relay connection takes up to 30 s.
 - If the clocks of *both* devices were set back, somebody with recordings can keep them apart.
-- A dead relay connection is noticed after up to 30 s; after an outage it can take about 25 s until it is tried again.
-- Probing costs about 40 MB a day for each direct peer. Too much for phones.
+- A relay connection that dies without a change of network is noticed after up to 30 s; after an outage it can take about 20 s until it is tried again.
+- While somebody talks, probing a direct path costs what it did before: twice a second. Quiet, about 3 MB a day for each peer.
 
 **Managed devices**
 - **Networks behind gateways are left out.** They work only with config files and `meshnet-agent run`, which is no service: it does not survive a restart, and an installed service then takes the card. Only Linux can be a gateway. What is missing stands in the [contract](../../contracts/device-sync/README.md#networks-behind-a-gateway).

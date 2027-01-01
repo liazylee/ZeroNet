@@ -6,7 +6,7 @@ Where things are, what must always hold, and which number lives where. Why it is
 
 | Program | Source | Runs on | Talks to |
 |---|---|---|---|
-| `meshnet-agent` | `apps/agent` | each device, as root / LocalSystem | control server (HTTPS, polls), relay (WebSocket in TLS), STUN and peers (one UDP socket), local clients |
+| `meshnet-agent` | `apps/agent` | each device, as root / LocalSystem | control server (HTTPS, polls), relay (WebSocket in TLS), STUN and peers (one UDP socket for IPv4, one for IPv6), the router only if `map_port` is on, local clients |
 | `meshnet` | `apps/cli` | each device, no rights | the agent's two local places |
 | `meshnet-app` | `apps/desktop` (wry web view, page in `page/`) | Windows, macOS, no rights | the agent's place for commands |
 | `meshnet-control` | `apps/control`, page in `apps/web-admin` (built into the program) | server, account `meshnet` | devices 127.0.0.1:8070 (TLS), admin's page 127.0.0.1:8071 and `/run/meshnet-admin/socket` |
@@ -39,7 +39,9 @@ Control: `server.rs` (`Server` has many `Network`s), `device.rs` (`find`: which 
 
 **Packet out:** card → queue → loop → `Engine::from_tun`: whose address, may we (sender's check, opens the flow), encrypt → best path. **Packet in:** path → `Engine::from_network`: decrypt proves the sender by tunnel key → inner source owned by that sender, destination is us or a network we publish → **our own rules** → card.
 
-**Path:** starts on the relay at once. Each side sends its address list over the relay, probes direct addresses, and moves up after 5 good probes, down after 2 s of silence. Each side decides for itself. STUN, probes and data share one UDP socket: bytes 4–7 are the STUN cookie, `MNP1` marks a probe, everything else is WireGuard.
+**Path:** starts on the relay at once. Each side sends its address list over the relay, probes direct addresses, and moves up after 5 good probes. From one direct address it moves to a better one, or to another that still answers when the first is silent, else back to the relay. Each side decides for itself. How often it asks depends on whether there is payload. STUN, probes and data share the UDP sockets: bytes 4–7 are the STUN cookie, `MNP1` marks a probe, everything else is WireGuard. Research, comparison and trials still to do: [connectivity.md](connectivity.md).
+
+**Another network:** `Endpoint` compares once a second which of our addresses leads to the internet, and two clocks that differ after a sleep. Then the relay client gets a new connection (at once if another address leads there, else if a ping is not answered within 3 s), STUN is asked, and every peer's `PathMachine` starts to search again.
 
 **Join:** key → `register` with HMAC `admission` made from the secret and the device's two public keys → approved at once, or pending until the admin approves with the fingerprint → snapshot → config → engine → card.
 
@@ -67,6 +69,8 @@ Identity and packets
 Paths
 - A list or a ping only suggests an address. Only an answer to our own fresh random ping moves the path.
 - Addresses of the virtual network, of published networks and loopback are excluded *before* the route exists, or the tunnel runs inside itself.
+- An IPv6 address is used only after pings as large as a full packet were answered, and only an address that has answered gets such pings.
+- The router is asked for a port only if somebody at this computer has said so. The control server cannot.
 
 Managed devices
 - Lease is counted from *before* the question, with a clock that runs during sleep (`CLOCK_BOOTTIME`, macOS `CLOCK_MONOTONIC`, Windows `GetTickCount64`). It is looked at before every packet. The new lease counts only when the new rules are in force.
@@ -100,12 +104,16 @@ This computer
 | Tunnel tick; session keys renewed; session without traffic ends | 250 ms; ~2 min; 3 min | `TICK_INTERVAL`, boringtun |
 | Peer without session tried again; call back after an old clock | 30–60 s; at most every 5 s | `engine.rs` |
 | Flow timeout; most flows | 10 min; 100,000 | `engine.rs` |
-| Probes: fast, slow; up after; down after | 0.5 s, 5 s; 5 good (then 10, 20, 40); 2 s | `path.rs` `PathConfig` |
+| Probes of the path in use: with payload, without for 10 s, unanswered | 0.5 s; 15 s; 0.5 s | `path.rs` `PathConfig` |
+| Probes of others while on the relay: first 10 s, then with payload, without | 0.5 s; 5 s; 15 s | `path.rs` |
+| Probes of others and of the relay while on a direct path | 30 s | `spare_interval` |
+| Up after; down after | 5 good ones 0.1 s apart (then 10, 20, 40, 0.5 s apart); 1.5 s from the first unanswered | `path.rs` |
 | Direct path lasts this long, penalty is forgotten | 60 s | `stable_after` |
-| Address list: repeated; size; new addresses | 10 s; 8; 16 at once, then one per 5 s | `path.rs`, `addresses.rs` |
+| Address list: repeated; size; new addresses | 10 s, growing to 60 s when quiet or direct; 8; 16 at once, then one per 5 s | `path.rs`, `addresses.rs` |
+| Looks for another network; at all cards | 1 s; 30 s | `endpoint.rs` |
 | Peer counts as gone | 20 s without an answer | `SILENT_AFTER` |
-| STUN: asked; address forgotten | 20 s; 60 s without an answer | `endpoint.rs` |
-| Relay: retry; ping; dead after; login within | 0.5–10 s plus a random part; 10 s; 30 s; 5 s | `relay_client.rs`, `relay_protocol.rs` |
+| STUN: asked; address forgotten | 20 s; 60 s without an answer, at once in another network | `endpoint.rs` |
+| Relay: retry; ping; dead after; login within | 0.5–10 s plus a random part; 10 s; 30 s, or 3 s when in doubt; 5 s | `relay_client.rs`, `relay_protocol.rs` |
 | Relay places; queue per device; looks at pairs and certificate | 1,000; 128 packets; 1 s | `apps/relay` |
 | Device asks; after a refusal | 5 s; 60 s | `managed.rs` |
 | Lease | 24 h (`lease_minutes = 1440`), 5 min to 30 days | `settings.rs` |

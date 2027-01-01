@@ -135,7 +135,7 @@ impl Probe {
         self.seal_as(kind, LEN, key, receiver)
     }
 
-    /// A ping as large as a full tunnel packet. Releases before 0.3 drop it without a word.
+    /// A ping as large as a full tunnel packet. Releases up to 0.2.0 drop it without a word.
     pub fn seal_full_ping(&self, key: &ProbeKey, receiver: &PeerId) -> Vec<u8> {
         self.seal_as(FULL_PING, FULL_LEN, key, receiver)
     }
