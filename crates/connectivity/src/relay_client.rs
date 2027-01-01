@@ -22,6 +22,7 @@ use tokio_tungstenite::{
 };
 
 use crate::{
+    addresses::local_ip_towards,
     endpoint::RelayConfig,
     identity::{Identity, PeerId},
     relay_protocol as protocol,
@@ -117,9 +118,13 @@ pub(crate) async fn run(
                 if events.send(Event::Connected(address)).await.is_err() {
                     return;
                 }
-                let _ = exchange(stream, &mut outgoing, &events, &doubts).await;
+                let end = exchange(stream, address, &mut outgoing, &events, &doubts).await;
                 if events.send(Event::Disconnected).await.is_err() {
                     return;
+                }
+                // The relay did not hang up, so it is not busy either.
+                if matches!(end, Ok(End::OtherNetwork)) {
+                    continue;
                 }
             }
             Err(why) => {
@@ -276,12 +281,22 @@ async fn log_in(
     }
 }
 
+/// Why a connection is over, if it did not fail.
+enum End {
+    Silent,
+    /// It belongs to a network in which this computer is no more.
+    OtherNetwork,
+}
+
+/// `relay` is the address at the other end.
 async fn exchange(
     stream: WebSocketStream<Stream>,
+    relay: SocketAddr,
     outgoing: &mut mpsc::Receiver<Bytes>,
     events: &mpsc::Sender<Event>,
     doubts: &Notify,
-) -> Result<(), Error> {
+) -> Result<End, Error> {
+    let own_ip = local_ip_towards(relay);
     let (mut sink, mut stream) = stream.split();
     let ping_now = Notify::new();
     // Two independent loops: a stalled send must not stop us from reading.
@@ -291,7 +306,7 @@ async fn exchange(
             let message = tokio::select! {
                 frame = outgoing.recv() => match frame {
                     Some(frame) => Message::Binary(frame),
-                    None => return Ok(()),
+                    None => return Ok(End::Silent),
                 },
                 _ = ping.tick() => Message::Ping(Bytes::new()),
                 () = ping_now.notified() => Message::Ping(Bytes::new()),
@@ -301,25 +316,33 @@ async fn exchange(
     };
     let read = async {
         let mut silent_until = Instant::now() + protocol::IDLE_TIMEOUT;
+        let mut end = End::Silent;
         loop {
             let message = tokio::select! {
                 message = stream.next() => message,
-                () = sleep_until(silent_until) => return Ok(()),
+                () = sleep_until(silent_until) => return Ok(end),
                 () = doubts.notified() => {
+                    end = End::OtherNetwork;
+                    // The system would take another way there now, so nothing that we send by
+                    // the old one arrives.
+                    if local_ip_towards(relay) != own_ip {
+                        return Ok(end);
+                    }
                     ping_now.notify_one();
                     silent_until = silent_until.min(Instant::now() + DOUBT_TIMEOUT);
                     continue;
                 }
             };
             let Some(message) = message else {
-                return Ok(());
+                return Ok(End::Silent);
             };
             silent_until = Instant::now() + protocol::IDLE_TIMEOUT;
+            end = End::Silent;
             if let Message::Binary(frame) = message?
                 && let Some((source, payload)) = protocol::decode_datagram(&frame)
                 && events.send(Event::Datagram(source, payload)).await.is_err()
             {
-                return Ok(());
+                return Ok(End::Silent);
             }
         }
     };
@@ -459,7 +482,7 @@ mod tests {
             }
             assert!(matches!(events.recv().await, Some(Event::Disconnected)));
             assert!(matches!(events.recv().await, Some(Event::Connected(_))));
-            assert!(begin.elapsed() <= DOUBT_TIMEOUT + Duration::from_secs(2));
+            assert!(begin.elapsed() <= DOUBT_TIMEOUT + Duration::from_secs(1));
         }
     }
 

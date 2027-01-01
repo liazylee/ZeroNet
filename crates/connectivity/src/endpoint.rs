@@ -57,7 +57,7 @@ const STUN_REFRESH: Duration = Duration::from_secs(20);
 /// After asking in vain for this long, the last answer is no longer believed.
 const STUN_PATIENCE: Duration = Duration::from_secs(60);
 /// How often to look whether the computer is on another network. Costs microseconds.
-const NETWORK_CHECK: Duration = Duration::from_secs(2);
+const NETWORK_CHECK: Duration = Duration::from_secs(1);
 /// How often to ask for the addresses of all cards, which takes longer.
 const CARDS_CHECK: Duration = Duration::from_secs(30);
 /// If the clock on the wall is this far ahead of ours, or we are this late, the computer slept.

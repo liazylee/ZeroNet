@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 # Two devices behind two simulated routers, plus a public server with STUN and
-# a relay. Four situations run at the same time, each in its own set of
-# network namespaces. The first three look like this:
+# a relay. Seven situations run at the same time, each in its own set of
+# network namespaces. Most look like this:
 #
 #   device a --- router a --- internet (STUN + relay) --- router b --- device b
 #   10.1.0.2     203.0.113.2     .1            .1     198.51.100.2     10.2.0.2
 #
-# In the fourth, device b is on router a's network too, as 10.1.0.3. Nobody
-# tells a device where the other one is.
+# In one, device b is on router a's network too, as 10.1.0.3. In another, device a
+# pulls out its cable and goes on behind a third router, as 10.3.0.2 behind 192.0.2.2.
+# Nobody tells a device where the other one is.
+#
+# MESHNET_PEER=<program> runs another build of the example "peer" in the same situations.
 #
 # Run as root in the lab (tests/network-lab/run.sh connectivity). Everything it creates starts
 # with "cn2" and is removed at the end, also after Ctrl-C.
@@ -44,7 +47,7 @@ echo "building..."
 [ -n "${MESHNET_BUILT:-}" ] || cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-relay
 [ -n "${MESHNET_BUILT:-}" ] || cargo build --quiet --manifest-path "$repo/Cargo.toml" -p meshnet-connectivity --example peer
 relay_bin=$CARGO_TARGET_DIR/debug/meshnet-relay
-peer_bin=$CARGO_TARGET_DIR/debug/examples/peer
+peer_bin=${MESHNET_PEER:-$CARGO_TARGET_DIR/debug/examples/peer}
 # Uptime, not the time of day: WSL may adjust the latter while we run.
 uptime() { cut -d" " -f1 /proc/uptime; }
 started=$(uptime)
@@ -68,8 +71,15 @@ plug() {
     ip -n "$3" link set "$4" master cn2lan up
 }
 
+# ipv6 NS DEV ADDRESS [GATEWAY]
+ipv6() {
+    ip -n "$1" address add "$3/64" dev "$2" nodad
+    [ $# = 3 ] || ip -n "$1" -6 route add default via "$4"
+}
+
 # router NS NAT_OPTION: a home router. "random" gives every destination a
-# different outside port, which is what makes a NAT "symmetric".
+# different outside port, which is what makes a NAT "symmetric". IPv6 is not translated,
+# but uninvited packets are dropped all the same.
 router() {
     ip netns exec "$1" sysctl -qw net.ipv4.ip_forward=1
     ip netns exec "$1" nft -f - <<EOF
@@ -79,18 +89,26 @@ table inet cn2 {
         type filter hook input priority filter; policy drop;
         ct state established,related accept
         iifname "cn2lan" accept
+        meta l4proto ipv6-icmp accept # how IPv6 finds its neighbours
     }
     chain forward {
         type filter hook forward priority filter; policy drop;
         ct state established,related accept
         iifname "cn2lan" oifname "cn2wan" accept
+        ct status dnat accept
     }
     chain postrouting {
         type nat hook postrouting priority srcnat;
-        oifname "cn2wan" masquerade $2
+        meta nfproto ipv4 oifname "cn2wan" masquerade $2
     }
 }
 EOF
+}
+
+# A cable from router NS to the internet: uplink NS NET_NS PORT THIS_END OTHER_END
+uplink() {
+    connect "$1" cn2wan "$4" "$2" "$3" "$5"
+    ip -n "$1" route add default via "$5"
 }
 
 # scenario NAME SECONDS NAT_A NAT_B: builds one network and runs both devices.
@@ -98,7 +116,7 @@ EOF
 scenario() {
     local dir=$work/$1 n=cn2-$1 seconds=$2 ns bind_a=10.1.0.2:4000 bind_b=10.2.0.2:4000
     mkdir -p "$dir"
-    for ns in a ra net rb b; do
+    for ns in a ra net rb b rc; do
         ip netns add "$n-$ns"
         ip netns exec "$n-$ns" sysctl -qw net.ipv4.ip_forward=0 # or it does what this computer does
         ip -n "$n-$ns" link set lo up
@@ -122,13 +140,42 @@ scenario() {
         ip -n "$n-b" route add default via 10.2.0.1
         router "$n-rb" "$4"
     fi
-    connect "$n-ra" cn2wan 203.0.113.2  "$n-net" cn2a 203.0.113.1
-    connect "$n-rb" cn2wan 198.51.100.2 "$n-net" cn2b 198.51.100.1
+    uplink "$n-ra" "$n-net" cn2a 203.0.113.2 203.0.113.1
+    uplink "$n-rb" "$n-net" cn2b 198.51.100.2 198.51.100.1
     ip -n "$n-a" route add default via 10.1.0.1
-    ip -n "$n-ra" route add default via 203.0.113.1
-    ip -n "$n-rb" route add default via 198.51.100.1
     router "$n-ra" "$3"
     ip netns exec "$n-net" sysctl -qw net.ipv4.ip_forward=1
+    local more_b=()
+    case $1 in
+        ipv6)
+            bind_a=0.0.0.0:4000 bind_b=0.0.0.0:4000
+            for ns in ra rb net; do ip netns exec "$n-$ns" sysctl -qw net.ipv6.conf.all.forwarding=1; done
+            ipv6 "$n-net" cn2a 2001:db8:1::1
+            ipv6 "$n-net" cn2b 2001:db8:2::1
+            ipv6 "$n-ra" cn2wan 2001:db8:1::2 2001:db8:1::1
+            ipv6 "$n-rb" cn2wan 2001:db8:2::2 2001:db8:2::1
+            ipv6 "$n-ra" cn2lan 2001:db8:a::1
+            ipv6 "$n-rb" cn2lan 2001:db8:b::1
+            ipv6 "$n-a" cn2eth 2001:db8:a::2 2001:db8:a::1
+            ipv6 "$n-b" cn2eth 2001:db8:b::2 2001:db8:b::1
+            ip -n "$n-net" -6 route add 2001:db8:a::/64 via 2001:db8:1::2
+            ip -n "$n-net" -6 route add 2001:db8:b::/64 via 2001:db8:2::2
+            ;;
+        forwarded)
+            # Somebody has told router b to pass on its port 5000, which works for strangers too.
+            ip netns exec "$n-rb" nft -f - <<<'table inet cn2 { chain prerouting {
+                type nat hook prerouting priority dstnat;
+                meta nfproto ipv4 iifname "cn2wan" udp dport 5000 dnat ip to 10.2.0.2:4000; }; }'
+            more_b=(--forwarded 198.51.100.2:5000)
+            ;;
+        moves)
+            bind_a=0.0.0.0:4000
+            connect "$n-a" cn2two 10.3.0.2 "$n-rc" cn2lan 10.3.0.1
+            ip -n "$n-a" link set cn2two down
+            uplink "$n-rc" "$n-net" cn2c 192.0.2.2 192.0.2.1
+            router "$n-rc" ""
+            ;;
+    esac
 
     local id_a id_b
     id_a=$("$peer_bin" keygen "$dir/a.secret")
@@ -150,7 +197,7 @@ scenario() {
         --pair-key "$dir/pair.secret" --started "$started" --seconds "$seconds")
     ip netns exec "$n-a" "$peer_bin" run --name a --key "$dir/a.secret" --peer "$id_b" --bind "$bind_a" "${common[@]}" 9>&- &
     local a_pid=$!
-    ip netns exec "$n-b" "$peer_bin" run --name b --key "$dir/b.secret" --peer "$id_a" --bind "$bind_b" "${common[@]}" 9>&- &
+    ip netns exec "$n-b" "$peer_bin" run --name b --key "$dir/b.secret" --peer "$id_a" --bind "$bind_b" "${more_b[@]}" "${common[@]}" 9>&- &
     local b_pid=$!
     if [ "$1" = cut ]; then
         sleep 7
@@ -159,6 +206,13 @@ scenario() {
         sleep 8
         say "--- direct UDP works again"
         ip netns exec "$n-net" nft delete table inet cn2
+    fi
+    if [ "$1" = moves ]; then
+        sleep 7
+        say "--- device a pulls out its cable, and plugs it into another router"
+        ip -n "$n-a" link set cn2eth down
+        ip -n "$n-a" link set cn2two up
+        ip -n "$n-a" route add default via 10.3.0.1
     fi
     wait "$a_pid"
     wait "$b_pid"
@@ -169,13 +223,15 @@ scenario() {
     kill "$relay_pid"
 }
 
-echo "running four situations at once, about 30 seconds..."
+echo "running seven situations at once, about 30 seconds..."
 declare -A job
 scenario friendly  8  ""     ""     >"$work/friendly.txt"  2>&1 & job[friendly]=$!
 scenario symmetric 12 random ""     >"$work/symmetric.txt" 2>&1 & job[symmetric]=$!
 scenario cut       26 ""     ""     >"$work/cut.txt"       2>&1 & job[cut]=$!
-
 scenario samelan   8  ""     same-lan >"$work/samelan.txt" 2>&1 & job[samelan]=$!
+scenario ipv6      8  random random >"$work/ipv6.txt"      2>&1 & job[ipv6]=$!
+scenario forwarded 8  random ""     >"$work/forwarded.txt" 2>&1 & job[forwarded]=$!
+scenario moves     26 ""     ""     >"$work/moves.txt"     2>&1 & job[moves]=$!
 
 failed=0
 show() { # NAME TITLE FINAL_ROUTE
@@ -194,4 +250,7 @@ show friendly  "(a) two friendly routers"                      direct
 show symmetric "(b) router a is symmetric"                     relay
 show cut       "(c) friendly routers, direct path cut for 8 s" direct
 show samelan   "(d) both devices behind the same router"       direct
+show ipv6      "(e) both routers are symmetric, but there is IPv6" direct
+show forwarded "(f) router a is symmetric, router b passes on a port" direct
+show moves     "(g) device a moves to another network"         direct
 exit "$failed"

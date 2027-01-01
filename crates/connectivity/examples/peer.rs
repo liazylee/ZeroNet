@@ -84,6 +84,10 @@ async fn run(options: HashMap<&str, &str>) -> Result<()> {
         exclude: Vec::new(),
     })
     .await?;
+    if let Some(outside) = options.get("--forwarded") {
+        let forwarded = endpoint.forwarded().ok_or("there is no IPv4")?;
+        forwarded.set(Some(outside.parse()?)).await?;
+    }
     let pair_key = fs::read_to_string(option("--pair-key")?)?.parse()?;
     let mut status = endpoint.add_peer(peer, pair_key).await?;
     let mut public_address = endpoint.public_address();

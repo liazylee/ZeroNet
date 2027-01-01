@@ -40,7 +40,7 @@ const MAX_CANDIDATES: usize = 16;
 const NEW_ADDRESS_BURST: u32 = 16;
 const NEW_ADDRESS_INTERVAL: Duration = Duration::from_secs(5);
 /// However often the peer's list changes, ours is not repeated faster.
-const LIST_REPLY_GAP: Duration = Duration::from_secs(1);
+const LIST_REPLY_GAP: Duration = Duration::from_millis(250);
 /// A peer that is heard again after this long may have become reachable.
 const LONG_SILENCE: Duration = Duration::from_secs(30);
 /// What makes a round trip "about the same", besides a quarter of it: Wi-Fi alone varies so.
@@ -292,6 +292,8 @@ pub struct PathMachine {
     current: Route,
     reason: Reason,
     current_since: Instant,
+    /// Until then it is not the fault of a path when it breaks.
+    no_blame_until: Instant,
     /// When payload last went to or came from the peer.
     last_payload: Instant,
     relay_connected: bool,
@@ -333,6 +335,7 @@ impl PathMachine {
             current: Route::Relay,
             reason: Reason::Start,
             current_since: now,
+            no_blame_until: now,
             // A tunnel begins with a handshake.
             last_payload: now,
             relay_connected: false,
@@ -422,6 +425,7 @@ impl PathMachine {
     /// This device is on another network, or has slept: nothing that was known about the ways
     /// to the peer has to be true any more.
     pub fn network_changed(&mut self, now: Instant) {
+        self.no_blame_until = now + self.config.fast_window;
         for candidate in &mut self.candidates {
             candidate.penalty = 0;
             candidate.search_again(now, &self.config);
@@ -823,15 +827,21 @@ impl PathMachine {
         );
 
         let sample = now - sent;
-        candidate.rtt = Some(candidate.rtt.map_or(sample, |rtt| (rtt * 7 + sample) / 8));
+        // The first answers take longer: addresses are looked up, a radio wakes. And a long wait
+        // behind our own traffic says little about the way.
+        candidate.rtt = Some(match candidate.rtt {
+            Some(rtt) if sample > rtt => (rtt * 7 + sample) / 8,
+            Some(rtt) => (rtt + sample) / 2,
+            None => sample,
+        });
         candidate.streak += 1;
         candidate.last_pong = Some(now);
         candidate.last_useful = now;
         candidate.proven = true;
         let waited = candidate.unanswered_since.take().map(|since| now - since);
         self.last_answer = Some(now);
-        if from == Route::Relay && waited > Some(self.config.probe_timeout) {
-            // The peer was not connected, and may have missed our last list.
+        if from == Route::Relay && waited >= Some(self.config.fast_interval) {
+            // It did not hear our first question, so it may have missed our last list too.
             self.hurry_list(now);
         }
         if from != Route::Relay && from != self.current {
@@ -891,11 +901,12 @@ impl PathMachine {
     fn fall_back(&mut self, now: Instant) {
         let config = self.config;
         let was_stable = now >= self.current_since + config.stable_after;
+        let is_blameless = was_stable || now < self.no_blame_until;
         let silent = self.current;
         let mut silent_for = Duration::ZERO;
         for candidate in self.candidates.iter_mut().filter(|c| c.route == silent) {
             silent_for = candidate.last_pong.map_or(silent_for, |pong| now - pong);
-            candidate.penalty = match was_stable {
+            candidate.penalty = match is_blameless {
                 true => 0,
                 false => min(candidate.penalty + 1, 3),
             };

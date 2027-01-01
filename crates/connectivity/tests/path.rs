@@ -1286,5 +1286,10 @@ fn a_changed_list_is_answered_with_our_own_but_not_too_often() {
         let packet = list(step + 1, &third_parties(port, 1)).seal(&key(), &ALICE);
         assert_eq!(bench.receive_list(&packet), Ok(()));
     }
-    assert_eq!(sent, [0, 1000, 2000, 3000, 4000]);
+    println!("sent after {sent:?} ms");
+    assert!(sent.windows(2).all(|two| two[1] - two[0] >= 250));
+    let last_change = 3_000;
+    let answer = sent.iter().find(|&&time| time > last_change);
+    assert!(answer.is_some_and(|time| *time <= last_change + 400));
+    assert!(sent.len() <= 14, "{sent:?}");
 }
