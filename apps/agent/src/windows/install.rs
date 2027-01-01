@@ -163,7 +163,7 @@ pub(crate) fn uninstall(forget: bool) -> Result<(), String> {
     computer.delete_service()?;
     computer.stop_old()?;
     computer.remove_old();
-    firewall::remove(firewall::RULE);
+    firewall::remove_all();
     println!("The MeshNet service is removed.");
     let data = &computer.data;
     let place = data.display();

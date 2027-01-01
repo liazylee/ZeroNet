@@ -409,6 +409,7 @@ async fn join(file: &Path, place: &Location, log: Lines) -> Result<(), String> {
         started,
         listening,
         public_address: endpoint.public_address(),
+        offered_addresses: endpoint.offered_addresses(),
         port_mapping: mapper.found(),
         networks: lans.found(),
     });

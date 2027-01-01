@@ -46,6 +46,7 @@ On Windows, open the pipe **for reading only** (`GENERIC_READ`), or you get "acc
     "listen": "0.0.0.0:41000",
     "stun_server": "10.1.0.1:3478",
     "public_address": "10.1.0.2:41000",
+    "offered_addresses": ["10.1.0.2:41000", "[2001:db8::2]:41000"],
     "port_mapping": null
   },
   "relay": {
@@ -108,11 +109,12 @@ On Windows, open the pipe **for reading only** (`GENERIC_READ`), or you get "acc
 | `version` | Always `1`. If it is another number, stop: fields have another meaning |
 | `agent.config_refused` | The config file was changed and cannot be used; the last good one is in force. The reason is only in the agent's log |
 | `device` | This computer. `stun_server` and `public_address` may be `null`. `public_address` is what the STUN server last said, and `null` again when it has not answered for a minute |
+| `device.offered_addresses` | Where peers are told to try this device directly, the most useful first, at most eight. IPv6 here says that this computer has it. Missing with an older agent |
 | `device.port_mapping` | `null`, also if it is missing, unless somebody has switched on that the router is asked to pass on the UDP port of this device. Then `{"state": "asking"}`; `{"state": "open", "address": "203.0.113.2:41000", "protocol": "pcp"}`, where `protocol` can also be `nat_pmp`: what arrives at that address of the router comes to this device, and peers are told so; or `{"state": "failed", "why": "..."}`, for people. After a failure it is tried again by itself |
 | `relay` | `null` if none is configured. `state`: `connected` or `not_connected`, both with `for_seconds`, or `unknown`, which happens only without peers |
 | `relay.problem` | Only with `not_connected`: `null` before the first failure, then `{"kind": "unreachable", "text": "cannot connect: ..."}` about the last one. The kinds are below, the text is for people. It never contains the fingerprint that was shown, because that may be an attacker's |
 | `peers[].path` | Where packets go now: `{"kind": "relay"}`, `{"kind": "direct", "address": ...}`, or `null` for nowhere. **It does not say that the peer is there** |
-| `peers[].last_answer_seconds` | Age of the last sign of life, on any path; `null` if there never was one. Every peer is asked at least every 5 seconds, so 20 or more means that it is gone |
+| `peers[].last_answer_seconds` | Age of the last sign of life, on any path; `null` if there never was one. Every peer is asked at least every 15 seconds, and again at once if it does not answer, so 20 or more means that it is gone |
 | `peers[].path_reason` | For people. The words may change |
 | `peers[].round_trip_ms` | `null` if not measured |
 | `peers[].session` | `state` is `ready` with `age_seconds`, or `missing` with `for_seconds`. An idle session ends after three minutes, and a new one follows within one more |

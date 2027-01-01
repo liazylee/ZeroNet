@@ -92,6 +92,9 @@ pub struct Device {
     pub stun_server: Option<SocketAddr>,
     /// Where the internet sees us, according to the STUN server.
     pub public_address: Option<SocketAddr>,
+    /// Where peers are told to try this device. Older agents do not say.
+    #[serde(default)]
+    pub offered_addresses: Vec<SocketAddr>,
     /// `None` if nobody has asked for it.
     pub port_mapping: Option<PortMapping>,
 }

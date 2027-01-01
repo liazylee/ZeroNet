@@ -98,6 +98,7 @@ async fn visit(
         started,
         listening: endpoint.local_address(),
         public_address: endpoint.public_address(),
+        offered_addresses: endpoint.offered_addresses(),
         port_mapping: watch::channel(None).1,
         networks,
     });

@@ -30,6 +30,7 @@ pub struct Sources {
     pub started: Instant,
     pub listening: SocketAddr,
     pub public_address: watch::Receiver<Option<SocketAddr>>,
+    pub offered_addresses: watch::Receiver<Vec<SocketAddr>>,
     pub port_mapping: watch::Receiver<Option<PortMapping>>,
     pub networks: watch::Receiver<Found>,
 }
@@ -112,6 +113,7 @@ impl Publisher {
                 listen: sources.listening,
                 stun_server: connection.stun_server,
                 public_address,
+                offered_addresses: sources.offered_addresses.borrow().clone(),
                 port_mapping: sources.port_mapping.borrow().clone(),
             },
             relay: connection.relay.as_ref().map(|relay| telemetry::Relay {

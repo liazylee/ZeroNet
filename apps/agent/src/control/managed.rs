@@ -458,6 +458,7 @@ impl<O: Owner, S: Fn(String) + Clone + Send + Sync + 'static> Membership<'_, O, 
             started: self.started,
             listening: endpoint.local_address(),
             public_address: endpoint.public_address(),
+            offered_addresses: endpoint.offered_addresses(),
             port_mapping: mapper.found(),
             networks,
         };
@@ -509,6 +510,7 @@ impl<O: Owner, S: Fn(String) + Clone + Send + Sync + 'static> Membership<'_, O, 
             tokio::select! {
                 () = stop => {}
                 never = self.look_around(&own, &found) => never,
+                never = self.keep_path_door() => never,
                 error = self.follow(config, device, &expires, &next, reloads, &mut in_force) => {
                     *refused.borrow_mut() = Some(error);
                 }
@@ -597,6 +599,37 @@ impl<O: Owner, S: Fn(String) + Clone + Send + Sync + 'static> Membership<'_, O, 
                 }
             }
         }
+    }
+
+    /// The Windows firewall is open for direct paths only while somebody wants to be reached.
+    #[cfg(windows)]
+    async fn keep_path_door(&self) -> ! {
+        use crate::windows::firewall::PathDoor;
+        // Only then is the other door open either.
+        if self.card != CardKind::SystemWithOpenDoor {
+            pending().await
+        }
+        let mut wanted = self.map_port.clone();
+        loop {
+            if wanted.wait_for(|wanted| *wanted).await.is_err() {
+                pending().await
+            }
+            let door = spawn_blocking(PathDoor::open).await;
+            let door = door.unwrap_or_else(|error| Err(error.to_string()));
+            if let Err(why) = &door {
+                (self.say)(format!(
+                    "port mapping: the Windows firewall may still keep peers out: {why}"
+                ));
+            }
+            if wanted.wait_for(|wanted| !*wanted).await.is_err() {
+                pending().await
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    async fn keep_path_door(&self) -> ! {
+        pending().await
     }
 
     /// For the status document: this computer may come into another network at any time, and

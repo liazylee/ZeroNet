@@ -134,6 +134,7 @@ impl Ready {
             started: Instant::now(),
             listening: address,
             public_address: endpoint.public_address(),
+            offered_addresses: endpoint.offered_addresses(),
             port_mapping: latest::channel(None).1,
             networks: found,
         });

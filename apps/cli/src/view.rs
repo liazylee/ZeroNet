@@ -45,6 +45,10 @@ pub fn status(status: &Status, state: Option<&State>, places: &Places) -> String
             None => format!("{}, public address not known", device.listen),
         },
     );
+    if !device.offered_addresses.is_empty() {
+        let offered = device.offered_addresses.iter().map(|a| a.to_string());
+        line("offers", offered.collect::<Vec<_>>().join(", "));
+    }
     if let Some(mapping) = &device.port_mapping {
         line("port", port_mapping(mapping));
     }
