@@ -32,7 +32,7 @@ cargo fmt --check && cargo clippy --workspace --all-targets
 cargo test --workspace --no-fail-fast   # on Windows two tests always fail, see docs/dev/testing.md
 ```
 
-A push to `main` that touches code or packaging starts the installer trials on GitHub.
+The installer trials on GitHub start only by hand: Actions > installers > Run workflow.
 
 ## Documentation
 

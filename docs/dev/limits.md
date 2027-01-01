@@ -75,7 +75,7 @@ State of 1.0, 2027-01-01. Delete a line when it is no longer true. The short lis
 
 **Programs**
 - No known publisher signs the installers. No update by itself, no icon beside the clock, no Windows on ARM, no Intel Macs.
-- The Linux package needs glibc 2.39 (Ubuntu 24.04, Debian 13) and systemd.
+- The Linux package is for x64 only, no ARM (Raspberry Pi, most routers). Its programs run on any distribution, but `install.sh` needs systemd, so not on Alpine or OpenWrt.
 - If the Windows service crashed within the minute before an upgrade, Windows may start it again while files are replaced. Only read, never seen.
 - Explanations from the service are in English, also in the Chinese window.
 - Counters of `status` begin at the start of the agent, and do not say who was refused.

@@ -185,9 +185,13 @@ jobs:
       - name: Build
         run: |
           mkdir -p logs
-          cargo build --release --locked -p meshnet-agent -p meshnet-cli 2>&1 | tee logs/build.txt
+          sudo apt-get update -q && sudo apt-get install -y -q musl-tools
+          musl=x86_64-unknown-linux-musl
+          rustup target add $musl
+          cargo build --release --locked --target $musl -p meshnet-agent -p meshnet-cli 2>&1 | tee logs/build.txt
           cargo build --release --locked -p meshnet-control -p meshnet-relay 2>&1 | tee -a logs/build.txt
           cargo build --release --locked -p meshnet-agent --example visitor 2>&1 | tee -a logs/build.txt
+          cp target/$musl/release/meshnet target/$musl/release/meshnet-agent target/release
       - id: made
         name: The archive
         run: packaging/linux/build.sh target/release 2>&1 | tee logs/package.txt

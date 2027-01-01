@@ -100,3 +100,9 @@ Same signed requests, so a proxy learns nothing that lets it ask. "Stay signed i
 ## 0017 Documentation in two parts
 
 Since 1.0 (2027-01-01) `docs/guide` is for the owner, in Chinese, and `docs/dev` for whoever works on the code, in English. Before, each of 14 features had a page of up to 600 lines, each decision a file, and the same limit stood in up to five places, some of them out of date. Now each fact has one place. Output of demos is not copied into pages; the programs print it.
+
+## 0018 Linux programs with their own C library
+
+Agent and command are built with musl, so one package runs on old and small systems. The size was never what stopped them: with glibc the programs did not start on Debian 11, Ubuntu 20.04, Rocky 8, Alpine and OpenWrt. Costs 0.13 MB and a fifth of the speed by relay, which is still a gigabit. Server and relay stay with glibc: they run on one known computer, and a relay with musl was another 15% slower.
+**Rejected:** building against an old glibc (not for Alpine and OpenWrt), a package for each distribution.
+**Again if** the speed of a real device is limited by this; then first try another allocator.

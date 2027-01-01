@@ -77,6 +77,7 @@ Long record: `git show docs-archive-2027-01-01:records/acceptance/managed-trio.m
 | 2026-12-31/01-01, server `93e1abc`, devices `db4fd1c` | public domain, space key, relay by name, Linux upgraded 0.1.0 → 0.2.0 | joined without approval, pinged each other after 4 s; change of space 1.2 s; same identity and address after the upgrade; the Mac (0.1.0) reconnected after a restart |
 | 2027-01-01, GitHub | installers on Windows Server 2022/2025, macOS 15/26, Ubuntu 24.04 | all pass; eight problems found and repaired on the way |
 | Lab | relay 1.0 Gbit/s, direct 0.84, gateway 0.7–0.8 (one fast computer with itself) | a 40 MB download survives a cut of 8 s with a pause of 1.6 s; 27 GB in 260 s |
+| 2027-01-01, lab | the Linux programs in the root folders of Debian 11–13, Ubuntu 20.04–24.04, Rocky 8–9, Alpine, OpenWrt, busybox (the lab's kernel, no systemd) | with musl the service answers on all 11, in 2.3 MB of memory; with glibc on 5, in 6 MB. Relay 1.1 instead of 1.4 Gbit/s, direct 870 instead of 940 Mbit/s |
 | Lab | a third device joins during a download of 4.3 GB | longest silence 9 ms |
 | Lab | 18,683 packets captured in the middle | the known text 0 times |
 | Full test run, `db4fd1c` | `cargo test --workspace --no-fail-fast` | Linux 545 passed; Windows 538 passed, the 2 above failed |

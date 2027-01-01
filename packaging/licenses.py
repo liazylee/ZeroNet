@@ -67,6 +67,8 @@ def main():
     target, output = sys.argv[1:]
     users = defaultdict(list)
     users[clean(ADDED / "rust.txt")].append("The standard library of Rust (MIT OR Apache-2.0)")
+    if "musl" in target:
+        users[clean(ADDED / "musl.txt")].append("The C library musl (MIT)")
     crates = built_in(metadata(target))
     without = []
     for crate in crates:

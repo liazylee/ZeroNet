@@ -145,25 +145,11 @@ struct Made {
 #[cfg(target_os = "linux")]
 impl Made {
     fn find(path: &Path, is_ours: fn(&FileType) -> bool) -> io::Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
-        // The standard library has no names for these. The second differs between processors.
-        const O_PATH: i32 = 0o10000000;
-        const O_NOFOLLOW: i32 = if cfg!(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "m68k",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )) {
-            0o100000
-        } else {
-            0o400000
-        };
-        // Only a handle to the file itself: a socket cannot be opened for reading.
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_PATH | O_NOFOLLOW)
-            .open(path)?;
+        use rustix::fs::{Mode, OFlags};
+        // Only a handle to the file itself: a socket cannot be opened for reading. Not with the
+        // standard library, which with musl leaves PATH out without a word.
+        let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let file = fs::File::from(rustix::fs::open(path, flags, Mode::empty())?);
         let found = file.metadata()?;
         if !is_ours(&found.file_type()) {
             return Err(replaced());
