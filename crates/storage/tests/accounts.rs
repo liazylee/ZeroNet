@@ -9,7 +9,7 @@ use std::{
 
 use meshnet_control_domain::{DeviceName, Identity};
 use meshnet_storage::{
-    Access, Account, Error, INVITATION_LASTS, NewNetwork, Purpose, Refusal, Role, Store,
+    Access, Account, Credential, Error, INVITATION_LASTS, NewNetwork, Purpose, Refusal, Role, Store,
 };
 use rusqlite::Connection;
 
@@ -58,6 +58,9 @@ impl Drop for File {
     }
 }
 
+/// The one of `File::create`.
+const TOKEN: Credential = Credential::Token([1; 32]);
+
 fn refusal<T: std::fmt::Debug>(result: Result<T, Error>) -> Refusal {
     match result {
         Err(Error::Refused(refusal)) => refusal,
@@ -66,7 +69,7 @@ fn refusal<T: std::fmt::Debug>(result: Result<T, Error>) -> Refusal {
 }
 
 fn invite(store: &mut Store, purpose: Purpose) -> u64 {
-    store.invite(purpose, [5; 32], None, at(0)).unwrap().id
+    store.invite(purpose, [5; 32], &TOKEN, at(0)).unwrap().id
 }
 
 fn make(store: &mut Store, who: &str, role: Role, key: u8) -> Account {
@@ -161,7 +164,7 @@ fn an_invitation_runs_out_and_can_be_withdrawn() {
     assert_eq!(store.accounts().unwrap(), []);
     // No number is given out twice, or an old link could fit to a new invitation.
     let next = store
-        .invite(Purpose::NewAccount(Role::User), [6; 32], None, end)
+        .invite(Purpose::NewAccount(Role::User), [6; 32], &TOKEN, end)
         .unwrap();
     assert_eq!(next.id, 3);
 }
@@ -195,7 +198,7 @@ fn a_new_password_ends_the_old_one_and_all_links() {
     // Somebody has the password from before the link was used, and asked a moment too late.
     assert_eq!(
         refusal(store.replace_account_key(&alice, [2; 32], [9; 32], at(1))),
-        Refusal::OldPassword
+        Refusal::ReplacedMeanwhile
     );
     assert_eq!(key(&store), [4; 32]);
     store
@@ -204,7 +207,7 @@ fn a_new_password_ends_the_old_one_and_all_links() {
     assert_eq!(key(&store), [5; 32]);
     assert!(store.invitation_key(left, at(1)).unwrap().is_none());
     assert_eq!(
-        refusal(store.invite(Purpose::NewPassword(name("carol")), [5; 32], None, at(1))),
+        refusal(store.invite(Purpose::NewPassword(name("carol")), [5; 32], &TOKEN, at(1))),
         Refusal::UnknownAccount(name("carol"))
     );
 }
@@ -239,7 +242,7 @@ fn a_removed_account_leaves_nothing_to_whoever_takes_its_name() {
     // Nor can a request of the old one change anything for the new one, with the same password.
     assert_eq!(
         refusal(store.replace_account_key(&alice, [2; 32], [3; 32], at(1))),
-        Refusal::OldPassword
+        Refusal::ReplacedMeanwhile
     );
     assert_ne!(owned.owner().unwrap(), Some(other.id));
 }
@@ -251,27 +254,48 @@ fn whatever_ends_a_stolen_access_ends_what_it_has_handed_out() {
     let mut store = file.create(None);
     let mallory = make(&mut store, "mallory", Role::Admin, 2);
     let new = || Purpose::NewAccount(Role::Admin);
-    let by_mallory = |store: &mut Store| store.invite(new(), [6; 32], Some(&mallory.id), at(1));
+    let by_mallory = |store: &mut Store, key: u8| {
+        let shown = Credential::Account(mallory.id.clone(), [key; 32]);
+        store.invite(new(), [6; 32], &shown, at(1))
+    };
     let is_open = |store: &Store, id| store.invitation_key(id, at(1)).unwrap().is_some();
 
-    let (theirs, mine) = (
-        by_mallory(&mut store).unwrap().id,
-        invite(&mut store, new()),
-    );
+    let theirs = by_mallory(&mut store, 2).unwrap().id;
+    let mine = invite(&mut store, new());
     store
         .replace_account_key(&mallory, [2; 32], [3; 32], at(1))
         .unwrap();
     assert!(!is_open(&store, theirs) && is_open(&store, mine));
+    // This request was signed before, and comes to the database after that.
+    let late = by_mallory(&mut store, 2);
+    assert_eq!(refusal(late), Refusal::ReplacedMeanwhile);
 
-    let theirs = by_mallory(&mut store).unwrap().id;
+    let theirs = by_mallory(&mut store, 3).unwrap().id;
     store.remove_account(&mallory.name, at(1)).unwrap();
     assert!(!is_open(&store, theirs) && is_open(&store, mine));
-    // This request was on its way when the account was removed.
-    assert!(by_mallory(&mut store).is_err());
-    assert_eq!(store.invitations(at(1)).unwrap().len(), 1);
+    let late = by_mallory(&mut store, 3);
+    assert_eq!(refusal(late), Refusal::ReplacedMeanwhile);
 
     store.replace_admin_token([9; 32], at(1)).unwrap();
     assert!(!is_open(&store, mine));
+    let late = store.invite(new(), [6; 32], &TOKEN, at(1));
+    assert_eq!(refusal(late), Refusal::ReplacedMeanwhile);
+    assert_eq!(store.invitations(at(1)).unwrap(), []);
+}
+
+/// Whoever replaces a stolen password by itself would believe that the thief is out.
+#[test]
+fn a_new_password_is_another_one() {
+    let file = File::new("same");
+    let mut store = file.create(None);
+    let alice = make(&mut store, "alice", Role::User, 2);
+    let same = store.replace_account_key(&alice, [2; 32], [2; 32], at(1));
+    assert_eq!(refusal(same), Refusal::SamePassword);
+    let link = invite(&mut store, Purpose::NewPassword(alice.name.clone()));
+    let same = store.accept_invitation(link, &alice.name, [2; 32], at(1));
+    assert_eq!(refusal(same), Refusal::SamePassword);
+    let other = store.accept_invitation(link, &alice.name, [3; 32], at(1));
+    assert!(other.is_ok(), "the link is still good");
 }
 
 /// The backup may be from before a password was stolen, or an account removed.
@@ -286,7 +310,12 @@ fn a_backup_lets_nobody_in_until_there_is_a_new_password() {
     assert!(store.invitation_key(old, at(1)).unwrap().is_none());
     assert!(store.accounts().unwrap()[0].is_locked);
 
-    let link = invite(&mut store, Purpose::NewPassword(alice.name.clone()));
+    // The token from before the backup is good for nothing either.
+    let purpose = Purpose::NewPassword(alice.name.clone());
+    let late = store.invite(purpose.clone(), [5; 32], &TOKEN, at(1));
+    assert_eq!(refusal(late), Refusal::ReplacedMeanwhile);
+    let link = store.invite(purpose, [5; 32], &Credential::Token([9; 32]), at(1));
+    let link = link.unwrap().id;
     let back = store.accept_invitation(link, &alice.name, [3; 32], at(2));
     assert_eq!(back.unwrap(), alice, "with the same id, so with its spaces");
 }

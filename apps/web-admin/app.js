@@ -161,9 +161,10 @@ const uncover = async (key, nonce, { hidden, ...rest }) => ({
   secret: new TextDecoder().decode(await cover(key, "answer", nonce, fromHex(hidden))),
 });
 
-/// Gives the server a key made from a new password. `who` may do that. If the answer gets
-/// lost, or the request was done and comes again, the new key shows whether it worked.
-async function sendKey(who, page, name, password) {
+/// Gives the server a key made from a new password. `who` may do that. If an answer gets lost, now
+/// or the time before, the new key shows whether it was done. Not without a reason: each try with a
+/// wrong key counts.
+async function sendKey(who, page, name, password, wasLost = false) {
   const fresh = await passwordKey(name, password);
   const next = { name, key: await signingKey(fresh) };
   const body = async (nonce) => ({
@@ -173,7 +174,8 @@ async function sendKey(who, page, name, password) {
   try {
     await askAs(who, "POST", page, body);
   } catch (error) {
-    if (!(error instanceof NoAnswer || error instanceof WrongKey)) throw error;
+    const isUnclear = error instanceof NoAnswer || (error instanceof WrongKey && wasLost);
+    if (!isUnclear) throw error;
     await askAs(next, "GET", "networks", undefined, []).catch(() => { throw error; });
   }
   return next;
@@ -221,7 +223,8 @@ const kept = {
 const tabs = new BroadcastChannel("meshnet");
 tabs.onmessage = () => {
   isKept = false;
-  signIn();
+  // Somebody who is about to register here is not signed in, and would lose what they have typed.
+  if (me) signIn();
 };
 
 async function signOut() {
@@ -464,7 +467,9 @@ function entrance(label, work, describe, ...children) {
   return [box, show];
 }
 const anyProblem = (error) =>
-  error instanceof Refused ? error.message : say(error instanceof Busy ? "busy" : "offline");
+  error instanceof Refused ? error.message
+  : error instanceof WrongKey ? say("account_wrong")
+  : say(error instanceof Busy ? "busy" : "offline");
 
 function signIn(problem) {
   signedOut();
@@ -477,6 +482,8 @@ function signIn(problem) {
     // Without the spaces that are often copied with it.
     if (wantsToken) return withToken(input.value.trim());
     const who = name.value.trim().toLowerCase();
+    // Nobody can be called anything else, and a browser would not even send it.
+    if (!/^[a-z0-9-]+$/.test(who)) throw new WrongKey();
     return { name: who, key: await signingKey(await passwordKey(who, input.value)) };
   };
   const other = h("button", { type: "button", className: "quiet" }, say(wantsToken ? "use_account" : "use_token"));
@@ -532,8 +539,8 @@ function newPassword() {
 
 const INVITED = "#invite=";
 
-/// Somebody opens the link that an admin has sent. It is taken out of the address at once, so that
-/// it does not stay in the browser's history.
+/// Somebody opens the link that an admin has sent. It is taken out of the address, where others could
+/// see it and a bookmark would keep it. The browser's history has it all the same, until it is used.
 function openInvitation() {
   const text = location.hash.slice(INVITED.length);
   history.replaceState(null, "", location.pathname);
@@ -564,11 +571,20 @@ async function enterWith(invitation, digits) {
   const { account } = about;
   const name = h("input", { autocomplete: "username", spellcheck: false });
   const [passwords, password] = newPassword();
+  let wasLost = false;
+  const work = async () => {
+    try {
+      return await sendKey(who, "invitation", name.value, password(), wasLost);
+    } catch (error) {
+      wasLost ||= error instanceof NoAnswer;
+      throw error;
+    }
+  };
   const describe = (error) =>
     error instanceof WrongKey ? say("invitation_wrong") : anyProblem(error);
   const [box] = entrance(
     say(account ? "save" : "register"),
-    () => sendKey(who, "invitation", name.value, password()),
+    work,
     describe,
     h("h1", {}, say(account ? "reset_title" : "register_title")),
     h("p", { className: "help" }, say(account ? "reset_help" : `register_${about.role}`)),
@@ -1266,20 +1282,28 @@ function myAccountPage({ name, role }) {
   const whose = h("input", { value: name, autocomplete: "username", hidden: true });
   const [passwords, password] = newPassword();
   const done = h("p", { className: "good", role: "status" });
+  let wasLost = false;
   const work = async () => {
     done.textContent = "";
     // Not with the key that the page has: whoever finds it open shall not be able to do this.
     const who = { name, key: await signingKey(await passwordKey(name, old.value)) };
     const used = me;
-    let next;
+    // The page asks for nothing until we know which key counts. With the old one, it would hear that
+    // the password is wrong, and sign out.
+    const [usual, pause] = [refresh, async () => {}];
+    refresh = pause;
+    latest += 1;
     try {
-      next = await sendKey(who, "password", name, password());
+      const next = await sendKey(who, "password", name, password(), wasLost);
+      if (used !== me) throw new Outdated();
+      me = next;
     } catch (error) {
+      wasLost ||= error instanceof NoAnswer;
       if (error instanceof WrongKey) throw new Refused(say("old_password_wrong"));
       throw error;
+    } finally {
+      if (refresh === pause) refresh = usual;
     }
-    if (used !== me) throw new Outdated();
-    me = next;
     if (isKept) await kept.save(me);
     changing.reset();
     done.textContent = say("password_changed");

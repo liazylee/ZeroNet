@@ -455,7 +455,7 @@ async fn no_refusal_gives_material_for_guessing() {
 
 #[tokio::test]
 async fn an_invitation_is_good_once() {
-    let (_folder, server) = start("account-once");
+    let (folder, server) = start("account-once");
     let admin = Person::admin(&server);
     for bad in [
         json!({}),
@@ -489,6 +489,19 @@ async fn an_invitation_is_good_once() {
         let again = invited.send(&server, method, INVITATION, "{}").await;
         assert_eq!(again.status, 401);
     }
+
+    // The number of an invitation is easy to guess, so the key has to be right too.
+    let open = admin.invite(&server, json!({"role": "admin"})).await;
+    let guess = Person {
+        key: [0; 32],
+        ..open.clone()
+    };
+    assert_eq!(guess.send(&server, "GET", INVITATION, "").await.status, 401);
+    assert_eq!(guess.accept(&server, "mallory", 9).await.0, 401);
+    let old = "UPDATE invitation SET expires_at = 1";
+    let db = rusqlite::Connection::open(folder.0.join("control.db")).unwrap();
+    db.execute(old, []).unwrap();
+    assert_eq!(open.accept(&server, "mallory", 9).await.0, 401);
 
     let withdrawn = admin.invite(&server, json!({"role": "user"})).await;
     let Signer::Invitation(id) = withdrawn.signer else {
@@ -589,6 +602,88 @@ async fn whoever_guesses_has_to_wait_and_the_token_still_works() {
     // Not even the right one, or a guess that fits would show.
     assert_eq!(alice.send(&server, "GET", NETWORKS, "").await.status, 429);
     assert_eq!(Person::admin(&server).names(&server).await, ["home"]);
+}
+
+/// Somebody on the way has recorded a request. Each signer has a memory of their own: another one may
+/// draw the same number.
+#[tokio::test]
+async fn a_request_of_an_account_is_accepted_once() {
+    let (_folder, server) = start("account-repeated");
+    let alice = make(&server, "alice", "user", 1).await;
+    let bob = make(&server, "bob", "user", 2).await;
+    let invited = Person::admin(&server)
+        .invite(&server, json!({"role": "user"}))
+        .await;
+    let time = page_time(&server.page, &server.token).await;
+    let nonce = Nonce::random();
+    for (person, page) in [
+        (&alice, NETWORKS),
+        (&bob, NETWORKS),
+        (&invited, INVITATION),
+        (&Person::admin(&server), NETWORKS),
+    ] {
+        let asked = Asked {
+            method: "GET",
+            target: page,
+            body: b"",
+        };
+        let header = seal::sign(&person.signer, &person.key, time, nonce, asked);
+        let mut heard = Vec::new();
+        for _ in 0..2 {
+            let answer = send(&server.page, "GET", page, &header, "").await.unwrap();
+            heard.push((answer.status, value(&answer)["error"].clone()));
+        }
+        assert_eq!(heard[0], (200, Value::Null), "{page}");
+        assert_eq!(heard[1], (401, json!("repeated")), "{page}");
+    }
+}
+
+/// Which files are broken is for admins. And the log says which of them has invited somebody.
+#[tokio::test]
+async fn what_only_admins_hear() {
+    let folder = TestFolder::new("account-left-out");
+    let token = init(&folder.0, "lease_minutes = 60");
+    fs::create_dir(folder.0.join("networks")).unwrap();
+    fs::write(folder.0.join("networks").join("broken.db"), "x").unwrap();
+    let server = Running::start(&folder.0, &token);
+    let boss = make(&server, "boss", "admin", 1).await;
+    let alice = make(&server, "alice", "user", 2).await;
+    for (person, number) in [(&boss, 1), (&alice, 0)] {
+        let (_, answer) = person.ask(&server, "GET", NETWORKS, Value::Null).await;
+        assert_eq!(answer["left_out"].as_array().unwrap().len(), number);
+    }
+    boss.invite(&server, json!({"role": "user"})).await;
+    let (_, log) = boss
+        .ask(&server, "GET", "/v1/admin/audit", Value::Null)
+        .await;
+    assert_eq!(log["entries"][0]["actor"], "account boss");
+    assert_eq!(log["entries"][0]["action"], "invitation made");
+}
+
+/// Somebody has stolen an admin's password. While it is replaced, they go on inviting themselves.
+#[tokio::test]
+async fn no_invitation_outlives_the_password_that_made_it() {
+    let (_folder, server) = start("account-race");
+    let boss = make(&server, "boss", "admin", 1).await;
+    for key in 1..9 {
+        let thief = Person::account("boss", key);
+        let steal = async || {
+            let role = json!({"role": "admin"});
+            thief.ask(&server, "POST", INVITATIONS, role).await.0
+        };
+        let change = thief.send_key(&server, PASSWORD, [key + 1; 32], json!({}));
+        let (a, b, c, changed, d, e, f) =
+            tokio::join!(steal(), steal(), steal(), change, steal(), steal(), steal());
+        assert_eq!(changed.0, 204);
+        for status in [a, b, c, d, e, f] {
+            assert!(matches!(status, 201 | 401 | 409), "{status}");
+        }
+        let (_, list) = Person::admin(&server)
+            .ask(&server, "GET", ACCOUNTS, Value::Null)
+            .await;
+        assert_eq!(list["invitations"], json!([]), "round {key}");
+    }
+    assert_eq!(boss.send(&server, "GET", NETWORKS, "").await.status, 401);
 }
 
 #[tokio::test]

@@ -85,7 +85,7 @@ Managed devices
 Server
 - A page about a network takes `Within`, never a network by name or from `networks()`. `Caller::may_use` is the only place that compares an owner. A network that somebody may not use is the same as none, to the last byte.
 - No answer has a code (`meshnet-proof`) before the request had a right one. Otherwise strangers could try passwords at home.
-- Accounts and invitations count only in `control.db`. Whatever ends an access (new password, removal, new token, `restored`) also ends the invitations that it could have made.
+- Accounts and invitations count only in `control.db`. Whatever ends an access (new password, removal, new token, `restored`) also ends the invitations that it could have made. Whatever gives a lasting access checks the `Credential` again inside its own transaction.
 - The strongest rules are constraints in the schema. A change, its audit entry and the new version are one transaction. The log is append-only.
 - Snapshots are whole, signed over the exact bytes, and repeat the nonce of the request. Unknown fields are errors.
 - A rule is once in a snapshot and always in the same order. Agents refuse duplicates.

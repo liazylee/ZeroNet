@@ -19,7 +19,8 @@ State of 1.0, 2027-01-01. Delete a line when it is no longer true. The short lis
 - The server is trusted completely: whoever controls it can add devices and give them every right.
 - Admins can do everything in all spaces, also those of other accounts, and read their keys. Whoever can change the page on its way can take token and password when they are typed.
 - A proxy that reads along (Cloudflare) can try passwords against a signed request at home. Only a long random password is safe from that; only the page asks for 12 characters.
-- Whoever knows the name of an account can keep it out of the page with 10 wrong tries a minute. The token always works.
+- Whoever knows the name of an account can keep it out of the page with 10 wrong tries a minute. Without a name, about 700 requests a second keep everybody out, which nginx allows only to some 70 addresses together. The token always works.
+- An invitation stays in the history of the browser that opened it. It is worth nothing once it was used.
 - A script that got into the page could use a key that the browser keeps to change the password or, for an admin, to invite somebody.
 - Somebody who was removed still knows the keys of their spaces. Replace those keys.
 - A refusal is not signed: whoever controls the proxy can switch managed devices off. They gain no access.

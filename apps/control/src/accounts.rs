@@ -168,11 +168,11 @@ async fn invite(
     };
     let mut key = [0; 32];
     getrandom::fill(&mut key).expect("the operating system must provide random bytes");
-    let by = caller.account().map(|account| account.id.clone());
+    let by = caller.credential();
     let first = server.first();
     let invitation = first
         .store_for(caller.name(), move |store| {
-            store.invite(purpose, key, by.as_ref(), SystemTime::now())
+            store.invite(purpose, key, &by, SystemTime::now())
         })
         .await?;
     let digits: String = key.iter().map(|byte| format!("{byte:02x}")).collect();

@@ -117,7 +117,7 @@ There is no open registration. An admin makes an invitation, and whoever has it 
 
 An example: the salt `fd54a6e62da5581bd81c51020e8d9c2f7fd733c76f2ac53489778e51a48ce64e`, the name `alice` and the password `correct horse battery staple` give the key `ee8a9072817f...125d3`. Covered with the key of 32 bytes `07` and the nonce of the [example above](#is-it-the-right-server), it is `c8c844964238...f7bc3`.
 
-- A new password ends the old one at once, everywhere, and with it all open invitations for or by this account. So does removing the account. `meshnet-control new-admin-token` ends all open invitations.
+- A new password must be another one: 409 `same_password`. It ends the old one at once, everywhere, and with it all open invitations for or by this account. So does removing the account. `meshnet-control new-admin-token` ends all open invitations.
 - **If no answer comes** to a `POST` with `hidden_key`, ask for something with the new key. That shows whether it was done.
 - After `meshnet-control restored`, `is_locked` is true for every account: nobody can sign in before they have used an invitation for a new password.
 
@@ -209,7 +209,7 @@ In a rule, `destination` is a number for a device, or an object for machines beh
 | 404 | `unknown_account`, `unknown_invitation`, `unknown_device`, `unknown_rule`, `unknown_network` (a published one), `no_such_network`, `no_such_page` |
 | 405 | `wrong_method` |
 | 408 | `too_slow`: the body did not come within 5 seconds |
-| 409 | `wrong_fingerprint`, `wrong_state`, `name_taken`, `too_many_networks`, `too_many_of_yours` (5 networks for a `user`), `too_many_today` (20 made in a day), `account_name_taken`, `other_account` (the invitation is for a new password of another one), `old_password` (it was replaced meanwhile), `no_account` (the token has no password), `has_members`, `first_network`, `no_tls`, `no_join`, `tunnel_key_taken`, `no_address`; for networks behind a gateway `overlap`, `not_published`, `hides_server` |
+| 409 | `wrong_fingerprint`, `wrong_state`, `name_taken`, `too_many_networks`, `too_many_of_yours` (5 networks for a `user`), `too_many_today` (20 made in a day), `account_name_taken`, `other_account` (the invitation is for a new password of another one), `replaced_meanwhile` (the password or token that signed this, before it was done), `same_password`, `no_account` (the token has no password), `has_members`, `first_network`, `no_tls`, `no_join`, `tunnel_key_taken`, `no_address`; for networks behind a gateway `overlap`, `not_published`, `hides_server` |
 | 413 | `bad_request`: the body is larger than 16 KiB |
 | 429 | `too_many_tries`, see [above](#is-it-the-right-server); `too_many_requests`: 10,000 in a minute |
 | 500 | `internal`: the server's own log says more |

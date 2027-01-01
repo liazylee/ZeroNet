@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
+import { askAs, keyOfAccount } from "./ask.mjs";
 import { enter } from "./enter.mjs";
 
 const [programs, shots] = process.argv.slice(2);
@@ -83,7 +84,10 @@ relay = { address = "127.0.0.1:18180", name = "r", ${tls} }
   await boss.waitForSelector("h1:text-is('登录')");
   assert.equal(await boss.locator("text=/^注册$/").count(), 0);
   await shot(boss, "1-sign-in");
+  await signIn(boss, "张三", "a password that nobody has");
+  await boss.waitForSelector(".bad:has-text('账号名或密码不正确')");
   await signIn(boss, "admin", "a password that nobody has");
+  await boss.waitForResponse((r) => r.url().endsWith("/networks"));
   await boss.waitForSelector(".bad:has-text('账号名或密码不正确')");
   await boss.click("text=用管理令牌登录");
   await boss.fill("input[type=password]", token);
@@ -121,6 +125,10 @@ relay = { address = "127.0.0.1:18180", name = "r", ${tls} }
   // She has no space yet, so the page for a new one is there at once.
   await alice.waitForSelector("h1:text-is('新建空间')");
   await until("her tabs", async () => String(await tabs(alice)) === "+ 新建空间,我的账号 alice");
+  // Somebody else's program makes the same key from the password, as the contract says.
+  const contract = await keyOfAccount(18171, "alice", password);
+  const seen = await askAs(18171, "MeshNetAccount alice.", contract, "/v1/admin/networks");
+  assert.deepEqual(seen.you, { name: "alice", role: "user" });
   ok("registered with the link, and signed in");
 
   await alice.fill("form input >> nth=0", "lab");
@@ -181,6 +189,14 @@ relay = { address = "127.0.0.1:18180", name = "r", ${tls} }
   };
   await change("not her password", "another password 1");
   await alice.waitForSelector("#message:has-text('当前密码不正确')");
+  await change(password, password);
+  await alice.waitForSelector("#message:has-text('请换一个不同的')");
+  // The server does it at once, but the answer takes longer than the page waits between two looks.
+  await alice.route("**/v1/admin/password", async (route) => {
+    const answer = await route.fetch();
+    await new Promise((r) => setTimeout(r, 4000));
+    await route.fulfill({ response: answer });
+  });
   await change(password, "another password 1");
   await alice.waitForSelector(".good:has-text('已修改')");
   await alice.waitForTimeout(3500); // the page goes on with the new one

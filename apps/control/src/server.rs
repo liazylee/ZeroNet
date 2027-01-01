@@ -571,7 +571,8 @@ impl From<storage::Error> for Failure {
             Refusal::HidesServer { .. } => (StatusCode::CONFLICT, "hides_server"),
             Refusal::UnknownAccount(_) => (StatusCode::NOT_FOUND, "unknown_account"),
             Refusal::AccountNameTaken(_) => (StatusCode::CONFLICT, "account_name_taken"),
-            Refusal::OldPassword => (StatusCode::CONFLICT, "old_password"),
+            Refusal::ReplacedMeanwhile => (StatusCode::CONFLICT, "replaced_meanwhile"),
+            Refusal::SamePassword => (StatusCode::CONFLICT, "same_password"),
             Refusal::UnknownInvitation(_) => (StatusCode::NOT_FOUND, "unknown_invitation"),
             Refusal::InvitationOfAnother(_) => (StatusCode::CONFLICT, "other_account"),
             Refusal::TooManyPending => (StatusCode::TOO_MANY_REQUESTS, "too_many_pending"),
@@ -856,7 +857,7 @@ pub(crate) mod tests {
                     "lab".parse().unwrap(),
                     prefix,
                     access,
-                    &Caller::holder_of_token(),
+                    &Caller::holder_of_token([0; 32]),
                 )
                 .await;
             let lab = lab.unwrap();

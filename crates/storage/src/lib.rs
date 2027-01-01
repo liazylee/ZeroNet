@@ -40,7 +40,7 @@ use thiserror::Error;
 
 pub use access::{Access, Admission, InvalidAdmission, InvalidMembersMay, MembersMay};
 pub use accounts::{
-    Account, AccountId, INVITATION_LASTS, InvalidRole, Invitation, Key, Purpose, Role,
+    Account, AccountId, Credential, INVITATION_LASTS, InvalidRole, Invitation, Key, Purpose, Role,
 };
 pub use audit::AuditEntry;
 pub use devices::{Device, MAX_PENDING, MOST_BY_KEY};
@@ -192,8 +192,10 @@ pub enum Refusal {
     UnknownAccount(DeviceName),
     #[error("there is an account {0} already")]
     AccountNameTaken(DeviceName),
-    #[error("the password of this account was replaced meanwhile")]
-    OldPassword,
+    #[error("the password or token that this was signed with was replaced meanwhile")]
+    ReplacedMeanwhile,
+    #[error("that is the password until now. Choose another one")]
+    SamePassword,
     #[error("invitation {0} was used or withdrawn, or it has run out")]
     UnknownInvitation(u64),
     #[error("this invitation is for a new password of {0}")]

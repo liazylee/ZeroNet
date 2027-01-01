@@ -131,6 +131,18 @@ join = { address = "mesh.example.org:${PROXY}", tls = "public-ca" }
     return { name, extractable: key.extractable, out, others: Object.keys({ ...localStorage, ...sessionStorage }) };
   });
   assert.deepEqual(stored, { name: null, extractable: false, out: null, others: [] });
+  // Before there were accounts, the browser kept the key alone.
+  await page.evaluate(async () => {
+    const opening = indexedDB.open("meshnet", 1);
+    await new Promise((r) => (opening.onsuccess = r));
+    const keys = opening.result.transaction("keys", "readwrite").objectStore("keys");
+    const found = keys.get("admin");
+    await new Promise((r) => (found.onsuccess = r));
+    await new Promise((r) => (keys.put(found.result.key, "admin").onsuccess = r));
+    opening.result.close();
+  });
+  await page.reload();
+  await isIn(page);
   console.log("ok: with it, a reload and another tab are signed in, and no script can read the key");
 
   // The key of the space goes through the proxy too.

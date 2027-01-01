@@ -14,7 +14,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use meshnet_control_domain::{DeviceName, Nonce, PeerId, Proof, request::Asked};
-use meshnet_storage::{Account, Invitation, Role};
+use meshnet_storage::{Account, Credential, Invitation, Role};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -29,6 +29,8 @@ use crate::{
 pub(crate) struct Caller {
     /// `None` is the holder of the admin token.
     account: Option<Account>,
+    /// What they have shown: the hash of the token, or what they sign with.
+    key: Key,
     channel: Channel,
 }
 
@@ -37,20 +39,29 @@ enum Channel {
     /// Through TLS that ends here.
     Tls,
     /// Perhaps through somebody who reads along.
-    Signed { key: Key, nonce: Nonce },
+    Signed(Nonce),
 }
 
 impl Caller {
     /// Through TLS that ends here. Everybody else has to sign.
-    pub fn holder_of_token() -> Self {
+    pub fn holder_of_token(token_hash: Key) -> Self {
         Self {
             account: None,
+            key: token_hash,
             channel: Channel::Tls,
         }
     }
 
     pub fn account(&self) -> Option<&Account> {
         self.account.as_ref()
+    }
+
+    /// To be looked at once more before something lasting is given away.
+    pub fn credential(&self) -> Credential {
+        match &self.account {
+            None => Credential::Token(self.key),
+            Some(account) => Credential::Account(account.id.clone(), self.key),
+        }
     }
 
     /// For the log. `None` is the holder of the admin token.
@@ -76,19 +87,19 @@ impl Caller {
 
     /// `secret` as it is, or covered.
     pub fn tell(&self, secret: String) -> Told {
-        match &self.channel {
+        match self.channel {
             Channel::Tls => Told::Plain(secret),
-            Channel::Signed { key, nonce } => Told::Hidden(seal::hide(key, *nonce, &secret)),
+            Channel::Signed(nonce) => Told::Hidden(seal::hide(&self.key, nonce, &secret)),
         }
     }
 
     /// The key that this was signed with, and the new one that came with it, covered.
     pub fn uncover(&self, hidden: &str) -> Result<(Key, Key), Failure> {
-        let Channel::Signed { key, nonce } = &self.channel else {
+        let Channel::Signed(nonce) = self.channel else {
             return Err(bad_key());
         };
-        let new = seal::uncover_key(key, *nonce, hidden).ok_or_else(bad_key)?;
-        Ok((*key, new))
+        let new = seal::uncover_key(&self.key, nonce, hidden).ok_or_else(bad_key)?;
+        Ok((self.key, new))
     }
 }
 
@@ -201,7 +212,9 @@ pub(crate) async fn only_token(
     if presented != token_hash(&server).await? {
         return Err(refusal());
     }
-    request.extensions_mut().insert(Caller::holder_of_token());
+    request
+        .extensions_mut()
+        .insert(Caller::holder_of_token(presented));
     Ok(next.run(request).await)
 }
 
@@ -247,7 +260,8 @@ pub(crate) async fn only_signed(
     let who = who.map_or(PeerId([0; PeerId::LEN]), signer_id);
     letter.parts.extensions.insert(Caller {
         account,
-        channel: Channel::Signed { key, nonce },
+        key,
+        channel: Channel::Signed(nonce),
     });
     letter.answer(&server, who, &key, next).await
 }

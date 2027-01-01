@@ -27,6 +27,46 @@ impl AccountId {
     }
 }
 
+/// What somebody has shown when they asked. Between that and the change it may have been replaced,
+/// perhaps because it was stolen. So whatever gives a lasting access looks at it once more, in the
+/// same step.
+#[derive(Clone)]
+pub enum Credential {
+    /// The hash of the admin token.
+    Token(Key),
+    Account(AccountId, Key),
+}
+
+impl Credential {
+    fn is_good(&self, db: &Connection) -> rusqlite::Result<bool> {
+        match self {
+            Self::Token(key) => {
+                let query = "SELECT admin_token_hash = ?1 FROM network";
+                db.query_row(query, [key], |row| row.get(0))
+            }
+            Self::Account(id, key) => {
+                let query = "SELECT EXISTS (SELECT 1 FROM account WHERE id = ?1 AND key = ?2)";
+                db.query_row(query, params![id.as_str(), key], |row| row.get(0))
+            }
+        }
+    }
+
+    fn check(&self, db: &Connection) -> Result<(), Error> {
+        if self.is_good(db)? {
+            Ok(())
+        } else {
+            Err(Refusal::ReplacedMeanwhile.into())
+        }
+    }
+
+    fn account(&self) -> Option<&AccountId> {
+        match self {
+            Self::Token(_) => None,
+            Self::Account(id, _) => Some(id),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     /// Everything that the admin token can do.
@@ -205,16 +245,16 @@ impl Store {
         Ok(open_invitation(&self.db, id, now)?)
     }
 
-    /// `by` is the account that invites, or `None` for the holder of the admin token. If it has been
-    /// removed since it asked, nothing is made.
+    /// Nothing is made if what `by` has shown is not good any more.
     pub fn invite(
         &mut self,
         purpose: Purpose,
         key: Key,
-        by: Option<&AccountId>,
+        by: &Credential,
         now: SystemTime,
     ) -> Result<Invitation, Error> {
         self.change(now, |tx| {
+            by.check(tx)?;
             tx.execute(
                 "DELETE FROM invitation WHERE expires_at <= ?1",
                 [seconds(now)],
@@ -231,7 +271,13 @@ impl Store {
             let id = tx.query_row(
                 "INSERT INTO invitation (key, role, account, made_by, expires_at)
                  VALUES (?1, ?2, ?3, ?4, ?5) RETURNING id",
-                params![key, role, account, by.map(AccountId::as_str), expires_at],
+                params![
+                    key,
+                    role,
+                    account,
+                    by.account().map(AccountId::as_str),
+                    expires_at
+                ],
                 |row| row.get(0),
             )?;
             let change = Change {
@@ -309,8 +355,8 @@ impl Store {
         })
     }
 
-    /// For somebody who has signed with the key `old`. If that is not the account's any more, a link
-    /// for a new password was used meanwhile, perhaps because the old one was stolen. That one stays.
+    /// For somebody who has signed with the key `old`. If a link for a new password was used meanwhile,
+    /// that one stays.
     pub fn replace_account_key(
         &mut self,
         account: &Account,
@@ -319,14 +365,7 @@ impl Store {
         now: SystemTime,
     ) -> Result<(), Error> {
         self.change(now, |tx| {
-            let is_right: bool = tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM account WHERE id = ?1 AND key = ?2)",
-                params![account.id.as_str(), old],
-                |row| row.get(0),
-            )?;
-            if !is_right {
-                return Err(Refusal::OldPassword.into());
-            }
+            Credential::Account(account.id.clone(), old).check(tx)?;
             set_key(tx, &account.id, new)?;
             let change = Change {
                 actor: Actor::Account(account.name.clone()),
@@ -362,7 +401,11 @@ impl Store {
 
 /// Links for a new password that are still on their way would undo this one. And whoever knew the old
 /// one may have invited somebody with it.
-fn set_key(tx: &Connection, account: &AccountId, key: Key) -> rusqlite::Result<()> {
+fn set_key(tx: &Connection, account: &AccountId, key: Key) -> Result<(), Error> {
+    // That would end nothing, and whoever does this because it was stolen would believe it did.
+    if Credential::Account(account.clone(), key).is_good(tx)? {
+        return Err(Refusal::SamePassword.into());
+    }
     tx.execute(
         "UPDATE account SET key = ?2 WHERE id = ?1",
         params![account.as_str(), key],

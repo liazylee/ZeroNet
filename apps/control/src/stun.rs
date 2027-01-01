@@ -234,7 +234,7 @@ mod tests {
                 "lab".parse().unwrap(),
                 prefix,
                 access,
-                &crate::caller::Caller::holder_of_token(),
+                &crate::caller::Caller::holder_of_token([0; 32]),
             )
             .await;
         drop(added.unwrap());
