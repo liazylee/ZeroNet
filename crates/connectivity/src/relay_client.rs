@@ -283,7 +283,7 @@ async fn log_in(
 
 /// Why a connection is over, if it did not fail.
 enum End {
-    Silent,
+    Ordinary,
     /// It belongs to a network in which this computer is no more.
     OtherNetwork,
 }
@@ -306,7 +306,7 @@ async fn exchange(
             let message = tokio::select! {
                 frame = outgoing.recv() => match frame {
                     Some(frame) => Message::Binary(frame),
-                    None => return Ok(End::Silent),
+                    None => return Ok(End::Ordinary),
                 },
                 _ = ping.tick() => Message::Ping(Bytes::new()),
                 () = ping_now.notified() => Message::Ping(Bytes::new()),
@@ -316,7 +316,7 @@ async fn exchange(
     };
     let read = async {
         let mut silent_until = Instant::now() + protocol::IDLE_TIMEOUT;
-        let mut end = End::Silent;
+        let mut end = End::Ordinary;
         loop {
             let message = tokio::select! {
                 message = stream.next() => message,
@@ -334,15 +334,15 @@ async fn exchange(
                 }
             };
             let Some(message) = message else {
-                return Ok(End::Silent);
+                return Ok(End::Ordinary);
             };
             silent_until = Instant::now() + protocol::IDLE_TIMEOUT;
-            end = End::Silent;
+            end = End::Ordinary;
             if let Message::Binary(frame) = message?
                 && let Some((source, payload)) = protocol::decode_datagram(&frame)
                 && events.send(Event::Datagram(source, payload)).await.is_err()
             {
-                return Ok(End::Silent);
+                return Ok(End::Ordinary);
             }
         }
     };
