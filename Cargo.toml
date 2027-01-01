@@ -23,6 +23,14 @@ version = "0.2.0"
 edition = "2024"
 publish = false
 
+# Small programs: together these more than halve the agent. A panic still unwinds, because with
+# "abort" one failed task would end the whole service.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 
