@@ -16,6 +16,6 @@ Three scripts that install, upgrade and remove MeshNet with all rights, and look
 
 One of those devices is a [member without scruples](../../apps/agent/examples/visitor.rs). It has no network card and ignores the rules of the space, so what it does not reach was kept out by this computer.
 
-Each line begins with `ok`, `WRONG` or `note`. One that is wrong does not end the trial, only its result. The workflow shows how to build what they need: the programs, both installers, the package of version 0.1.0, and an installer whose `meshnet-agent` does not start.
+Each line begins with `ok`, `WRONG` or `note`. One that is wrong does not end the trial, unless nothing after it would make sense, but it decides the result. The workflow shows how to build what they need: the programs, the installers, the package of version 0.1.0, and an installer whose `meshnet-agent` does not start.
 
 **What they cannot show:** a restart of the computer, sleep, a download through a browser with its warnings, the pages of the installers, a password dialog that somebody answers, and Windows 10 and 11 themselves: GitHub's computers have Windows Server.
