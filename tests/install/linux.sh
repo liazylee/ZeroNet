@@ -51,6 +51,15 @@ tar -C "$work" -xzf "$archive"
 installer=$work/meshnet/install.sh
 same 'the archive' "$(ls "$work/meshnet" | tr '\n' ' ')" 'install.sh license.txt meshnet meshnet-agent third-party-licenses.txt '
 
+part 'a folder for programs in which everybody may write'
+# GitHub's computers have it like that.
+sudo chmod 777 /usr/local/bin
+that 'install.sh refuses it' 0 refused sudo "$installer" "$lab" desk
+that 'and says why' 0 grep -q 'other users can write to /usr/local/bin' <<<"$why"
+that 'nothing was installed' 0 gone "$unit"
+sudo chown root:root /usr/local /usr/local/bin
+sudo chmod 755 /usr/local /usr/local/bin
+
 part 'a new installation with one key'
 must 'install.sh with a key' 0 sudo "$installer" "$lab" desk
 desk=$(device lab desk | jq -r .address)
