@@ -301,5 +301,9 @@ mod tests {
                       9adb98adf6996e86e25301e5bc476263de03a0dc2a19617967219e9edc47506b\
                       58c0bb291e92d2503adf4a688e66879202f551eb56c7826d";
         assert_eq!(hide(&hash, nonce, key), hidden);
+        // The key of an account, as somebody with an invitation sends it.
+        let key = from_hex("ee8a9072817fbf380e7e6bb1ce8985562764a728b8aab999268f552c556125d3");
+        let hidden = "c8c8449642380085d85239e46502f081be2fe381036c2b5ce3d8292f831f7bc3";
+        assert_eq!(hide_key(&KEY, nonce, &key.unwrap()), hidden);
     }
 }

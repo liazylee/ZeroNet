@@ -14,6 +14,7 @@ cargo test --release --workspace -- --ignored   # the slow ones, about four minu
 | Their longer forms | `... tunnel kernel`, `agent outage`, `agent speed`, `gateway restarts`, `control stress`, `cli idle` | the same |
 | nginx and the server as installed | `sudo bash deploy/single-vps/lab/check.sh target/debug` (43 lines `ok`) | Linux, root, nginx, Python 3 |
 | The admin's page in Chrome, the app with the real service | [`tests/e2e`](../../tests/e2e/README.md) | Node.js, Chrome; the app only on Windows |
+| Accounts, without a browser | `cargo test -p meshnet-control --test accounts`, `cargo test -p meshnet-storage --test accounts` | nothing special |
 | The app's window with a played service | `cargo test -p meshnet-desktop --test window` (twelve lines `ok`) | Windows or macOS. `MESHNET_PICTURES=<folder>` saves pictures on Windows |
 | Installers without rights | `packaging/{linux/test.sh,macos/test.sh,windows/test.ps1}` | that system |
 | The Linux package on 20 systems, with their own kernels | [`tests/platform/linux/run.sh`](../../tests/platform/linux/README.md) | Docker, KVM |
@@ -89,6 +90,7 @@ Long record: `git show docs-archive-2027-01-01:records/acceptance/managed-trio.m
 | 2027-01-01, simulation | 6,000 random worlds of two devices, by a tester who had not built it | found three serious mistakes; after the repair the longest wait for payload is 3.9 s (before it 30 s). A part of it is now `crates/connectivity/tests/worlds.rs` |
 | Lab | a third device joins during a download of 4.3 GB | longest silence 9 ms |
 | Lab | 18,683 packets captured in the middle | the known text 0 times |
+| 2027-01-01, `feature/accounts`, Windows | accounts in Chrome with the real server, relay and two agents: invited, registered, space made, both devices entered with its key | both ping each other through the tunnel after about 1 s; another account sees nothing of it; no secret in 137 requests. Tests of `meshnet-control` and `meshnet-storage` pass but for the known one above. Not run: the other crates (not changed), Linux, macOS |
 | Full test run, `d9676db` | `cargo test --workspace --no-fail-fast` | Linux 603 passed; Windows 595 passed, the 2 above failed. For macOS only a type check of connectivity, agent and CLI (`cargo clippy --target aarch64-apple-darwin`), no run |
 
 Each larger feature was also tried by a tester who had not built it. Serious findings that changed the design are in [decisions.md](decisions.md).

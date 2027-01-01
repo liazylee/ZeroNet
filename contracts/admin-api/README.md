@@ -2,9 +2,16 @@
 
 What the admin can do over HTTP. Served by `apps/control`; the page in `apps/web-admin` uses all of this. Background: [architecture](../../docs/dev/architecture.md). HTTP/1.1 with JSON, times in seconds since 1970.
 
-## Who is the admin
+## Who may ask
 
-Whoever sends the token that `meshnet-control init` showed:
+| Who | May | How they show it |
+|---|---|---|
+| The holder of the admin token | Everything | The token through TLS, or signed requests |
+| An [account](#accounts) with the role `admin` | The same | Signed requests |
+| An account with the role `user` | Make up to 5 networks, and everything about those. Any other one does not exist for it: 404 `no_such_network` | Signed requests |
+| Somebody with an [invitation](#accounts) | Make one account, or give one a new password | Signed requests |
+
+The token is what `meshnet-control init` showed:
 
 ```text
 authorization: Bearer meshnet-admin-<64 hexadecimal digits>
@@ -46,6 +53,13 @@ authorization: MeshNetPage <time>.<nonce>.<code>        in the request
 meshnet-proof: <code>                                   in the answer
 ```
 
+An account signs with the key made from its [password](#accounts), and an invitation with its own. Everything else is the same, but the header says who it is:
+
+```text
+authorization: MeshNetAccount <name>.<time>.<nonce>.<code>
+authorization: MeshNetInvitation <id>.<time>.<nonce>.<code>
+```
+
 The time is in milliseconds since 1970, the nonce 32 lowercase hexadecimal digits, new for each request. The codes are about these lines, with a line feed between them and none at the end:
 
 | Request | Answer |
@@ -57,7 +71,7 @@ The time is in milliseconds since 1970, the nonce 32 lowercase hexadecimal digit
 | path and query exactly as sent | |
 | SHA-256 of the body, in hexadecimal digits, also if it is empty | |
 
-Believe no answer without the right code, not even a refusal. Only two kinds from the server have none: the answer to a request without a readable header, and 404 `no_such_page` or 405 for a page that does not exist. **A proxy in front of it has answers of its own**, such as 429, 502 or a page that looks for robots. They mean "no answer, try again". Only a 401 without the right code says that the token may be wrong. If the refusal is `clock`, sign again with its `server_time` and a new nonce, as [devices do](../device-sync/README.md#every-request-is-signed).
+Believe no answer without the right code, not even a refusal. **The server gives a code only to whoever has sent a right one**: a code made with somebody's password would let strangers try passwords at home. So these have none: 401 `not_admin`, 429 `too_many_tries`, 408 and 413, and 404 `no_such_page` or 405 for a page that does not exist. **A proxy in front of it has answers of its own**, such as 429, 502 or a page that looks for robots. They mean "no answer, try again". Only a 401 without the right code says that the token or password may be wrong, and it does not say whether there is such an account. After 10 wrong codes for one name within a minute, the right one is refused too until the minute is over, with 429 `too_many_tries`. The token has no such limit. If the refusal is `clock`, sign again with its `server_time` and a new nonce, as [devices do](../device-sync/README.md#every-request-is-signed).
 
 An example: token `meshnet-admin-example`, time `1798628400000`, nonce `000102030405060708090a0b0c0d0e0f`, `POST /v1/admin/rules?x=1` with the body `{}`. The code of the request begins with `d7f2ef66`, and that of the answer `200` with the body `{}` with `f9562cc9`.
 
@@ -67,8 +81,8 @@ One server can have up to 32 networks. They know nothing of each other: the same
 
 | Request | Body | Answer |
 |---|---|---|
-| `GET /v1/admin/networks` | | `{ "networks": [ ... ], "left_out": [ ... ] }`: the status of each, the first network first, and a sentence for each file that the server cannot use |
-| `POST /v1/admin/networks` | `{ "name": "lab", "prefix": "10.78.0.0/24" }`, and if wanted the two fields of `PATCH` | 201 and its status. It has the settings of `control.toml`, and is served at once |
+| `GET /v1/admin/networks` | | `{ "you": { "name": "alice", "role": "user" }, "networks": [ ... ], "left_out": [ ... ] }`: who asks (`name` is `null` for the token), the status of each network that they may use, for admins the first network first, and for admins a sentence for each file that the server cannot use |
+| `POST /v1/admin/networks` | `{ "name": "lab", "prefix": "10.78.0.0/24" }`, and if wanted the two fields of `PATCH` | 201 and its status. It has the settings of `control.toml`, and is served at once. It belongs to the account that has made it, for good |
 | `PATCH /v1/admin/networks/{name}` | One or both of `{ "admission": "key", "members_may": ["ping"] }` | The status |
 | `GET /v1/admin/networks/{name}/key` | | The [space key](#the-space-key) |
 | `POST /v1/admin/networks/{name}/key` | | The same, with a new secret. With the old key, devices can only ask from now on. Members notice nothing |
@@ -79,6 +93,33 @@ One server can have up to 32 networks. They know nothing of each other: the same
 `members_may` is what every member may do with every other one, without a rule for it: `[]`, `["ping"]` or `["ping", "tcp", "udp"]`. It is not listed among the rules, and says nothing about machines behind gateways. Without these fields, a new network has `"approval"` and `[]`, and so has every network from before.
 
 **All pages below exist for each network**, as `/v1/admin/networks/{name}/...`, for example `GET /v1/admin/networks/lab/devices`. As they stand here, without a name, they mean the first network, the one that `init` made. Its name and its addresses cannot be changed. If the file of one is damaged when the server starts, that network is in `left_out`.
+
+## Accounts
+
+There is no open registration. An admin makes an invitation, and whoever has it chooses a name and a password. The first three rows and the last one are for admins only: others get 403 `not_allowed`.
+
+| Request | Body | Answer |
+|---|---|---|
+| `GET /v1/admin/accounts` | | `{ "accounts": [ ... ], "invitations": [ ... ] }`. An account has `name`, `role`, `is_locked`, `made_at`, and `networks`, the names of those that it has made. An invitation that can still be used has `id`, `expires_at`, and either `role` or `account`, the other one is `null` |
+| `POST /v1/admin/invitations` | `{ "role": "user" }` or `{ "role": "admin" }` for a new account, `{ "account": "alice" }` for a new password | 201 and the invitation, with its text in `invitation`, or covered in `hidden` like [the space key](#the-space-key). It is never told again |
+| `DELETE /v1/admin/invitations/{id}` | | 204. It opens nothing any more |
+| `GET /v1/admin/salt` | | `{ "salt": "..." }`, for everybody, without a code. Only at the page's address, like the next three |
+| `GET /v1/admin/invitation` | | Signed with an invitation: what it is for |
+| `POST /v1/admin/invitation` | `{ "name": "alice", "hidden_key": "..." }` | Signed with an invitation: 201, `name` and `role`. That uses it up. For a new password, `name` must be the account's |
+| `POST /v1/admin/password` | `{ "hidden_key": "..." }` | 204. Signed by an account, with the key until now |
+| `DELETE /v1/admin/accounts/{name}` | | 204. Its networks stay, and from then on only admins may use them |
+
+**An invitation** is `meshnet-invitation-<id>-<64 hexadecimal digits>`. The digits are the 32 bytes of the key that it signs with. It is good once, for seven days. The page takes it from a link, `https://mesh.example.org/#invite=<invitation>`: what stands behind `#` is not sent to any server.
+
+**The key of an account** is PBKDF2 with HMAC-SHA256, 600,000 rounds and 32 bytes, of the password in Unicode's form NFKC. Its salt is `MeshNet account v1`, the `salt` of the server and the name, with a line feed between them. **The server never sees the password**, so it cannot refuse a bad one. Whoever writes another program should ask for 12 characters, as the page does.
+
+**`hidden_key`** is the new key, covered like the space key, with the key that signs the request and its nonce, but about `MeshNet hidden request v1`. If you sign again, for example after `clock`, cover it again with the new nonce.
+
+An example: the salt `fd54a6e62da5581bd81c51020e8d9c2f7fd733c76f2ac53489778e51a48ce64e`, the name `alice` and the password `correct horse battery staple` give the key `ee8a9072817f...125d3`. Covered with the key of 32 bytes `07` and the nonce of the [example above](#is-it-the-right-server), it is `c8c844964238...f7bc3`.
+
+- A new password ends the old one at once, everywhere, and with it all open invitations for or by this account. So does removing the account. `meshnet-control new-admin-token` ends all open invitations.
+- **If no answer comes** to a `POST` with `hidden_key`, ask for something with the new key. That shows whether it was done.
+- After `meshnet-control restored`, `is_locked` is true for every account: nobody can sign in before they have used an invitation for a new password.
 
 ## The space key
 
@@ -92,7 +133,7 @@ An example: with the token and the nonce of the [example above](#is-it-the-right
 
 | Request | Body | Answer |
 |---|---|---|
-| `GET /v1/admin/status` | | The network, its version, how many devices are in which state, how many rules and published networks there are, how many addresses cannot be given out yet, `devices_ahead`, `admission`, `members_may`, `join`, the [line](../device-sync/README.md#the-join-line) without the secret of the [key](#the-space-key), and `key_id`: 16 hexadecimal digits that say nothing about the key, and are other ones after it was replaced |
+| `GET /v1/admin/status` | | The network, its `owner` (the account that has made it, or `null`), its version, how many devices are in which state, how many rules and published networks there are, how many addresses cannot be given out yet, `devices_ahead`, `admission`, `members_may`, `join`, the [line](../device-sync/README.md#the-join-line) without the secret of the [key](#the-space-key), and `key_id`: 16 hexadecimal digits that say nothing about the key, and are other ones after it was replaced |
 | `GET /v1/admin/devices` | | `{ "devices": [ ... ] }`. Also `?state=pending`, `approved`, `rejected`, `removed` |
 | `POST /v1/admin/devices/{id}/approve` | `{ "fingerprint": "0bfc-..." }` | The device, now with an address |
 | `POST /v1/admin/devices/{id}/reject` | | The device. Only for one that waits |
@@ -121,7 +162,7 @@ A device:
 
 `devices_ahead` in the status is a list of device numbers, normally empty. These members have proved that they hold a newer version than the server knows: an old backup was put back, and `meshnet-control restored` was forgotten. The list starts empty whenever the server starts.
 
-An audit entry. `version` is the version of the network after this. Several entries can have the same one: if a gateway is removed, each of its networks has an entry too.
+An audit entry. `actor` is `admin` for the token, `account alice`, `device 3`, or `console` for a command on the server. What happens to accounts and invitations is in the log of the first network. `version` is the version of the network after this. Several entries can have the same one: if a gateway is removed, each of its networks has an entry too.
 
 ```json
 { "id": 7, "at": 1798628400, "actor": "admin", "action": "rule added",
@@ -164,13 +205,15 @@ In a rule, `destination` is a number for a device, or an object for machines beh
 |---|---|
 | 400 | `bad_request`, `bad_name`, `bad_prefix` (of a new network) |
 | 401 | `not_admin`; for signed requests also `clock`, `repeated` |
-| 404 | `unknown_device`, `unknown_rule`, `unknown_network` (a published one), `no_such_network`, `no_such_page` |
+| 403 | `not_allowed`: only for admins |
+| 404 | `unknown_account`, `unknown_invitation`, `unknown_device`, `unknown_rule`, `unknown_network` (a published one), `no_such_network`, `no_such_page` |
 | 405 | `wrong_method` |
 | 408 | `too_slow`: the body did not come within 5 seconds |
-| 409 | `wrong_fingerprint`, `wrong_state`, `name_taken`, `too_many_networks`, `has_members`, `first_network`, `no_tls`, `no_join`, `tunnel_key_taken`, `no_address`; for networks behind a gateway `overlap`, `not_published`, `hides_server` |
+| 409 | `wrong_fingerprint`, `wrong_state`, `name_taken`, `too_many_networks`, `too_many_of_yours` (5 networks for a `user`), `too_many_today` (20 made in a day), `account_name_taken`, `other_account` (the invitation is for a new password of another one), `old_password` (it was replaced meanwhile), `no_account` (the token has no password), `has_members`, `first_network`, `no_tls`, `no_join`, `tunnel_key_taken`, `no_address`; for networks behind a gateway `overlap`, `not_published`, `hides_server` |
 | 413 | `bad_request`: the body is larger than 16 KiB |
+| 429 | `too_many_tries`, see [above](#is-it-the-right-server); `too_many_requests`: 10,000 in a minute |
 | 500 | `internal`: the server's own log says more |
 
 ## Reserved for later
 
-Several admins with different rights, and whether a published network really works.
+A network for several accounts, rights between `user` and `admin`, and whether a published network really works.

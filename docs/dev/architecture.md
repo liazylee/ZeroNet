@@ -30,10 +30,10 @@ Dependencies point downwards only. None of the pure ones opens a socket.
 | `gateway` | Linux: nft table, forwarding per card, put everything back | `gateway.rs`: `publish`, `withdraw` |
 | `telemetry` | Status document, commands, local sockets and pipes, `Lines` (a log that waits for nobody), `Text` (safe to print) | `document.rs`, `command.rs`, `local.rs` |
 | `control-domain` | Join line, space key, signed requests, signed snapshots. Shared by server and agent | `request.rs`, `snapshot.rs`, `space.rs` |
-| `storage` | One SQLite file for each network. Every change through `Store::change` | `db/migrations/*.sql` first, then `devices.rs`, `lib.rs` |
+| `storage` | One SQLite file for each network, and the accounts in the first one. Every change through `Store::change` | `db/migrations/*.sql` first, then `devices.rs`, `accounts.rs`, `lib.rs` |
 
 Agent: `agent.rs` (the loop), `control.rs` + `control/managed.rs` (one membership: `stay` is the life of the card, `follow` the new versions), `service.rs` (`Desk` holds what should be, `Work` makes it so), `service/spaces.rs` (`spaces.json`), `lans.rs` (routes, gateway, looks every 5 s), `port_mapping.rs` (asks the router for a port, a task of its own; messages in `port_mapping/messages.rs`), `card.rs`, `windows/` (service, install, firewall, rights of folder and service; those of the pipe are in `telemetry/src/local/windows.rs`).
-Control: `server.rs` (`Server` has many `Network`s), `device.rs` (`find`: which network a request was signed for), `guard.rs` (freshness), `admin.rs`, `seal.rs` (signatures of the page, covered key), `folder.rs` (`control.toml`, lock), `stun.rs` (lookup by name), `relay_pairs.rs`.
+Control: `server.rs` (`Server` has many `Network`s), `device.rs` (`find`: which network a request was signed for), `guard.rs` (freshness), `caller.rs` (who asks for an admin's page), `admin.rs`, `accounts.rs`, `seal.rs` (signatures of the page, covered keys), `folder.rs` (`control.toml`, lock), `stun.rs` (lookup by name), `relay_pairs.rs`.
 
 ## How things flow
 
@@ -49,7 +49,9 @@ Control: `server.rs` (`Server` has many `Network`s), `device.rs` (`find`: which 
 
 **Change of space:** the old membership carries traffic while a second one only asks. It is taken over when the new server has said yes *and* nothing here is in the way.
 
-**Admin's page:** every request and answer is signed by HMAC with SHA-256 of the admin token. The token never travels. The space key comes XOR-covered.
+**Admin's page:** every request and answer is signed by HMAC. The key is SHA-256 of the admin token, or PBKDF2 of an account's password, made in the browser. Neither token nor password travels. Space keys and invitations come XOR-covered.
+
+**Account:** admin makes an invitation → link with its key behind `#` → the page signs with that key and sends the account's new key covered → account in, invitation out, one transaction. Who asks is found out in `caller.rs`, once, before any page. `Caller` says who it is, `Within` gives a handler its network only if the caller may use it.
 
 **Upgrade by an installer:** programs in place → stop the old → `adopt` its key and name → start → **ask it** → only then delete the old; else put everything back.
 
@@ -81,6 +83,9 @@ Managed devices
 - The server never chooses key files, listening addresses or forwarding. Private IPv4 and TLS only.
 
 Server
+- A page about a network takes `Within`, never a network by name or from `networks()`. `Caller::may_use` is the only place that compares an owner. A network that somebody may not use is the same as none, to the last byte.
+- No answer has a code (`meshnet-proof`) before the request had a right one. Otherwise strangers could try passwords at home.
+- Accounts and invitations count only in `control.db`. Whatever ends an access (new password, removal, new token, `restored`) also ends the invitations that it could have made.
 - The strongest rules are constraints in the schema. A change, its audit entry and the new version are one transaction. The log is append-only.
 - Snapshots are whole, signed over the exact bytes, and repeat the nonce of the request. Unknown fields are errors.
 - A rule is once in a snapshot and always in the same order. Agents refuse duplicates.
@@ -130,11 +135,13 @@ This computer
 | Route metric of gateway networks | 5000 | `lans.rs` |
 | Broadest prefix that may be published | /8, private only | `ipam/prefix.rs`, schema |
 | Agent's log on Windows and macOS | 1 MB, and one `agent.old.log` | `log_file.rs` |
+| Invitation lasts; spaces of a `user`; made in a day; wrong keys for a name | 7 days; 5; 20; 10 in a minute, then all are refused | `storage/accounts.rs`, `server.rs` |
+| Rounds for a password's key; shortest password (only the page knows) | 600,000; 12 | `web-admin/app.js` |
 | nginx per visitor on `/v1/admin/` and the page | burst 200, then 10/s | `deploy/single-vps` |
 
 ## Files of the programs
 
-**`control.toml`** in the server's folder (`/var/lib/meshnet/control`), read at the start, unknown fields are errors: `listen`, `admin_listen` (this computer only), `admin_socket`, `join = { address, tls }`, `relay_pairs`, `lease_minutes`, `stun_server`, `relay = { address, name, tls }`. Beside it `control.db` (first network, admin token hash, server key), `networks/<name>.db`, `tls.key`, `tls.crt`. Put new top-level lines *first*: after a `[relay]` table they would belong to it.
+**`control.toml`** in the server's folder (`/var/lib/meshnet/control`), read at the start, unknown fields are errors: `listen`, `admin_listen` (this computer only), `admin_socket`, `join = { address, tls }`, `relay_pairs`, `lease_minutes`, `stun_server`, `relay = { address, name, tls }`. Beside it `control.db` (first network, admin token hash, server key, accounts), `networks/<name>.db`, `tls.key`, `tls.crt`. Put new top-level lines *first*: after a `[relay]` table they would belong to it.
 
 **`spaces.json`** in the service's folder: the key of each space, which one is in use, and `map_port`. `node/tunnel.key` and `node/path.key` beside it are the device.
 

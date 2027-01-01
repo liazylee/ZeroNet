@@ -78,7 +78,7 @@ A full snapshot every 5 s: each answer renews the lease, so there is one timer. 
 
 A database for each network, so no query can mix two. The server finds the network by the key that the request was signed for; join line and protocol stayed the same. Limit 32, as it tries them in turn. Plain JavaScript without build step, part of the program. Requests *and* answers are signed with the token's hash, after a test had shown that any program taking the port got the token, and that one in between could pass a proof on. Buttons do nothing for a second after something has moved, because a double click approved a second device. The relay follows a file, without restart. A damaged network file is left out, and the others start; a damaged `control.db` stops everything.
 **Rejected:** a column `network` in each table, a password and cookie, the relay asking the server.
-**Again if** the relay moves to another computer (then it must ask), or several people administer.
+**Again if** the relay moves to another computer (then it must ask). Several people administer since 0019.
 
 ## 0014 Spaces with a key
 
@@ -93,7 +93,7 @@ The service runs without a space too. Commands are written down and answered at 
 
 ## 0016 The page on a public domain, the relay by name
 
-Same signed requests, so a proxy learns nothing that lets it ask. "Stay signed in" keeps a key that no script can read, offered over HTTPS only, deleted only by signing out. nginx passes on to a Unix socket in a folder of the server's account; a port could be taken by any program while the server is off. The relay has a name of its own without proxy. The server looks STUN's name up every 5 min and tells devices an address; it starts in any case.
+Same signed requests, so a proxy learns nothing that lets it ask (with a password, only as long as nobody can guess that, see 0019). "Stay signed in" keeps a key that no script can read, offered over HTTPS only, deleted only by signing out. nginx passes on to a Unix socket in a folder of the server's account; a port could be taken by any program while the server is off. The relay has a name of its own without proxy. The server looks STUN's name up every 5 min and tells devices an address; it starts in any case.
 **Rejected:** password and cookie, Cloudflare Access, the relay through the proxied domain.
 **Not solved:** whoever can change the page on its way can take the token when it is typed. The SSH tunnel remains for those who mind.
 
@@ -120,3 +120,11 @@ Looking for another network once a second instead of listening to the system: th
 
 `map_port`, off by default, for each computer and not for a space: it changes somebody's router, and the control server must not be able to do that. PCP first, then NAT-PMP: 60 and 12 bytes to one address, no XML. The address counts only if it is public and the same that STUN sees; behind a second NAT it would mislead every peer. Deleted when the setting goes off or the program ends. On Windows the setting also opens the firewall for UDP to this program, since whoever comes through a forwarded port comes from an address nobody has sent to. By default that door stays shut.
 **Rejected:** on by default, as Tailscale, NetBird and ZeroTier do; UPnP for now.
+
+## 0019 Accounts for the admin's page, by invitation only
+
+Name and password, but the same signed requests: the browser makes a key from the password (PBKDF2, 600,000 rounds, built into every browser), and the server keeps that key as it keeps the token's hash. So nothing new travels, there are no sessions, and removing an account works at once. Registration is one signed request with the invitation's key, which covers the new key. The link has it behind `#`, which browsers do not send. Two roles: `admin` is as good as the token, `user` sees only its own spaces. The owner of a space is written in the space's own file, so both appear in one step; an account's id is random and never used again, so nobody inherits spaces by taking a name. The token stays as the way back in.
+A design review and tests by others changed this: refusals no longer carry a code, because one made with a password's key let any stranger try passwords at home; invitations end with the account or token that made them, or a thief could invite themselves back; deleting a space does not look its name up again, as that could be somebody else's new one.
+**Rejected:** password and cookie (the proxy reads both), sessions (one more thing to store, end and steal), OPAQUE or another PAKE (would also stop guessing by the proxy, but is a large dependency in Rust and in a page without build step), sending invitations by e-mail (the server sends none).
+**Not solved:** a proxy that reads along can try passwords against a signed request, about as fast as against a stolen PBKDF2 hash. Long random passwords are the answer, and the page offers one. Whoever knows a name can keep that account out of the page, 10 wrong tries a minute are enough.
+**Again if** a space needs several owners, or accounts shall exist for people who cannot keep a good password: then a PAKE or passkeys.

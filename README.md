@@ -9,6 +9,7 @@ Remote computers reach each other as if they shared one private network. They co
 ## What it does
 
 - **Create a network in a browser, paste one key on each device.** Or approve each device by its fingerprint.
+- **Accounts by invitation only.** Each one makes its own networks and sees no others.
 - **Rules by device, protocol and port.** Nothing is allowed until a rule says so. A right that is taken away stops within seconds, in the middle of a download too.
 - **Direct or relayed, without a break.** STUN and UDP hole punching, with a fallback to the relay and back.
 - **A service that starts with the computer**, an app for Windows and macOS, and the command `meshnet` with `status`, `peers` and `diagnose`.
