@@ -88,6 +88,10 @@ const WORDS = {
     "There is no complete key in this. A key looks like mesh.example.org/AQ… and is about 90 letters long.",
     "这里面没有完整的密钥。密钥形如 mesh.example.org/AQ…，大约 90 个字符。",
   ],
+  too_long: [
+    "This text is too long. Paste only the key.",
+    "这段文字太长了。请只粘贴密钥。",
+  ],
   several_keys: [
     "There is more than one key in this. Paste only the one for the space that you want to join.",
     "这里面有多个密钥。请只粘贴要加入的那个空间的密钥。",
@@ -147,8 +151,8 @@ const WORDS = {
   ],
   failed: ["Something on this computer is in the way", "这台电脑上有问题，无法连接"],
   failed_help: [
-    "Often it is another VPN, or a network with the same addresses. MeshNet tries again by itself.",
-    "常见原因是开着其他 VPN，或者所在网络用了相同的地址。MeshNet 会自动重试。",
+    "Often it is another VPN, or a network with the same addresses. The exact reason is below. MeshNet tries again by itself.",
+    "常见原因是开着其他 VPN，或者所在网络用了相同的地址，具体原因见下面的说明。MeshNet 会自动重试。",
   ],
   failed_files_help: [
     "MeshNet cannot use its own files on this computer. It tries again by itself. If it stays like this, remove MeshNet together with its keys and spaces, install it again, and join with the key of the space.",

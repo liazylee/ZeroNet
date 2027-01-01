@@ -2,8 +2,12 @@
 // The service only takes the key itself, so what people and their programs add goes away here.
 // The form of a key is in contracts/device-sync/README.md.
 
-/// More than anybody pastes to join a space.
+/// More than anybody pastes to join a space. What is in the rest of it, nobody would know.
 const LONGEST = 5000;
+export const isTooLong = (pasted) => pasted.length > LONGEST;
+/// A key that has lost its end. Anything shorter is the path of an ordinary link, which people
+/// like to send beside the key, and "/About" begins like one.
+const SHORTEST = 40;
 const INVISIBLE = /[\u00ad\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g;
 /// `> ` before each line of a mail that somebody answers.
 const QUOTED = /^\s*(?:>\s*)+/gm;
@@ -16,7 +20,7 @@ const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-
 
 /// Each key once. One that has lost its end is among them: the service says what is wrong.
 export function findKeys(pasted) {
-  const text = pasted.slice(0, LONGEST).replace(INVISIBLE, "").replace(QUOTED, "");
+  const text = pasted.replace(INVISIBLE, "").replace(QUOTED, "");
   // Long enough that mail programs break it, and with a beginning that nothing else has.
   const found = new Set(text.replace(/\s+/g, "").match(JOIN_LINE));
   for (const { 0: place, index } of text.matchAll(PLACE)) {
@@ -42,5 +46,6 @@ function lettersOf(rest) {
   if (word.length >= length) return word;
   // Broken into several lines. Exactly the right number of letters, and then something else.
   const broken = new RegExp(`^(?:\\s*[\\w-]){${length}}(?![\\w-])`).exec(rest);
-  return broken ? broken[0].replace(/\s+/g, "") : word;
+  if (broken) return broken[0].replace(/\s+/g, "");
+  return word.length >= SHORTEST ? word : null;
 }

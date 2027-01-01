@@ -2,7 +2,7 @@
 // what the answers mean, is in contracts/local-ipc/README.md under "Commands".
 //
 // Names and explanations come from other people. They go into the page as text, never as HTML.
-import { findKeys } from "./key.js";
+import { findKeys, isTooLong } from "./key.js";
 import { changeLanguage, say } from "./words.js";
 
 const LOOK_EVERY = 1000;
@@ -178,7 +178,7 @@ function draw() {
     update(main, h("main", { id: "main" }, screen()));
     // Buttons may be elsewhere now, and a click was meant for what was there before.
     const now = JSON.stringify([
-      isFresh(), trouble?.kind, starting?.step, state?.phase, state?.joining?.phase,
+      isFresh() || trouble?.kind, starting?.step, state?.phase, state?.joining?.phase,
       state?.spaces.map(({ id }) => id), adding,
     ]);
     if (shape !== undefined && now !== shape) settle();
@@ -201,17 +201,19 @@ function settle() {
   settling = setTimeout(() => document.body.classList.remove("settling"), SETTLE);
 }
 
-for (const kind of ["click", "submit"]) {
-  const swallow = (event) => {
-    const isButton = kind === "submit" || event.target.closest("button");
+document.addEventListener(
+  "click",
+  (event) => {
     // `detail` counts the clicks as this computer does, also if somebody has set it to be slow.
-    if (isButton && (document.body.classList.contains("settling") || event.detail > 1)) {
+    // From the keyboard it is 0: that goes to what has the focus, wherever that is now.
+    const isHasty = event.detail === 1 && document.body.classList.contains("settling");
+    if (event.target.closest("button") && (isHasty || event.detail > 1)) {
       event.preventDefault();
       event.stopImmediatePropagation();
     }
-  };
-  document.addEventListener(kind, swallow, true);
-}
+  },
+  true,
+);
 
 /// What had the keyboard last. It loses it while it is switched off or hidden, and whoever works
 /// without a mouse would have to begin at the top each time.
@@ -554,14 +556,15 @@ function joinForm({ device }) {
   const join = async (event) => {
     event.preventDefault();
     const { key, device_name: name } = event.currentTarget.elements;
-    const keys = findKeys(key.value);
+    const keys = isTooLong(key.value) ? [] : findKeys(key.value);
     const wish = name.value.trim().toLowerCase();
     const complain = (field, word) => {
       message = { words: () => say(word) };
       draw();
       field.focus();
     };
-    if (keys.length > 1) complain(key, "several_keys");
+    if (isTooLong(key.value)) complain(key, "too_long");
+    else if (keys.length > 1) complain(key, "several_keys");
     else if (keys.length === 0) complain(key, key.value.trim() ? "no_key" : "empty_key");
     else if (!wish) complain(name, "empty_name");
     else if (await act({ do: "join", key: keys[0], name: wish })) closeForm();
@@ -645,7 +648,12 @@ setInterval(() => {
   draw();
   for (;;) {
     // Nobody looks at a window in the background, and a command brings its own answer.
-    if (!document.hidden && !busy) await look();
+    try {
+      if (!document.hidden && !busy) await look();
+    } catch (error) {
+      // Whatever it was, the next look may go well.
+      console.error(error);
+    }
     await new Promise((resolve) => {
       wake = resolve;
       setTimeout(resolve, LOOK_EVERY);

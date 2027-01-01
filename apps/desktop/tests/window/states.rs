@@ -630,7 +630,7 @@ fn several_spaces(test: &Test) {
 
 fn refusals(test: &Test) {
     let Test { page, fake } = test;
-    let half = &KEY[..50];
+    let half = &KEY[..KEY.len() - 10];
     fake.say(no_space());
     page.shows(&["Join a space"]);
     page.write("key", half);
@@ -832,6 +832,7 @@ fn pasting(test: &Test) {
     let hex = "01".repeat(32);
     let line = format!("https://mesh.example.org:443#{hex},sha256:{hex},sha256:{hex}");
     let (first, second) = KEY.split_at(40);
+    let cut = &KEY[..KEY.len() - 10];
     let (from, to) = line.split_at(76);
     page.write("device_name", "Office-PC");
     for (pasted, key) in [
@@ -846,8 +847,11 @@ fn pasting(test: &Test) {
         (format!("{first}\u{200b}{second}\u{feff}\u{a0}"), KEY),
         (format!("{KEY}\n{KEY}"), KEY),
         (format!("the line: '{from}\n{to}' and more"), &line),
-        // Half a key is one, too. The service says what is wrong with it.
-        (format!("key: {first} thanks"), first),
+        // What people send beside it. These links begin like a key.
+        (format!("下载：https://example.org/About 密钥：{KEY}"), KEY),
+        (format!("{KEY} https://example.org/Access/FAQ"), KEY),
+        // One that has lost its end is a key, too. The service says what is wrong with it.
+        (format!("key: {cut} thanks"), cut),
     ] {
         page.write("key", &pasted);
         page.press("Join");
@@ -864,7 +868,13 @@ fn pasting(test: &Test) {
             "https://mesh.example.org/download/MeshNet-Setup.exe".into(),
             "There is no complete key",
         ),
+        (format!("key: {first} thanks"), "There is no complete key"),
         ("x".repeat(5000), "There is no complete key in this"),
+        // Perhaps there is another one further down, which nobody would hear about.
+        (
+            format!("{KEY} {}", "x".repeat(5000)),
+            "This text is too long",
+        ),
         (format!("{KEY} or {other}"), "more than one key"),
         ("  ".into(), "Paste the key of the space first"),
     ] {
@@ -914,11 +924,10 @@ fn hasty(test: &Test) {
         space: Some("0202020202020202".into()),
     }]);
 
-    // Impatient people press Enter until something happens.
+    // Impatient people press Enter until something happens, and as soon as there is a form.
     fake.say(no_space());
     page.shows(&["Join a space"]);
     fake.commands();
-    page.settles();
     page.write("key", KEY);
     fake.wait_before_each_answer(Duration::from_millis(400));
     page.evaluate(

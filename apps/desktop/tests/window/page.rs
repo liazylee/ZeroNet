@@ -135,7 +135,8 @@ impl Page {
         let pressed = self.evaluate(&format!(
             "(() => {{ const found = [...document.querySelectorAll('button')]
                  .filter((button) => button.offsetParent && button.textContent === {label}).at(-1);
-               found?.click(); return Boolean(found) }})()"
+               found?.dispatchEvent(new MouseEvent('click', {{ detail: 1, bubbles: true, cancelable: true }}));
+               return Boolean(found) }})()"
         ));
         assert_eq!(pressed, Value::Bool(true), "no button {label}");
     }
