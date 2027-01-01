@@ -26,7 +26,7 @@ packaging/macos/build.sh target/release
 packaging/macos/test.sh
 ```
 
-Neither test needs special rights or touches an installed MeshNet. They play the parts that would: `meshnet-agent` on Windows, `launchd` on macOS. With all rights, [another trial](../tests/install/README.md) does it for real on computers that are thrown away. [GitHub](../.github/workflows/installers.yml) runs all of them, and those for Linux, after each change, and keeps the installers of each run.
+Neither test needs special rights or touches an installed MeshNet. They play the parts that would: `meshnet-agent` on Windows, `launchd` on macOS. With all rights, [another trial](../tests/install/README.md) does it for real on computers that are thrown away. [GitHub](../.github/workflows/installers.yml) runs all of them, and those for Linux, after each change, and keeps the installers of each run. The programs for Linux need the glibc of the computer on which they are built, or a newer one: those from GitHub need 2.39, as in Ubuntu 24.04 and Debian 13.
 
 What each part of a computer gets:
 
