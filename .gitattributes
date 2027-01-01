@@ -23,3 +23,5 @@ deploy/single-vps/meshnet-admin text eol=lf
 *.isl text eol=lf
 packaging/macos/** text eol=lf
 packaging/licenses/** text eol=lf
+tests/platform/linux/Dockerfile text eol=lf
+tests/platform/linux/systems.txt text eol=lf
